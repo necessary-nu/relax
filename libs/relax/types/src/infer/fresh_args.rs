@@ -105,16 +105,68 @@ impl GenericIndices {
         args
     }
     pub fn identity_args(&self, tys: &Types) -> Vec<GenericArg> {
-        let compact = self.identity_types_consts(tys);
-        let mut args = Vec::with_capacity(compact.len() + self.lifetimes.len());
-        for full in 0..(compact.len() + self.lifetimes.len()) as u32 {
-            if self.lifetimes.contains(&full) {
+        let len = self.types_consts.len() + self.lifetimes.len();
+        let mut args = vec![GenericArg::Lifetime(RegionId::ERASED); len];
+        for &full in &self.lifetimes {
+            args[full as usize] = GenericArg::Lifetime(tys.intern_region(RegionKind::ReEarlyParam(full)));
+        }
+        for (index, &full) in self.types_consts.iter().enumerate() {
+            args[full as usize] = if self.consts.contains(&full) {
+                GenericArg::Const(tys.intern_const(ConstKind::Param(crate::consts::ParamConst { index: index as u32 })))
+            } else {
+                GenericArg::Type(tys.intern(TyKind::Param(index as u32)))
+            };
+        }
+        args
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_identity_args(indices: &GenericIndices, tys: &Types) -> Vec<GenericArg> {
+        let compact = indices.identity_types_consts(tys);
+        let mut args = Vec::with_capacity(compact.len() + indices.lifetimes.len());
+        for full in 0..(compact.len() + indices.lifetimes.len()) as u32 {
+            if indices.lifetimes.contains(&full) {
                 args.push(GenericArg::Lifetime(tys.intern_region(RegionKind::ReEarlyParam(full))));
             } else {
-                let i = self.types_consts.iter().position(|x| *x == full).unwrap();
-                args.push(match tys.kind(compact[i]) { TyKind::Const(c) => GenericArg::Const(*c), _ => GenericArg::Type(compact[i]) });
+                let i = indices.types_consts.iter().position(|x| *x == full).unwrap();
+                args.push(match tys.kind(compact[i]) {
+                    TyKind::Const(c) => GenericArg::Const(*c),
+                    _ => GenericArg::Type(compact[i]),
+                });
             }
         }
         args
+    }
+
+    #[test]
+    fn identity_args_matches_reference_on_mixed_signatures() {
+        let tys = Types::new();
+        let cases = [
+            GenericIndices::EMPTY,
+            GenericIndices { lifetimes: vec![0, 1, 2], types_consts: vec![], consts: vec![] },
+            GenericIndices { lifetimes: vec![], types_consts: vec![0, 1, 2], consts: vec![] },
+            GenericIndices { lifetimes: vec![], types_consts: vec![0, 1, 2], consts: vec![0, 1, 2] },
+            // Interleaved inherited + child generics: <'a, 'b, T, const N, 'c, U, const M, 'd, const K>
+            GenericIndices {
+                lifetimes: vec![0, 1, 4, 7],
+                types_consts: vec![2, 3, 5, 6, 8],
+                consts: vec![3, 6, 8],
+            },
+            // Unsorted lifetime/const slots to verify slot-indexed writes preserve exact positions.
+            GenericIndices {
+                lifetimes: vec![5, 2, 0],
+                types_consts: vec![1, 3, 4, 6],
+                consts: vec![6, 1],
+            },
+        ];
+        for indices in &cases {
+            let actual = indices.identity_args(&tys);
+            let expected = reference_identity_args(indices, &tys);
+            assert_eq!(actual, expected, "mismatch for {indices:?}");
+        }
     }
 }

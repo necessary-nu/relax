@@ -12,10 +12,10 @@ use crate::types::{RegionId, RegionKind, TyId, TyKind};
 use std::cell::RefCell;
 use std::rc::Rc;
 
-/// The part of a body that type ops read: dense point numbering (statements then terminator, per block),
-/// the span of each point, and the allocations constants refer to.
+/// The part of a body that type ops read: dense point numbering (statements then terminator, per block)
+/// and the span of each point.
 #[derive(Clone, Debug)]
-pub struct MirView { offsets: Vec<usize>, spans: Vec<Span>, allocs: crate::mir::AllocMap }
+pub struct MirView { offsets: Vec<usize>, spans: Vec<Span> }
 
 #[derive(Default)]
 pub struct GroupBorrowckCache {
@@ -236,7 +236,7 @@ impl<'tcx> BorrowckInferCtxt<'tcx> {
         self.region_bound_pairs = region_bound_pairs;
     }
 
-    /// Records the (renumbered) body's location numbering, spans and allocations. Called by the driver
+    /// Records the (renumbered) body's location numbering and spans. Called by the driver
     /// after renumbering, before any location-aware type op runs.
     pub fn observe_body(&mut self, body: &Body) {
         let mut offsets = vec![0];
@@ -246,7 +246,7 @@ impl<'tcx> BorrowckInferCtxt<'tcx> {
             spans.push(block.terminator.as_ref().map_or(Span::default(), |t| t.source_info.span));
             offsets.push(spans.len());
         }
-        self.mir_view = Some(MirView { offsets, spans, allocs: body.allocs.clone() });
+        self.mir_view = Some(MirView { offsets, spans });
     }
     fn view(&self) -> &MirView { self.mir_view.as_ref().expect("MIR type ops require observe_body") }
     pub(crate) fn location_point(&self, at: Location) -> usize {
@@ -604,6 +604,13 @@ impl<'tcx> BorrowckInferCtxt<'tcx> {
         self.tcx.tys.intern(TyKind::Closure(id.file, id.expr, closure_args))
     }
 
+    fn closure_upvars(&self, id: mir::ClosureId, args: &[GenericArg]) -> crate::types::TyList {
+        let ty = self.closure_ty(id, args);
+        let TyKind::Closure(_, _, args) = self.tcx.tys.kind(ty) else { unreachable!() };
+        let TyKind::Tuple(ts) = self.tcx.tys.kind(args.tupled_upvars_ty) else { panic!("resolved upvars") };
+        *ts
+    }
+
     pub(crate) fn operand_ty(&self, body: &Body, operand: &mir::Operand) -> TyId {
         match operand {
             mir::Operand::Copy(p) | mir::Operand::Move(p) => p.ty(body, self.tcx).expect("typed MIR place").ty,
@@ -835,14 +842,18 @@ impl BorrowckTypeOps for BorrowckInferCtxt<'_> {
                 Ok(BorrowckTypeOps::normalize(self, out, ty, Locations::Single(at)))
             }
             AggregateKind::Closure(id, args) | AggregateKind::Coroutine(id, args) | AggregateKind::CoroutineClosure(id, args) => {
-                let ty = self.closure_ty(*id, args);
-                let TyKind::Closure(_, _, args) = self.tcx.tys.kind(ty) else { unreachable!() };
-                let TyKind::Tuple(ts) = self.tcx.tys.kind(args.tupled_upvars_ty) else { panic!("resolved upvars") };
-                self.tcx.tys.list(*ts).get(field.0 as usize).copied().ok_or(self.tcx.tys.list(*ts).len())
+                let list = self.tcx.tys.list(self.closure_upvars(*id, args));
+                list.get(field.0 as usize).copied().ok_or(list.len())
             }
             AggregateKind::Array(ty) => Ok(*ty),
             AggregateKind::Tuple | AggregateKind::RawPtr(..) => unreachable!("checked without an aggregate-field query"),
         }
+    }
+    fn aggregate_closure_upvars(&self, kind: &AggregateKind) -> Option<crate::types::TyList> {
+        let (AggregateKind::Closure(id, args) | AggregateKind::Coroutine(id, args) | AggregateKind::CoroutineClosure(id, args)) = kind else {
+            return None;
+        };
+        Some(self.closure_upvars(*id, args))
     }
     // rustc_middle/src/mir/statement.rs:821-877, ty/sty.rs:1710-1862.
     fn rvalue_query_ty(&self, body: &Body, rvalue: &Rvalue) -> TyId {
@@ -933,9 +944,9 @@ impl BorrowckTypeOps for BorrowckInferCtxt<'_> {
         let ty = self.tcx.type_of(self.prog, def).expect("constant declaration type");
         self.tcx.instantiate_ty(self.prog, def, args, ty)
     }
-    /// `ConstOperand::check_static_ptr` over the body's allocation table.
-    fn static_ptr(&self, constant: &ConstOperand) -> Option<DefId> {
-        constant.const_.check_static_ptr(&self.view().allocs)
+    /// `ConstOperand::check_static_ptr` over the active body's allocation table.
+    fn static_ptr(&self, constant: &ConstOperand, allocs: &crate::mir::AllocMap) -> Option<DefId> {
+        constant.const_.check_static_ptr(allocs)
     }
     fn static_ty(&mut self, out: &mut MirTypeckRegionConstraints, def: DefId, locations: Locations) -> TyId {
         let ty = self.tcx.const_ty(self.prog, def).expect("static declaration type");

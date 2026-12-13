@@ -310,12 +310,21 @@ fn regions_that_outlive_free_regions(universals: &UniversalRegions, constraints:
 /// search from its drops, stopping at uses and definitions, finds the DROP-LIVE points, where
 /// the regions of the `dropck_outlives` result (respecting `#[may_dangle]`) are live.
 fn trace(cx: &mut LivenessCx<'_>, relevant: &[Local], boring: &[Local], deferred: &[Local]) {
+    let mut drop_data: HashMap<TyId, DropckData> = HashMap::default();
+    if relevant.is_empty() && deferred.is_empty() {
+        for &local in boring {
+            let local_ty = cx.body.local_decls.ty(local);
+            let local_span = cx.body.local_decls.source_info(local).span;
+            let data = dropck_local(cx.infcx, &mut drop_data, local_ty, local_span);
+            report_overflows(cx.overflows, data, local_span, local_ty);
+        }
+        return;
+    }
     // The use map also covers the deferred locals: their liveness is computed later, from the
     // same map, when the loan liveness traversal first reaches one of their regions.
     let mut covered = vec![false; cx.body.local_decls.len()];
     for l in relevant.iter().chain(deferred) { covered[l.0 as usize] = true; }
     let mut comp = LivenessComputation::for_locals(cx.prog, cx.tcx, cx.body, cx.locations, cx.moves, |l| covered[l.0 as usize]);
-    let mut drop_data: HashMap<TyId, DropckData> = HashMap::default();
     for &local in relevant { compute_for_local(cx, &mut comp, &mut drop_data, local); }
     let mut is_deferred = BitSet::new_empty(if deferred.is_empty() { 0 } else { cx.body.local_decls.len() });
     for l in deferred { is_deferred.insert(l.0 as usize); }
@@ -611,6 +620,78 @@ mod tests {
         assert_eq!(comp.drop_locations_buf, [0]);
         assert_eq!(cx.polonius.live_region_variances, [None, Some(polonius::ConstraintDirection::Forward)]);
         assert!(cx.constraints.liveness_constraints.point_liveness(1).is_none());
+    }
+
+    #[test]
+    fn liveness_empty_relevant_and_deferred_runs_boring_dropck_and_regular_live_regions() {
+        struct CountingOps<'a> { inner: &'a mut dyn LivenessOps, calls: Vec<TyId> }
+        impl LivenessOps for CountingOps<'_> {
+            fn is_trivially_empty_dropck(&mut self, ty: TyId) -> bool { self.inner.is_trivially_empty_dropck(ty) }
+            fn dropck_outlives(&mut self, ty: TyId, span: Span) -> DropckData {
+                self.calls.push(ty);
+                self.inner.dropck_outlives(ty, span)
+            }
+            fn free_regions_for_liveness(&mut self, value: GenericArg) -> Vec<RegionId> {
+                self.inner.free_regions_for_liveness(value)
+            }
+            fn push_region_constraints(&mut self, out: &mut MirTypeckRegionConstraints, locations: Locations, span: Span,
+                category: ConstraintCategory, data: &QueryRegionConstraints) {
+                self.inner.push_region_constraints(out, locations, span, category, data);
+            }
+        }
+
+        let (prog, tcx, _) = load(r#"
+            #![recursion_limit = "2"]
+            pub struct Wrap<T>(pub T);
+            pub fn boring_only<'a>(_: &'a u8, _: Wrap<Wrap<Wrap<u8>>>, _: Wrap<Wrap<Wrap<u8>>>) {}
+        "#, None);
+        let f = def(&prog, "boring_only");
+        let static_re = tcx.tys.intern_region(RegionKind::ReStatic);
+        let args: Vec<_> = tcx.fn_item_sig(&prog, f).unwrap().params(&tcx.tys).iter()
+            .map(|&ty| tcx.tys.instantiate_bound_regions(ty, |_| static_re)).collect();
+        let ref_u8_var1 = tcx.tys.intern(TyKind::Ref(false, tcx.tys.u8_, tcx.tys.intern_region(RegionKind::ReVar(1))));
+        let mut mir = body(f, BodyKind::Fn, tcx.tys.unit, &args, &[], vec![
+            block(
+                vec![assign(local(0), Rvalue::Cast(CastKind::IntToInt, int(tcx.tys.u8_, 0), ref_u8_var1))],
+                TerminatorKind::Return,
+            ),
+        ]);
+        // Give the two duplicate overflowing locals distinct spans so both E0320 overflows are recorded.
+        mir.local_decls.source_info_mut(Local(2)).span = Span { file: 0, lo: 10, hi: 20 };
+        mir.local_decls.source_info_mut(Local(3)).span = Span { file: 0, lo: 30, hi: 40 };
+
+        let moves = MoveData::gather_moves(&mut mir, &prog, &tcx, TypingEnv::fully_monomorphized(&prog), &|_| true);
+        let map = LocationMap::new(&mir);
+        let universals = UniversalRegions::new(0, None, vec![(0, RegionClassification::Global)]);
+
+        for has_loans in [false, true] {
+            let mut infcx = BorrowckInferCtxt::new(&tcx, &prog, f, f, &[]);
+            let mut counting = CountingOps { inner: &mut infcx, calls: vec![] };
+            let mut constraints = MirTypeckRegionConstraints::new(map.num_points());
+            let mut polonius = PoloniusContext::default();
+            let mut overflows = vec![];
+            generate(LivenessCx {
+                tcx: &tcx, prog: &prog, infcx: &mut counting, body: &mir, moves: &moves,
+                universals: &universals, locations: &map, has_loans,
+                constraints: &mut constraints, polonius: &mut polonius, overflows: &mut overflows,
+            });
+            // Dropck is cached by TyId: unit, &'static u8, and Wrap<Wrap<Wrap<u8>>> once each.
+            assert_eq!(counting.calls, vec![tcx.tys.unit, args[0], args[1]], "has_loans={has_loans}");
+            assert_eq!(overflows, [
+                DropckOverflow { span: Span { file: 0, lo: 10, hi: 20 }, ty: args[1], overflow_ty: tcx.tys.u8_ },
+                DropckOverflow { span: Span { file: 0, lo: 30, hi: 40 }, ty: args[2], overflow_ty: tcx.tys.u8_ },
+            ], "has_loans={has_loans}");
+            // Universal region 0 is live at all points; regular live region 1 is live at statement 0 only.
+            assert_eq!(constraints.liveness_constraints.point_liveness(0).unwrap().iter().collect::<Vec<_>>(), vec![0, 1]);
+            assert_eq!(constraints.liveness_constraints.point_liveness(1).unwrap().iter().collect::<Vec<_>>(), vec![0]);
+            if has_loans {
+                assert_eq!(polonius.boring_nll_locals, vec![Local(0), Local(1), Local(2), Local(3)]);
+                assert_eq!(polonius.live_region_variances, [None, Some(polonius::ConstraintDirection::Forward)]);
+            } else {
+                assert!(polonius.boring_nll_locals.is_empty());
+                assert!(polonius.live_region_variances.is_empty());
+            }
+        }
     }
 }
 

@@ -1703,9 +1703,9 @@ fn s6_unevaluated_constants_use_their_own_type_and_statics_their_alloc_identity(
     let alloc = body.allocs.static_alloc(named(&p, "S"));
     let cx = round19_owner(&p, &t, &body);
     let ptr = ConstOperand { span: Span::default(), user_ty: None, const_: Const::Val(ConstValue::Scalar(Scalar::Ptr { provenance: CtfeProvenance::new(alloc), offset: 0 }), t.tys.intern(TyKind::Ptr(false, t.tys.u32_))) };
-    assert_eq!(cx.static_ptr(&ptr), Some(named(&p, "S")));
+    assert_eq!(cx.static_ptr(&ptr, &body.allocs), Some(named(&p, "S")));
     let int = ConstOperand { span: Span::default(), user_ty: None, const_: Const::Val(ConstValue::Scalar(Scalar::Int { bits: 1, size: 4 }), t.tys.u32_) };
-    assert_eq!(cx.static_ptr(&int), None);
+    assert_eq!(cx.static_ptr(&int, &body.allocs), None);
     let unevaluated = Operand::Constant(Box::new(ConstOperand { span: Span::default(), user_ty: None,
         const_: Const::Unevaluated { def: named(&p, "C"), args: vec![], promoted: None, ty: t.tys.intern(TyKind::Int(crate::program::Prim::U16)) } }));
     assert_eq!(cx.operand_ty(&body, &unevaluated), t.tys.intern(TyKind::Int(crate::program::Prim::U16)), "the constant carries its type; the declaration's u8 is not asked");

@@ -146,7 +146,7 @@ impl BorrowckTypeOps for Fake<'_> {
     }
     fn rvalue_query_ty(&self, _: &Body, _: &Rvalue) -> TyId { self.query_ty.unwrap() }
     fn unevaluated_const_ty(&self, _: DefId, _: &[GenericArg]) -> TyId { self.const_ty.unwrap() }
-    fn static_ptr(&self, _: &ConstOperand) -> Option<DefId> { None }
+    fn static_ptr(&self, _: &ConstOperand, _: &AllocMap) -> Option<DefId> { None }
     fn static_ty(&mut self, _: &mut MirTypeckRegionConstraints, _: DefId, _: Locations) -> TyId { unreachable!() }
     fn type_is_sized_modulo_regions(&mut self, ty: TyId) -> bool { !matches!(self.tcx.tys.kind(ty), TyKind::Str | TyKind::Slice(_) | TyKind::Dyn(..)) }
     fn is_privately_uninhabited(&mut self, ty: TyId) -> bool { ty == self.tcx.tys.never }

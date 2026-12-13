@@ -141,13 +141,15 @@ pub trait BorrowckTypeOps: liveness::LivenessOps {
     /// Field types of an ADT/closure/coroutine aggregate; Err is the field count.
     fn aggregate_field_ty(&mut self, out: &mut MirTypeckRegionConstraints, kind: &AggregateKind, field: FieldIdx,
         location: Location) -> Result<TyId, usize>;
+    /// Resolved capture tuple for a closure/coroutine aggregate, computed once per aggregate.
+    fn aggregate_closure_upvars(&self, _kind: &AggregateKind) -> Option<crate::types::TyList> { None }
     /// Rvalue::ty for forms typed by queries: ThreadLocalRef, Discriminant, PtrMetadata, Cmp,
     /// ShallowInitBox, Repeat with a non-literal length and ADT/closure/coroutine aggregates.
     fn rvalue_query_ty(&self, body: &Body, rvalue: &Rvalue) -> TyId;
     /// The type of an unevaluated constant (`type_of(def)` instantiated with `args`).
     fn unevaluated_const_ty(&self, def: DefId, args: &[GenericArg]) -> TyId;
-    /// `ConstOperand::check_static_ptr`: the static this constant points to.
-    fn static_ptr(&self, constant: &ConstOperand) -> Option<DefId>;
+    /// `ConstOperand::check_static_ptr`: the static this constant points to in the active body's allocations.
+    fn static_ptr(&self, constant: &ConstOperand, allocs: &AllocMap) -> Option<DefId>;
     /// `type_of(static)` instantiated and normalized.
     fn static_ty(&mut self, out: &mut MirTypeckRegionConstraints, def: DefId, locations: Locations) -> TyId;
     fn type_is_sized_modulo_regions(&mut self, ty: TyId) -> bool;
@@ -660,10 +662,22 @@ impl<'a> TypeChecker<'a> {
             }
             _ => {}
         }
+        if operands.is_empty() { return; }
+        let closure_upvars = match kind {
+            AggregateKind::Closure(..) | AggregateKind::Coroutine(..) | AggregateKind::CoroutineClosure(..) => {
+                self.infcx.aggregate_closure_upvars(kind)
+            }
+            _ => None,
+        };
         for (i, operand) in operands.iter().enumerate() {
-            let field_ty = match kind {
-                AggregateKind::Array(ty) => Ok(*ty),
-                _ => self.infcx.aggregate_field_ty(&mut self.constraints, kind, FieldIdx(i as u32), location),
+            let field_ty = if let Some(upvars) = closure_upvars {
+                let list = self.tcx.tys.list(upvars);
+                list.get(i).copied().ok_or(list.len())
+            } else {
+                match kind {
+                    AggregateKind::Array(ty) => Ok(*ty),
+                    _ => self.infcx.aggregate_field_ty(&mut self.constraints, kind, FieldIdx(i as u32), location),
+                }
             };
             let field_ty = match field_ty {
                 Ok(ty) => ty,
@@ -747,23 +761,23 @@ impl<'a> TypeChecker<'a> {
             }
             // Closures carry requirements on the free regions of their creator, like where
             // clauses on the closure struct; they are checked here where it is instantiated.
-            AggregateKind::Closure(id, args) | AggregateKind::CoroutineClosure(id, args) => (ClauseOwner::Closure(*id), self.prove_closure_bounds(ClauseOwner::Closure(*id), args, location)),
-            AggregateKind::Coroutine(id, args) => (ClauseOwner::Coroutine(*id), self.prove_closure_bounds(ClauseOwner::Coroutine(*id), args, location)),
+            AggregateKind::Closure(id, args) | AggregateKind::CoroutineClosure(id, args) => (ClauseOwner::Closure(*id), args.as_slice()),
+            AggregateKind::Coroutine(id, args) => (ClauseOwner::Coroutine(*id), args.as_slice()),
             AggregateKind::Array(_) | AggregateKind::Tuple | AggregateKind::RawPtr(..) => return,
         };
-        self.infcx.normalize_and_prove_instantiated_clauses(&mut self.constraints, owner, &args, to_locations(location));
+        self.prove_closure_bounds(owner, args.to_vec(), location);
+        self.infcx.normalize_and_prove_instantiated_clauses(&mut self.constraints, owner, args, to_locations(location));
     }
 
-    fn prove_closure_bounds(&mut self, def: ClauseOwner, args: &[GenericArg], location: Location) -> Vec<GenericArg> {
-        // Propagated requirements are applied once the nested body has been checked.
-        self.deferred_closure_requirements.push(DeferredClosureRequirement { def, args: args.to_vec(), locations: to_locations(location) });
+    fn prove_closure_bounds(&mut self, def: ClauseOwner, args: Vec<GenericArg>, location: Location) {
         // Equate closure args to regions inherited from the typeck root (#98589).
-        let (typeck_root_args, parent_args) = self.infcx.closure_parent_args(def, args);
+        let (typeck_root_args, parent_args) = self.infcx.closure_parent_args(def, &args);
+        // Propagated requirements are applied once the nested body has been checked.
+        self.deferred_closure_requirements.push(DeferredClosureRequirement { def, args, locations: to_locations(location) });
         assert_eq!(typeck_root_args.len(), parent_args.len());
         if self.eq_args(&typeck_root_args, &parent_args, to_locations(location), ConstraintCategory::BoringNoLocation).is_err() {
             self.mirbug(format!("could not relate closure to parent {typeck_root_args:?} != {parent_args:?}"));
         }
-        args.to_vec()
     }
 
     fn check_cast(&mut self, cast_kind: CastKind, op: &Operand, ty: TyId, location: Location) {
@@ -1224,9 +1238,10 @@ impl<'a> TypeChecker<'a> {
             // Inline consts are closures of their parent: prove their bounds here.
             if self.infcx.is_inline_const(*def) {
                 // InlineConstArgs: the root's arguments, then the constant's type
-                let mut inline_args = args.to_vec();
+                let mut inline_args = Vec::with_capacity(args.len() + 1);
+                inline_args.extend_from_slice(args);
                 inline_args.push(GenericArg::Type(self.const_ty(constant)));
-                self.prove_closure_bounds(ClauseOwner::Def(*def), &inline_args, location);
+                self.prove_closure_bounds(ClauseOwner::Def(*def), inline_args, location);
                 self.infcx.normalize_and_prove_instantiated_clauses(&mut self.constraints, ClauseOwner::Def(*def), args, to_locations(location));
             }
         }
@@ -1272,7 +1287,7 @@ impl<'a> TypeChecker<'a> {
                     self.infcx.ascribe_user_type(&mut self.constraints, ty, UserType::new(UserTypeKind::TypeOf(alias.kind.def_id(), UserArgs { args: self.tcx.tys.list(alias.args).to_vec(), user_self_ty: None })), span);
                 },
                 Const::Val(..) => {
-                    if let Some(static_def) = self.infcx.static_ptr(constant) {
+                    if let Some(static_def) = self.infcx.static_ptr(constant, &self.body.allocs) {
                         let normalized_ty = self.infcx.static_ty(&mut self.constraints, static_def, locations);
                         let literal_ty = match *self.tcx.tys.kind(ty) {
                             TyKind::Ref(_, t, _) | TyKind::Ptr(_, t) => t,

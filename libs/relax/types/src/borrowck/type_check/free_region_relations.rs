@@ -19,11 +19,12 @@ impl UniversalRegionRelations {
         Self::create_with(universal_regions, num_regions, known, known.len())
     }
     /// `known[..explicit]` are the param-env's outlives clauses; the rest are implied bounds.
-    pub fn create_with(universal_regions: UniversalRegions, num_regions: usize, known: &[(RegionVid, RegionVid)], explicit: usize) -> Self {
+    pub fn create_with(universal_regions: UniversalRegions, _num_regions: usize, known: &[(RegionVid, RegionVid)], explicit: usize) -> Self {
         let indices: Vec<_> = universal_regions.universal_regions_iter().collect();
-        let mut index = vec![None; num_regions];
+        let index_len = indices.iter().copied().max().map_or(0, |m| m as usize + 1);
+        let mut index = vec![None; index_len];
         for (i,&r) in indices.iter().enumerate() { index[r as usize] = Some(i); }
-        let at = |r: RegionVid| index[r as usize].expect("relation on non-universal region");
+        let at = |r: RegionVid| index.get(r as usize).copied().flatten().expect("relation on non-universal region");
         let n = indices.len();
         if known.is_empty() {
             let static_idx = if n == 0 { 0 } else { at(universal_regions.fr_static) };
@@ -54,7 +55,11 @@ impl UniversalRegionRelations {
         // as rustc's build: the param-env's outlives clauses, then every universal region (reflexive,
         // outlived by 'static, outliving the fn body), then the implied bounds.
         let mut edges = vec![];
-        let known_edge = |edges: &mut Vec<(usize, usize)>, &(a, b): &(RegionVid, RegionVid)| if let (Some(a), Some(b)) = (index[a as usize], index[b as usize]) { edges.push((a, b)); };
+        let known_edge = |edges: &mut Vec<(usize, usize)>, &(a, b): &(RegionVid, RegionVid)| {
+            if let (Some(a), Some(b)) = (index.get(a as usize).copied().flatten(), index.get(b as usize).copied().flatten()) {
+                edges.push((a, b));
+            }
+        };
         for k in &known[..explicit.min(known.len())] { known_edge(&mut edges, k); }
         for &fr in &indices {
             edges.push((at(fr),at(fr)));
@@ -96,13 +101,15 @@ impl UniversalRegionRelations {
     fn non_local_bounds(&self, relation: &BitMatrix, order: &[usize], r: RegionVid) -> Vec<RegionVid> {
         let representative = |r| order.iter().copied().find(|&s| relation.contains(r,s) && relation.contains(s,r)).unwrap_or(r);
         let mut queue = vec![representative(self.idx(r).unwrap())];
+        let mut visited = vec![false; self.indices.len()];
         let mut external_parents = vec![];
         while let Some(fr) = queue.pop() {
+            if std::mem::replace(&mut visited[fr], true) { continue; }
             if !self.universal_regions.is_local_free_region(self.indices[fr]) { external_parents.push(self.indices[fr]); continue; }
             // Parents of the SCC in the transitive relation's reduction.
             let candidates: Vec<_> = order.iter().copied().filter(|s| relation.contains(fr,*s) && !relation.contains(*s,fr) && representative(*s) == *s).collect();
             for &p in &candidates {
-                if !candidates.iter().any(|&q| q != p && relation.contains(q,p)) { queue.push(p); }
+                if !visited[p] && !candidates.iter().any(|&q| q != p && relation.contains(q,p)) { queue.push(p); }
             }
         }
         external_parents
@@ -136,5 +143,83 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn non_local_bounds_deduplicates_diamonds_and_handles_cycles() {
+        // 20-stage diamond chain: r0 -> {a_k, b_k} -> r_{k+1} -> ... -> ext1, ext2.
+        // Without visited deduplication, traversing from r0 visits 2^20 paths.
+        const DEPTH: RegionVid = 20;
+        let fr_static = 0;
+        let ext1 = 1;
+        let ext2 = 2;
+        let first_local = 3;
+        let mut regions = vec![(fr_static, Class::Global), (ext1, Class::External), (ext2, Class::External)];
+        let mut known = vec![];
+        for k in 0..DEPTH {
+            let base = first_local + k * 3;
+            let (node, left, right, next) = (base, base + 1, base + 2, base + 3);
+            regions.push((node, Class::Local));
+            regions.push((left, Class::Local));
+            regions.push((right, Class::Local));
+            // Lower-bound edges: node: left, node: right, left: next, right: next.
+            known.push((node, left));
+            known.push((node, right));
+            known.push((left, next));
+            known.push((right, next));
+        }
+        let sink = first_local + DEPTH * 3;
+        regions.push((sink, Class::Local));
+        known.push((sink, ext1));
+        known.push((sink, ext2));
+        let rel = UniversalRegionRelations::create(UniversalRegions::new(fr_static, None, regions), sink as usize + 1, &known);
+        // First-seen DFS order over the transitive reduction: ext2 is pushed after ext1 so popped first.
+        assert_eq!(rel.non_local_lower_bounds(first_local), vec![ext2, ext1]);
+        assert_eq!(rel.non_local_upper_bounds(sink), vec![fr_static]);
+
+        // Converging DAG with direct + shared paths to distinct external bounds, preserving first-seen order:
+        // r(3) -> a(4), b(5); a -> ext1(1), c(6); b -> ext1(1), c(6); c -> ext2(2).
+        let dag_regions = vec![
+            (0, Class::Global), (1, Class::External), (2, Class::External),
+            (3, Class::Local), (4, Class::Local), (5, Class::Local), (6, Class::Local),
+        ];
+        let dag_known = vec![(3, 4), (3, 5), (4, 1), (4, 6), (5, 1), (5, 6), (6, 2)];
+        let dag = UniversalRegionRelations::create(UniversalRegions::new(0, None, dag_regions), 7, &dag_known);
+        // Stack pops b(5) before a(4); b pushes [ext1(1), c(6)] so c -> ext2(2) is seen before ext1(1); a's duplicates are skipped.
+        assert_eq!(dag.non_local_lower_bounds(3), vec![2, 1]);
+
+        // Cycle (SCC) of local regions (c1(4) <-> c2(5)) reachable from r(3) and converging on ext1(1), ext2(2).
+        let cyc_regions = vec![
+            (0, Class::Global), (1, Class::External), (2, Class::External),
+            (3, Class::Local), (4, Class::Local), (5, Class::Local),
+        ];
+        let cyc_known = vec![(3, 4), (4, 5), (5, 4), (4, 1), (5, 1), (5, 2)];
+        let cyc = UniversalRegionRelations::create(UniversalRegions::new(0, None, cyc_regions), 6, &cyc_known);
+        assert_eq!(cyc.non_local_lower_bounds(3), vec![2, 1]);
+        assert_eq!(cyc.non_local_lower_bounds(4), vec![2, 1]);
+        assert_eq!(cyc.non_local_lower_bounds(5), vec![2, 1]);
+        assert_eq!(cyc.non_local_upper_bounds(4), vec![0]);
+    }
+
+    #[test]
+    fn universal_region_index_sized_to_max_universal_id() {
+        let u = UniversalRegions::new(
+            0,
+            Some(5),
+            vec![(0, Class::Global), (2, Class::External), (5, Class::Local), (9, Class::Local)],
+        );
+        // Large num_regions with existential/non-universal region IDs in `known` must not inflate `index` or panic.
+        let rel = UniversalRegionRelations::create(
+            u,
+            100_000,
+            &[(2, 9), (500, 9), (9, 50_000), (99_999, 100_000)],
+        );
+        assert_eq!(rel.index.len(), 10);
+        assert!(rel.outlives(0, 9));
+        assert!(rel.outlives(2, 9));
+        assert!(rel.outlives(9, 5));
+        assert!(!rel.outlives(500, 9));
+        assert!(!rel.outlives(9, 50_000));
+        assert!(!rel.outlives(99_999, 100_000));
     }
 }
