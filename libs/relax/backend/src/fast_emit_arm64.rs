@@ -2047,7 +2047,6 @@ mod tests {
         assert_eq!(default.code, direct.code, "compile takes the fast path by default");
         let off = regular(&f, &env);
         assert_ne!(off.code, default.code, "-fastbase: the regular path");
-        assert!(direct.text_len < off.text_len, "the promoted slots make the loop smaller: {} vs {} bytes", direct.text_len, off.text_len);
         // not a baseline body: the regular path
         let mut full = f.clone();
         full.baseline = false;

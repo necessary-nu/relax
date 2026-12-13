@@ -4302,9 +4302,10 @@ impl<'a> Gen<'a> {
     }
 
     /// `Load a, [p + o]; Load b, [p + o +- w]` (or two stores) of the same width w (8/4-byte ints,
-    /// f64/f32, 16-byte vectors; 4-byte loads zero-extending) as one ldp / stp: both values in registers (no spill
-    /// windows), distinct, the loads' destinations not the base, the lower offset a multiple of w
-    /// within the signed 7-bit scaled range. None: no match.
+    /// f64/f32, 16-byte vectors; 4-byte loads either both zero-extending or both sign-extending) as
+    /// one ldp / ldpsw / stp: both values in registers (no spill windows), distinct, the loads'
+    /// destinations not the base, the lower offset a multiple of w within the signed 7-bit scaled
+    /// range. None: no match.
     fn pair_access(&mut self, options: &relax_session::Options, i1: &Inst, i2: &Inst, pos2: u32) -> Option<()> {
         if isel_flags(options) & A64_FUSE == 0 || self.win_start.contains_key(&pos2) {
             return None;
@@ -4320,7 +4321,10 @@ impl<'a> Gen<'a> {
         let vec = matches!(i1, Inst::VLoad(..) | Inst::VStore(..));
         // two zero stores of one width pair as `stp wzr / xzr` whatever their types
         let zeros = !load && !vec && self.zero_val(v1) && self.zero_val(v2) && mem_op(m1, false).1 == mem_op(m2, false).1;
-        if !zeros && m1 != m2 || b1 != b2 || load && v1 == v2 {
+        let same_kind = m1 == m2
+            || matches!((m1, m2), (Mem::Int(8, _), Mem::Int(8, _)))
+            || (!load && matches!((m1, m2), (Mem::Int(4, _), Mem::Int(4, _))));
+        if (!zeros && !same_kind) || (load && v1 == v2) {
             return None;
         }
         // (pair opcode, width, float?)
@@ -4334,6 +4338,7 @@ impl<'a> Gen<'a> {
             (Mem::Int(8, _), true) => (0xA940_0000u32, 8i64, false),
             (Mem::Int(8, _), false) => (0xA900_0000, 8, false),
             (Mem::Int(4, false), true) => (0x2940_0000, 4, false),
+            (Mem::Int(4, true), true) => (0x6940_0000, 4, false),
             (Mem::Int(4, _), false) => (0x2900_0000, 4, false),
             (Mem::F64, true) => (0x6D40_0000, 8, true),
             (Mem::F64, false) => (0x6D00_0000, 8, true),
@@ -4341,34 +4346,33 @@ impl<'a> Gen<'a> {
             (Mem::F32, false) => (0x2D00_0000, 4, true),
             _ => return None,
         };
-        if load && (v1 == b1 || v2 == b1) {
+        if load && (v1 == b1 || v2 == b1 || v1 == b2 || v2 == b2) {
             return None;
         }
-        let (base, off1) = self.resolve_off(b1, o1 as i64);
+        let (base1, off1) = self.resolve_off(b1, o1 as i64);
         let (base2, off2) = self.resolve_off(b2, o2 as i64);
-        if base != base2 {
+        if load && (v1 == base1 || v2 == base1 || v1 == base2 || v2 == base2) {
             return None;
         }
-        let (lo_v, hi_v, lo) = if off2 == off1 + w {
-            (v1, v2, off1)
-        } else if off1 == off2 + w {
-            (v2, v1, off2)
+        let (rb_reg, adj1, adj2) = match (self.slot_base(base1), self.slot_base(base2)) {
+            (Some(so1), Some(so2)) => (SP, so1 + off1, so2 + off2),
+            (None, None) if base1 == base2 => match self.al.loc[base1.0 as usize] {
+                Loc::Reg(r) => (r, off1, off2),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let (lo_v, hi_v, lo) = if adj2 == adj1 + w {
+            (v1, v2, adj1)
+        } else if adj1 == adj2 + w {
+            (v2, v1, adj2)
         } else {
             return None;
         };
-        let rb = match self.slot_base(base) {
-            Some(so) => {
-                let o = so + lo;
-                if o % w != 0 || !(-64 * w..=63 * w).contains(&o) {
-                    return None;
-                }
-                (SP, o)
-            }
-            None => match self.al.loc[base.0 as usize] {
-                Loc::Reg(r) if lo % w == 0 && (-64 * w..=63 * w).contains(&lo) => (r, lo),
-                _ => return None,
-            },
-        };
+        if lo % w != 0 || !(-64 * w..=63 * w).contains(&lo) {
+            return None;
+        }
+        let rb = (rb_reg, lo);
         let reg_of = |s: &Self, v: VReg| match (s.al.loc[v.0 as usize], fp) {
             _ if zeros => Some(ZR),
             // an integer zero store: zr (its register may not even hold it here)
@@ -6744,12 +6748,16 @@ pub fn compile_freq(options: &relax_session::Options, f: &Func, env: &Env, freq:
     }
     let thorough = env.opt_regs || cur.full;
     if thorough {
+        // selects on one compare next to each other (the csels share its flags)
+        regalloc::pair_selects_cow(&mut cur);
         // counter steps after the last read of the old value (no copy per iteration)
         regalloc::sink_increments_cow(options, &mut cur);
         // branches and selects on their compares' flags (cmp + b.cond, cmp + csel)
         regalloc::compares_into_readers_cow(options, &mut cur, arm64_sel_ok);
         // add / sub overflow checks on the op's own flag (cmn / cmp; b.vs); no flag-setting multiply
         regalloc::overflows_into_branches_cow(options, &mut cur, false);
+        // a carry read only by an add: next to it, for `adc` / `cinc`
+        regalloc::sink_carries_cow(options, &mut cur);
         // a slot's address + k read as a base: off the frame, whoever else holds the address
         regalloc::own_slot_bases_cow(options, &mut cur);
         // an f64's bits next to the vector build that reads them: a lane move between float registers
@@ -8406,6 +8414,95 @@ mod tests {
             if tst {
                 // tst x, #8 (ANDS xzr) before it, no and
                 assert_eq!(w[k - 1] & 0xFF80_001F, 0xF200_001F, "{:08x}", w[k - 1]);
+            }
+        }
+    }
+
+    #[test]
+    fn arm64_pair_access_ldpsw_remat_offset_and_mixed_signedness() {
+        // 1) Signed 32-bit loads through a slot + Remat::Offset base pair as LDPSW (0x6940_0000),
+        //    and adjacent 4-byte stores of differing signedness pair as STP (0x2900_0000).
+        let mut f = Func::new("ldpsw_remat".into(), 0);
+        let slot = f.slot(8, 4);
+        let [x0, x1, p, p4, a, b, s] = std::array::from_fn(|_| f.vreg(Cls::I));
+        f.params = vec![x0, x1];
+        f.rets = vec![Cls::I];
+        let u64t = IntTy { bits: 64, signed: false };
+        block(
+            &mut f,
+            vec![
+                Inst::SlotAddr(p, slot),
+                Inst::IBinI(IOp::Add, u64t, p4, p, 4),
+                Inst::Store(Mem::Int(4, false), p, 0, x0),
+                Inst::Store(Mem::Int(4, true), p4, 0, x1),
+                Inst::Load(Mem::Int(4, true), a, p, 0),
+                Inst::Load(Mem::Int(4, true), b, p4, 0),
+                Inst::IBin(IOp::Add, u64t, s, a, b),
+            ],
+            Term::Ret(vec![s]),
+        );
+        let body = emit(&f, &[]);
+        assert_eq!(words(&body).iter().filter(|w| **w & 0xffc0_0000 == 0x2900_0000).count(), 1, "expected one 32-bit STP via Remat::Offset");
+        assert_eq!(words(&body).iter().filter(|w| **w & 0xffc0_0000 == 0x6940_0000).count(), 1, "expected one LDPSW via Remat::Offset");
+        #[cfg(target_arch = "aarch64")]
+        {
+            let code = crate::exec::Code::new(&body.code).unwrap();
+            let run: extern "C" fn(u32, u32) -> i64 = unsafe { std::mem::transmute(code.ptr()) };
+            assert_eq!(run((-3i32) as u32, (-7i32) as u32), -10);
+            assert_eq!(run(100, (-42i32) as u32), 58);
+        }
+
+        // 2) Mixed-signedness 8-byte loads and 4-byte stores pair as LDP / STP.
+        let mut g = Func::new("mixed_sign_pair".into(), 0);
+        let [src, dst, x, y] = std::array::from_fn(|_| g.vreg(Cls::I));
+        g.params = vec![src, dst];
+        block(
+            &mut g,
+            vec![
+                Inst::Load(Mem::Int(8, false), x, src, 0),
+                Inst::Load(Mem::Int(8, true), y, src, 8),
+                Inst::Store(Mem::Int(4, false), dst, 0, x),
+                Inst::Store(Mem::Int(4, true), dst, 4, y),
+            ],
+            Term::Ret(vec![]),
+        );
+        let body = emit(&g, &[]);
+        assert_eq!(words(&body).iter().filter(|w| **w & 0xffc0_0000 == 0xA940_0000).count(), 1, "expected one 64-bit LDP");
+        assert_eq!(words(&body).iter().filter(|w| **w & 0xffc0_0000 == 0x2900_0000).count(), 1, "expected one 32-bit STP");
+    }
+
+    #[test]
+    fn arm64_u128_add_uses_adds_and_adc() {
+        let mut f = Func::new("u128_add".into(), 0);
+        let [a0, a1, b0, b1, lo, c, h, hi] = std::array::from_fn(|_| f.vreg(Cls::I));
+        f.params = vec![a0, a1, b0, b1];
+        f.rets = vec![Cls::I, Cls::I];
+        let u64t = IntTy { bits: 64, signed: false };
+        block(
+            &mut f,
+            vec![
+                Inst::IBin(IOp::Add, u64t, lo, a0, b0),
+                Inst::ICmp(Cond::Lt, false, c, lo, a0),
+                Inst::IBin(IOp::Add, u64t, h, a1, b1),
+                Inst::IBin(IOp::Add, u64t, hi, h, c),
+            ],
+            Term::Ret(vec![lo, hi]),
+        );
+        let body = emit(&f, &[]);
+        let ws = words(&body);
+        // ADDS Xd, Xn, Xm (0xAB00_0000) and ADC Xd, Xn, xzr (0x9A00_0000 with Rm=31)
+        assert!(ws.iter().any(|w| *w & 0xFFE0_FC00 == 0xAB00_0000), "expected ADDS in {:08x?}", ws);
+        assert!(ws.iter().any(|w| *w & 0xFFE0_FC00 == 0x9A00_0000), "expected ADC in {:08x?}", ws);
+        #[cfg(target_arch = "aarch64")]
+        {
+            #[repr(C)]
+            struct Pair(u64, u64);
+            let code = crate::exec::Code::new(&body.code).unwrap();
+            let run: extern "C" fn(u64, u64, u64, u64) -> Pair = unsafe { std::mem::transmute(code.ptr()) };
+            for (x, y) in [(0u128, 0u128), (u64::MAX as u128, 1), (0xffff_ffff_ffff_ffff_0000_0000_0000_0001u128, 0xffff_ffff_ffff_ffffu128)] {
+                let got = run(x as u64, (x >> 64) as u64, y as u64, (y >> 64) as u64);
+                let want = x.wrapping_add(y);
+                assert_eq!((got.0, got.1), (want as u64, (want >> 64) as u64));
             }
         }
     }

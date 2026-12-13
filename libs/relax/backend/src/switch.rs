@@ -640,32 +640,35 @@ pub fn switch_in_range(f: &Func) -> Vec<bool> {
         let len = tab.targets.len() as i64;
         let ok = preds[bi].iter().all(|&p| {
             let pb = &f.blocks[p as usize];
-            let Term::Branch(c, t, e) = pb.term else { return false };
-            if t == e {
-                return false;
-            }
-            // the compare that last defines c, and x not redefined after it
-            let mut fact = None;
-            for i in pb.insts.iter().rev() {
-                let mut dc = false;
-                let mut dx = false;
-                for_defs(i, |d| {
-                    dc |= d == c;
-                    dx |= d == *x;
-                });
-                if dc {
-                    if let Inst::ICmpI(cond, false, _, a, k) = *i {
-                        if a == *x {
-                            fact = Some((cond, k));
+            let (cond, k, t) = match pb.term {
+                Term::BranchCmp(Cmp::K(cond, false, a, k), t, e) if a == *x && t != e => (cond, k, t),
+                Term::Branch(c, t, e) if t != e => {
+                    // the compare that last defines c, and x not redefined after it
+                    let mut fact = None;
+                    for i in pb.insts.iter().rev() {
+                        let mut dc = false;
+                        let mut dx = false;
+                        for_defs(i, |d| {
+                            dc |= d == c;
+                            dx |= d == *x;
+                        });
+                        if dc {
+                            if let Inst::ICmpI(cond, false, _, a, k) = *i {
+                                if a == *x {
+                                    fact = Some((cond, k));
+                                }
+                            }
+                            break;
+                        }
+                        if dx {
+                            break;
                         }
                     }
-                    break;
+                    let Some((cond, k)) = fact else { return false };
+                    (cond, k, t)
                 }
-                if dx {
-                    break;
-                }
-            }
-            let Some((cond, k)) = fact else { return false };
+                _ => return false,
+            };
             // the largest x on the edge into the switch block
             let hi = match (cond, t as usize == bi) {
                 (Cond::Lt, true) | (Cond::Ge, false) => k.checked_sub(1),
@@ -737,5 +740,47 @@ mod tests {
         assert_eq!(table_len(10, 8, 2, true), Some(12), "eight distinct arms and two holes");
         assert_eq!(table_len(10, 7, 2, true), None, "only seven distinct arms");
         assert_eq!(table_len(10, 8, 3, true), None, "three holes exceed the dense threshold");
+    }
+
+    #[test]
+    fn switch_in_range_recognises_branch_cmp_after_compares_into_readers() {
+        let make = |cond: Cond, bound: i64, true_to_sw: bool| {
+            let mut f = Func::new("sw_range".into(), 0);
+            let x = f.vreg(Cls::I);
+            let c = f.vreg(Cls::I);
+            f.params.push(x);
+            f.rets.push(Cls::I);
+            let entry = f.block();
+            let sw = f.block();
+            let oob = f.block();
+            let mut targets = Vec::new();
+            for i in 0..4i64 {
+                let arm = f.block();
+                let r = f.vreg(Cls::I);
+                f.blocks[arm as usize].insts.push(Inst::Iconst(r, i));
+                f.blocks[arm as usize].pos.push(0);
+                f.blocks[arm as usize].term = Term::Ret(vec![r]);
+                targets.push(arm);
+            }
+            f.blocks[oob as usize].term = Term::Ret(vec![x]);
+            f.blocks[entry as usize].insts.push(Inst::ICmpI(cond, false, c, x, bound));
+            f.blocks[entry as usize].pos.push(0);
+            f.blocks[entry as usize].term = if true_to_sw { Term::Branch(c, sw, oob) } else { Term::Branch(c, oob, sw) };
+            f.blocks[sw as usize].term = Term::Switch(x, std::sync::Arc::new(SwitchTable::new(0, targets, oob)));
+            f.verify().unwrap();
+            let mut cur = std::borrow::Cow::Owned(f);
+            crate::regalloc::compares_into_readers_cow(&relax_session::Options::default(), &mut cur, |_, _| true);
+            assert!(matches!(cur.blocks[entry as usize].term, Term::BranchCmp(Cmp::K(..), ..)));
+            (cur.into_owned(), sw as usize)
+        };
+
+        let (f, sw) = make(Cond::Lt, 4, true);
+        assert!(switch_in_range(&f)[sw], "x <u 4 fits a 4-entry table");
+        let (f, sw) = make(Cond::Ge, 4, false);
+        assert!(switch_in_range(&f)[sw], "false edge of x >=u 4 fits a 4-entry table");
+        let (f, sw) = make(Cond::Le, 3, true);
+        assert!(switch_in_range(&f)[sw], "x <=u 3 fits a 4-entry table");
+        let (f, sw) = make(Cond::Lt, 5, true);
+        assert!(!switch_in_range(&f)[sw], "x <u 5 exceeds a 4-entry table");
     }
 }

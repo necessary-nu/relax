@@ -1291,11 +1291,14 @@ fn x64_defers_movbe_bmi1(b: &Block, k: usize, uses: &[u32]) -> bool {
         || x64_defers(b, k, uses)
 }
 
-/// `h = mulhi(a, b)` and then `l = a * b` (either operand order) on 64 bits, h no operand of the
-/// second.
+/// `h = mulhi(a, b)` and `l = a * b` (either instruction order, either operand order) on 64 bits,
+/// the first instruction's result not overwriting either operand.
 fn mul_pair(first: &Inst, second: &Inst) -> bool {
     match (first, second) {
-        (&Inst::IBin(IOp::MulHi, it, h, a, b), &Inst::IBin(IOp::Mul, low, _, x, y)) => it.bits == 64 && low.bits == 64 && h != a && h != b && ((x, y) == (a, b) || (x, y) == (b, a)),
+        (&Inst::IBin(IOp::MulHi, it, h, a, b), &Inst::IBin(IOp::Mul, low, _, x, y))
+        | (&Inst::IBin(IOp::Mul, low, h, a, b), &Inst::IBin(IOp::MulHi, it, _, x, y)) => {
+            it.bits == 64 && low.bits == 64 && h != a && h != b && ((x, y) == (a, b) || (x, y) == (b, a))
+        }
         _ => false,
     }
 }
@@ -1647,6 +1650,8 @@ struct Gen<'a> {
     mul_low: bool,
     /// the instruction being emitted is a `mulhi` whose pair keeps the low half
     keep_low: bool,
+    /// `(Mul, MulHi)` deferred the low multiply into the `MulHi` right after it: `(low_dst, mul_pos)`
+    mul_low_def: Option<(VReg, u32)>,
     /// the load deferred into the byte swap after it (`movbe`): its index in the block
     movbe: Option<usize>,
     /// the swapped value `movbe` left already shifted down: the shift after it is a copy
@@ -2702,11 +2707,18 @@ impl<'a> Gen<'a> {
                     self.fin_i(d, rd);
                     continue;
                 }
-                // `mulhi(a, b)` then `a * b`: one `mul` makes both. RELAX_OPT=-mulpair: off
+                // `mulhi(a, b)` + `a * b` (in either order): one `mul` makes both. RELAX_OPT=-mulpair: off
                 // (not where the branch reads the multiply's own overflow flag)
-                if ii + 1 < ne && mul_pair(inst, &b.insts[ii + 1]) && !(self.ovf_op.is_some() && ii + 2 == ne) && !crate::stats::opt_off(options, "-mulpair") {
-                    self.keep_low = true;
-                    self.mul_low = true;
+                if self.mul_low_def.is_none() && ii + 1 < ne && mul_pair(inst, &b.insts[ii + 1]) && !(self.ovf_op.is_some() && ii + 2 == ne) && !crate::stats::opt_off(options, "-mulpair") {
+                    if let &Inst::IBin(IOp::Mul, _, l, _, _) = inst {
+                        if !self.win_start.contains_key(&self.al.inst_pos(bi, ii + 1)) {
+                            self.mul_low_def = Some((l, self.cur_pos));
+                            continue;
+                        }
+                    } else {
+                        self.keep_low = true;
+                        self.mul_low = true;
+                    }
                 }
                 // an add whose carry the next two instructions read: a real `add`, its flags kept
                 if ii + 2 < ne && !crate::stats::opt_off(options, "-adc") {
@@ -7256,6 +7268,23 @@ impl<'a> Gen<'a> {
                 };
                 self.a.mov_rr(RAX, ra);
                 self.a.grp3(if it.signed { 5 } else { 4 }, rb2);
+                if let Some((low_d, low_pos)) = self.mul_low_def.take() {
+                    let saved_pos = self.cur_pos;
+                    self.cur_pos = low_pos;
+                    let rl = self.def_i(low_d, R11);
+                    let hi_reg = if rl == RDX {
+                        self.a.mov_rr(R10, RDX);
+                        R10
+                    } else {
+                        RDX
+                    };
+                    self.a.mov_rr(rl, RAX);
+                    self.fin_i(low_d, rl);
+                    self.cur_pos = saved_pos;
+                    self.a.mov_rr(rd, hi_reg);
+                    self.fin_i(d, rd);
+                    return;
+                }
                 if std::mem::take(&mut self.keep_low) {
                     self.a.mov_rr(R11, RAX);
                 }
@@ -8535,6 +8564,7 @@ fn compile_freq_with(options: &relax_session::Options, f: &Func, env: &Env, freq
         movbe: None,
         mul_low: false,
         keep_low: false,
+        mul_low_def: None,
         movbe_shifted: None,
         ovf_op: None,
         ovf_form: false,
@@ -8591,10 +8621,11 @@ fn compile_freq_with(options: &relax_session::Options, f: &Func, env: &Env, freq
     if has_switch && !crate::stats::opt_off(options, "-swrange") {
         g.switch_in_range = crate::switch::switch_in_range(g.f);
     }
+    static SINGLE_PASS_OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let mode = if !env.opt_regs || crate::stats::opt_off(options, "-shortjmp") {
         BranchMode::Plain
     } else if crate::stats::opt_off(options, "-singlepass")
-        || std::env::var_os("RELAX_X64_SINGLE_PASS").as_deref() == Some(std::ffi::OsStr::new("0")) {
+        || *SINGLE_PASS_OFF.get_or_init(|| std::env::var_os("RELAX_X64_SINGLE_PASS").as_deref() == Some(std::ffi::OsStr::new("0"))) {
         BranchMode::TwoPass
     } else {
         BranchMode::Compact
@@ -10198,6 +10229,63 @@ mod tests {
         assert!(before(2), "the third call: after the 256-bit store");
         assert!(before(3), "the last call: after the asm! block");
         assert!(vz.iter().all(|&z| z < calls[3]), "none at the return: the last call left the state clean");
+    }
+}
+
+#[cfg(test)]
+mod cross_tests {
+    use super::*;
+
+    #[test]
+    fn x64_mul_pair_handles_both_orders_and_u128_add_uses_adc() {
+        for mul_first in [false, true] {
+            let mut f = Func::new("mulpair".into(), 0);
+            let (a, b, lo, hi) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+            f.params = vec![a, b];
+            f.rets = vec![Cls::I, Cls::I];
+            let u64t = IntTy { bits: 64, signed: false };
+            let insts = if mul_first {
+                vec![Inst::IBin(IOp::Mul, u64t, lo, a, b), Inst::IBin(IOp::MulHi, u64t, hi, a, b)]
+            } else {
+                vec![Inst::IBin(IOp::MulHi, u64t, hi, a, b), Inst::IBin(IOp::Mul, u64t, lo, a, b)]
+            };
+            let bb = f.block() as usize;
+            f.blocks[bb].pos = vec![1, 2];
+            f.blocks[bb].insts = insts;
+            f.blocks[bb].term = Term::Ret(vec![lo, hi]);
+            f.verify().unwrap();
+            let mut options = relax_session::Options::default();
+            options.opt.push("+checkra".into());
+            let body = compile(&options, &f, &Env::standalone(true)).unwrap();
+            let code = &body.code[..body.text_len as usize];
+            // One `mul r/m64` (0xf7 /4) and zero two-operand `imul` (0x0f 0xaf).
+            assert_eq!(code.windows(2).filter(|w| w[0] == 0xf7 && (w[1] & 0xf8) == 0xe0).count(), 1, "mul_first={mul_first}: {code:02x?}");
+            assert!(!code.windows(2).any(|w| w == [0x0f, 0xaf]), "mul_first={mul_first}: unexpected imul in {code:02x?}");
+        }
+
+        // 4-instruction u128 add hoists the high-limb add so x64 emits add + adc without cmp/setb.
+        let mut g = Func::new("u128_add".into(), 0);
+        let [a0, a1, b0, b1, lo, c, h, hi] = std::array::from_fn(|_| g.vreg(Cls::I));
+        g.params = vec![a0, a1, b0, b1];
+        g.rets = vec![Cls::I, Cls::I];
+        let u64t = IntTy { bits: 64, signed: false };
+        let bb = g.block() as usize;
+        g.blocks[bb].insts = vec![
+            Inst::IBin(IOp::Add, u64t, lo, a0, b0),
+            Inst::ICmp(Cond::Lt, false, c, lo, a0),
+            Inst::IBin(IOp::Add, u64t, h, a1, b1),
+            Inst::IBin(IOp::Add, u64t, hi, h, c),
+        ];
+        g.blocks[bb].pos = vec![1, 2, 3, 4];
+        g.blocks[bb].term = Term::Ret(vec![lo, hi]);
+        g.verify().unwrap();
+        let mut options = relax_session::Options::default();
+        options.opt.push("+checkra".into());
+        let body = compile(&options, &g, &Env::standalone(true)).unwrap();
+        let code = &body.code[..body.text_len as usize];
+        // `adc reg, 0` (0x83 /2 0x00) and no `setb` (0x0f 0x92).
+        assert_eq!(code.windows(3).filter(|w| w[0] == 0x83 && (w[1] & 0xf8) == 0xd0 && w[2] == 0x00).count(), 1, "expected adc reg, 0 in {code:02x?}");
+        assert!(!code.windows(2).any(|w| w == [0x0f, 0x92]), "unexpected setb in {code:02x?}");
     }
 }
 

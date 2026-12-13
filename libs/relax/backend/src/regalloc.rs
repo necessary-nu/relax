@@ -1307,7 +1307,7 @@ struct PreAnalysis {
     tab: Option<OpTab>,
     live_in: Option<LiveSets>,
     preds: Option<Vec<Vec<u32>>>,
-    loops_all: Option<Vec<(u32, Vec<bool>)>>,
+    loops_all: Option<Vec<(u32, Vec<bool>, usize)>>,
     depth: Option<Vec<u32>>,
     remat: Option<(Vec<Remat>, Vec<bool>)>,
 }
@@ -1318,7 +1318,7 @@ struct PlacedAlloc<'a> {
     tab: OpTab,
     live_in: LiveSets,
     preds_cache: Option<Vec<Vec<u32>>>,
-    loops_all_cache: Option<Vec<(u32, Vec<bool>)>>,
+    loops_all_cache: Option<Vec<(u32, Vec<bool>, usize)>>,
     block_start: Vec<u32>,
     block_end: Vec<u32>,
     ranges: Ranges,
@@ -2156,7 +2156,7 @@ fn finalize_alloc(options: &relax_session::Options, placed: PlacedAlloc<'_>, cfg
     let mut def_wins: Vec<(u32, u32, u32, u8)> = Vec::new();
     let def_windows = !crate::stats::opt_off(options, "-defwin");
 
-    if thorough && windows_on(options) {
+    if thorough && windows_on(options) && (spill_bytes > 0 || remat.iter().any(|r| r.is_some())) {
         let regs: Vec<u8> = cfg.int_caller.iter().chain(used_callee_int.iter()).copied().collect();
         let mut callee_mask = 0u32;
         for &c in &used_callee_int {
@@ -3116,7 +3116,7 @@ struct SaveHoist<'a> {
 /// value: every pass). With `hoist`, such a value is stored once in the preheader
 /// (Alloc::entry_saves) where the saves that makes redundant in the loop run more often than the
 /// preheader. Outer loops first: what an outer preheader made clean an inner one finds so.
-fn redundant_saves(f: &Func, reach: &[bool], preds: &[Vec<u32>], loops_all_cache: &mut Option<Vec<(u32, Vec<bool>)>>, tab: &OpTab, block_start: &[u32], saves: &FxHashMap<u32, Vec<(VReg, i32)>>, remat: &[Remat], hoist: Option<SaveHoist<'_>>) -> (PosVregSet, PosVregSet, PosLists<(VReg, i32)>) {
+fn redundant_saves(f: &Func, reach: &[bool], preds: &[Vec<u32>], loops_all_cache: &mut Option<Vec<(u32, Vec<bool>, usize)>>, tab: &OpTab, block_start: &[u32], saves: &FxHashMap<u32, Vec<(VReg, i32)>>, remat: &[Remat], hoist: Option<SaveHoist<'_>>) -> (PosVregSet, PosVregSet, PosLists<(VReg, i32)>) {
     let mut skip_s: Vec<u64> = Vec::new();
     let mut skip_r: Vec<u64> = Vec::new();
     // (preheader terminator position, value, save slot) in the order they are chosen
@@ -3285,8 +3285,8 @@ fn redundant_saves(f: &Func, reach: &[bool], preds: &[Vec<u32>], loops_all_cache
     };
     forward_solve(&extra, &mut out, &mut dirty, &mut tmp);
     if let Some(h) = &hoist {
-        let mut loops = loops_all_cache.take().unwrap_or_else(|| natural_loops(f, reach, preds, true));
-        loops.sort_by_key(|(head, body)| (std::cmp::Reverse(body.iter().filter(|x| **x).count()), *head));
+        let mut loops = loops_all_cache.take().unwrap_or_else(|| natural_loops_counted(f, reach, preds, true));
+        loops.sort_by_key(|(head, _, count)| (std::cmp::Reverse(*count), *head));
         let mut cand_pos = vec![u32::MAX; k];
         let mut sub_idx = vec![u32::MAX; nb];
         let mut body_blocks: Vec<u32> = Vec::new();
@@ -3297,7 +3297,7 @@ fn redundant_saves(f: &Func, reach: &[bool], preds: &[Vec<u32>], loops_all_cache
         let mut cand_mask = vec![0u64; w];
         let mut before_w: Vec<f32> = Vec::new();
         let mut after_w: Vec<f32> = Vec::new();
-        for (head, body) in &loops {
+        for (head, body, _) in &loops {
             let head = *head as usize;
             // the preheader: the one block the loop is entered from. It may branch elsewhere too
             // (a rotated loop's guard): the slot is the value's own, and a block that stores
@@ -5895,9 +5895,10 @@ fn allocate_split_inner(options: &relax_session::Options, f: &Func, cfg: &RegCon
 /// call -- an Rc drop_slow, a Vec grow inlined into the loop -- needs a callee-saved register for
 /// the whole loop or spills: x64 has five.) Returns the rewritten copy, or None.
 fn trace_on(f: &Func) -> bool {
-    match std::env::var("RELAX_RA_TRACE") {
-        Ok(w) => f.name.ends_with(w.as_str()),
-        Err(_) => false,
+    static TRACE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    match TRACE.get_or_init(|| std::env::var("RELAX_RA_TRACE").ok()) {
+        Some(w) => f.name.ends_with(w.as_str()),
+        None => false,
     }
 }
 
@@ -5926,16 +5927,16 @@ fn split_cold_calls_proactive(options: &relax_session::Options, f: &Func, cfg: &
     }
     pre.reach = reachable(f);
     let preds = pre.preds.insert(preds_of(f, &pre.reach));
-    let loops = pre.loops_all.insert(natural_loops(f, &pre.reach, preds, true));
+    let loops = pre.loops_all.insert(natural_loops_counted(f, &pre.reach, preds, true));
     let mut sites_in = Vec::new();
     for (b, blk) in f.blocks.iter().enumerate() {
         if pre.reach[b] && fr(b) == 0.0 && (0..blk.insts.len()).any(|i| splittable_call(blk, i)) {
-            if let Some(li) = loops.iter().position(|(_, m)| m[b]) {
+            if let Some(li) = loops.iter().position(|(_, m, _)| m[b]) {
                 sites_in.push((b, li));
             }
         }
     }
-    let sampled: Vec<_> = loops.iter().map(|(_, m)| m.iter().enumerate().any(|(b, &inside)| inside && fr(b) > 0.0)).collect();
+    let sampled: Vec<_> = loops.iter().map(|(_, m, _)| m.iter().enumerate().any(|(b, &inside)| inside && fr(b) > 0.0)).collect();
     sites_in.retain(|&(_, li)| sampled[li]);
     if sites_in.is_empty() {
         return ColdSplitOutcome::Unchanged(pre);
@@ -6114,7 +6115,7 @@ fn split_cold_calls(f: &Func, freq: &[f32], cand: &[bool], placed: &mut PlacedAl
     }
     let reach = &placed.reach;
     let preds = placed.preds_cache.get_or_insert_with(|| preds_of(f, reach));
-    let loops = placed.loops_all_cache.get_or_insert_with(|| natural_loops(f, reach, preds, true));
+    let loops = placed.loops_all_cache.get_or_insert_with(|| natural_loops_counted(f, reach, preds, true));
     if loops.is_empty() {
         return None;
     }
@@ -6129,7 +6130,7 @@ fn split_cold_calls(f: &Func, freq: &[f32], cand: &[bool], placed: &mut PlacedAl
             continue;
         }
         // the innermost loop holding it (loops are sorted smallest first)
-        if let Some((_, m)) = loops.iter().find(|(_, m)| m[bi]) {
+        if let Some((_, m, _)) = loops.iter().find(|(_, m, _)| m[bi]) {
             let hot = m.iter().enumerate().filter(|(_, x)| **x).map(|(b, _)| fr(b)).fold(0.0f32, f32::max);
             if trace_on(f) {
                 eprintln!("cold-split {}: call block b{} freq {} loop hot {} term {:?}", f.name, bi, fr(bi), hot, f.blocks[bi].term);
@@ -6431,29 +6432,27 @@ fn allocate_split_loops_inner(options: &relax_session::Options, f: &Func, mut p1
         }
         al
     };
-    if let Ok(w) = std::env::var("RELAX_RA_TRACE") {
-        if f.name.ends_with(w.as_str()) {
-            let n2 = al2.loc.iter().filter(|l| matches!(l, Loc::Stack(_))).count();
-            eprintln!("ra {}: spilled -> {} of {} vregs ({} pieces)", f.name, n2, g.vregs.len(), g.vregs.len() - f.vregs.len());
-            for v in f.vregs.len()..g.vregs.len() {
-                eprintln!("  piece v{} of v{}: {:?}", v, origin[v], al2.loc[v]);
+    if trace_on(f) {
+        let n2 = al2.loc.iter().filter(|l| matches!(l, Loc::Stack(_))).count();
+        eprintln!("ra {}: spilled -> {} of {} vregs ({} pieces)", f.name, n2, g.vregs.len(), g.vregs.len() - f.vregs.len());
+        for v in f.vregs.len()..g.vregs.len() {
+            eprintln!("  piece v{} of v{}: {:?}", v, origin[v], al2.loc[v]);
+        }
+        let reach = reachable(&g);
+        let li = live_in_sets(&g, &reach);
+        let depth = loop_depths(&g, &reach);
+        for bi in 0..g.blocks.len() {
+            if !reach[bi] || depth[bi] == 0 {
+                continue;
             }
-            let reach = reachable(&g);
-            let li = live_in_sets(&g, &reach);
-            let depth = loop_depths(&g, &reach);
-            for bi in 0..g.blocks.len() {
-                if !reach[bi] || depth[bi] == 0 {
-                    continue;
+            let mut ints = Vec::new();
+            for v in 0..g.vregs.len() {
+                if li.has(bi, v as u32) && g.vregs[v] == Cls::I {
+                    ints.push(format!("v{}{}", v, match al2.loc[v] { Loc::Reg(r) => format!("=r{}", r), Loc::Stack(_) => "=S".to_string(), _ => String::new() }));
                 }
-                let mut ints = Vec::new();
-                for v in 0..g.vregs.len() {
-                    if li.has(bi, v as u32) && g.vregs[v] == Cls::I {
-                        ints.push(format!("v{}{}", v, match al2.loc[v] { Loc::Reg(r) => format!("=r{}", r), Loc::Stack(_) => "=S".to_string(), _ => String::new() }));
-                    }
-                }
-                let calls = g.blocks[bi].insts.iter().filter(|i| is_call_position(i)).count();
-                eprintln!("  b{} depth {} calls {} live-in ints {}: {}", bi, depth[bi], calls, ints.len(), ints.join(" "));
             }
+            let calls = g.blocks[bi].insts.iter().filter(|i| is_call_position(i)).count();
+            eprintln!("  b{} depth {} calls {} live-in ints {}: {}", bi, depth[bi], calls, ints.len(), ints.join(" "));
         }
     }
     // the pieces that stay hold their originals' values (debug locations follow them)
@@ -6602,7 +6601,7 @@ pub fn sink_cold_blocks(options: &relax_session::Options, f: &Func, freq: Option
 /// Natural loops (back edge b -> h with h dominating b): (header, member blocks), innermost
 /// (smallest) first. Loops headed by the entry block or entered through an unwind edge are left out.
 #[inline(never)]
-pub fn natural_loops(f: &Func, reach: &[bool], preds: &[Vec<u32>], all: bool) -> Vec<(u32, Vec<bool>)> {
+fn natural_loops_counted(f: &Func, reach: &[bool], preds: &[Vec<u32>], all: bool) -> Vec<(u32, Vec<bool>, usize)> {
     // No edge to an earlier or equal block => DAG, zero natural loops (avoids computing idoms).
     if f.blocks.iter().enumerate().all(|(bi, b)| !reach[bi] || b.term.succs().all(|t| t as usize > bi)) {
         return Vec::new();
@@ -6613,7 +6612,7 @@ pub fn natural_loops(f: &Func, reach: &[bool], preds: &[Vec<u32>], all: bool) ->
         pre[a as usize] <= pre[b as usize] && post[b as usize] <= post[a as usize]
     };
     let nb = f.blocks.len();
-    let mut by_header: Vec<(u32, Vec<bool>)> = Vec::new();
+    let mut by_header: Vec<(u32, Vec<bool>, usize)> = Vec::new();
     for (bi, b) in f.blocks.iter().enumerate() {
         if !reach[bi] {
             continue;
@@ -6627,7 +6626,7 @@ pub fn natural_loops(f: &Func, reach: &[bool], preds: &[Vec<u32>], all: bool) ->
                 None => {
                     let mut m = vec![false; nb];
                     m[h as usize] = true;
-                    by_header.push((h, m));
+                    by_header.push((h, m, 1));
                     by_header.len() - 1
                 }
             };
@@ -6637,6 +6636,7 @@ pub fn natural_loops(f: &Func, reach: &[bool], preds: &[Vec<u32>], all: bool) ->
                     continue;
                 }
                 by_header[k].1[x as usize] = true;
+                by_header[k].2 += 1;
                 for &p in &preds[x as usize] {
                     if reach[p as usize] {
                         work.push(p);
@@ -6646,11 +6646,15 @@ pub fn natural_loops(f: &Func, reach: &[bool], preds: &[Vec<u32>], all: bool) ->
         }
     }
     // entered through an unwind edge: no place for entry copies (check preds[*h] instead of all blocks)
-    by_header.retain(|(h, m)| {
+    by_header.retain(|(h, m, _)| {
         all || !preds[*h as usize].iter().any(|&p| !m[p as usize] && matches!(f.blocks[p as usize].term, Term::Invoke(_, u) if u == *h))
     });
-    by_header.sort_by_key(|(_, m)| m.iter().filter(|x| **x).count());
+    by_header.sort_by_key(|(_, _, count)| *count);
     by_header
+}
+
+pub fn natural_loops(f: &Func, reach: &[bool], preds: &[Vec<u32>], all: bool) -> Vec<(u32, Vec<bool>)> {
+    natural_loops_counted(f, reach, preds, all).into_iter().map(|(h, m, _)| (h, m)).collect()
 }
 
 #[inline(never)]
@@ -6695,23 +6699,23 @@ pub fn term_vregs_mut(t: &mut Term, mut fv: impl FnMut(&mut VReg)) {
 /// temporaries in memory otherwise). Returns (origin, source block, through-piece flags).
 fn split_loops(
     f0: &Func, spilled: &[bool], inreg: Option<&[bool]>, hot: Option<&[bool]>, reach0: &[bool], tab0: &OpTab, live_in: &LiveSets,
-    preds_cache: &mut Option<Vec<Vec<u32>>>, loops_all_cache: &mut Option<Vec<(u32, Vec<bool>)>>,
+    preds_cache: &mut Option<Vec<Vec<u32>>>, loops_all_cache: &mut Option<Vec<(u32, Vec<bool>, usize)>>,
 ) -> Option<(Func, Vec<u32>, Vec<u32>, Vec<bool>)> {
     let preds = preds_cache.get_or_insert_with(|| preds_of(f0, reach0));
-    let loops_all = loops_all_cache.get_or_insert_with(|| natural_loops(f0, reach0, preds, true));
-    let mut loops: Vec<_> = loops_all.iter().filter(|(h, m)| {
+    let loops_all = loops_all_cache.get_or_insert_with(|| natural_loops_counted(f0, reach0, preds, true));
+    let mut loops: Vec<_> = loops_all.iter().filter(|(h, m, _)| {
         *h != 0 && !preds[*h as usize].iter().any(|&p| !m[p as usize] && matches!(f0.blocks[p as usize].term, Term::Invoke(_, u) if u == *h))
     }).collect();
     if trace_on(f0) {
-        for (hd, m) in &loops {
+        for (hd, m, count) in &loops {
             let hb = m.iter().enumerate().any(|(b, x)| *x && hot.map_or(true, |h| h.get(b).copied().unwrap_or(false)));
-            eprintln!("split-loop {} loop h{} blocks {} hot {}", f0.name, hd, m.iter().filter(|x| **x).count(), hb);
+            eprintln!("split-loop {} loop h{} blocks {} hot {}", f0.name, hd, count, hb);
         }
     }
     if let Some(h) = hot {
-        loops.retain(|(_, m)| m.iter().enumerate().any(|(b, x)| *x && h.get(b).copied().unwrap_or(false)));
+        loops.retain(|(_, m, _)| m.iter().enumerate().any(|(b, x)| *x && h.get(b).copied().unwrap_or(false)));
     }
-    if !loops.iter().any(|(_, members)| members.iter().enumerate().any(|(b, &inside)| {
+    if !loops.iter().any(|(_, members, _)| members.iter().enumerate().any(|(b, &inside)| {
         if !inside {
             return false;
         }
@@ -6728,7 +6732,7 @@ fn split_loops(
     // loop membership as loop indices, and each loop's blocks (blocks made below join them)
     let mut member: Vec<Vec<u16>> = vec![Vec::new(); nb0];
     let mut blocks_of: Vec<Vec<u32>> = vec![Vec::new(); loops.len()];
-    for (li, (_, m)) in loops.iter().enumerate() {
+    for (li, (_, m, _)) in loops.iter().enumerate() {
         for (bi, x) in m.iter().enumerate() {
             if *x {
                 member[bi].push(li as u16);
@@ -8345,6 +8349,45 @@ pub fn sink_carries_cow(options: &relax_session::Options, cur: &mut std::borrow:
             let Some((c, x, y)) = carry_compare(&insts[k]) else { continue };
             if uses[c.0 as usize] != 1 {
                 continue;
+            }
+            // 4-instruction u128 add:
+            //   lo = a0 + b0; c = lo <u a0; h = a1 + b1; hi = h + c
+            // Hoisting the independent high-limb add before `lo = a0 + b0` exposes the 3-inst
+            // `carry_chain` (`lo = a0 + b0; c = lo <u a0; hi = h + c`) for `add; adc` / `adds; adc`.
+            if k >= 1 && k + 2 < insts.len() {
+                if let Inst::IBin(IOp::Add, it, s, a, b) = insts[k - 1] {
+                    let (low, high) = match insts[k] {
+                        Inst::ICmp(Cond::Lt, false, _, lx, ly) => (lx, Some(ly)),
+                        Inst::ICmp(Cond::Gt, false, _, lx, ly) => (ly, Some(lx)),
+                        _ => (VReg(0), None),
+                    };
+                    let prev_carry = k >= 2
+                        && carry_compare(&insts[k - 2]).is_some_and(|(cp, ..)| carry_add(&insts[k - 1], cp).is_some());
+                    if !prev_carry
+                        && it.bits == 64
+                        && low == s
+                        && matches!(high, Some(h) if h != s && (h == a || h == b))
+                        && c != s
+                        && c != a
+                        && c != b
+                        && matches!(insts[k + 1], Inst::IBin(IOp::Add, ..) | Inst::IBinI(IOp::Add, ..))
+                        && carry_add(&insts[k + 2], c).is_some_and(|(_, _, add)| add.bits == 64)
+                    {
+                        let mut dep = false;
+                        for_uses(&insts[k + 1], |u| dep |= u == s || u == c);
+                        for_defs(&insts[k + 1], |d| dep |= d == a || d == b || d == s || d == c);
+                        if !dep {
+                            let blk = &mut cur.to_mut().blocks[bi];
+                            let hi_add = blk.insts.remove(k + 1);
+                            blk.insts.insert(k - 1, hi_add);
+                            if blk.pos.len() == blk.insts.len() {
+                                let p = blk.pos.remove(k + 1);
+                                blk.pos.insert(k - 1, p);
+                            }
+                            continue;
+                        }
+                    }
+                }
             }
             let Some((_, cmp)) = Cmp::of(&insts[k]) else { continue };
             let mut to = None;

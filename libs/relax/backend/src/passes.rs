@@ -10220,7 +10220,7 @@ fn natural_loops_with_dom(f: &Func) -> (Vec<u32>, Vec<u32>, Vec<u32>, Vec<Vec<u3
         }
     }
     // natural loops per header
-    let mut loops: Vec<(u32, Vec<bool>)> = Vec::new();
+    let mut loops: Vec<(u32, Vec<bool>, usize)> = Vec::new();
     let mut stack: Vec<u32> = Vec::new();
     for h in 0..n {
         stack.clear();
@@ -10234,19 +10234,22 @@ fn natural_loops_with_dom(f: &Func) -> (Vec<u32>, Vec<u32>, Vec<u32>, Vec<Vec<u3
         }
         let mut body = vec![false; n];
         body[h] = true;
+        let mut count = 1usize;
         while let Some(x) = stack.pop() {
             if body[x as usize] {
                 continue;
             }
             body[x as usize] = true;
+            count += 1;
             for &p in &preds[x as usize] {
                 stack.push(p);
             }
         }
-        loops.push((h as u32, body));
+        loops.push((h as u32, body, count));
     }
     // inner loops first
-    loops.sort_by_key(|l| l.1.iter().filter(|x| **x).count());
+    loops.sort_by_key(|l| l.2);
+    let loops = loops.into_iter().map(|(h, body, _)| (h, body)).collect();
     (idom, pre, post, preds, loops)
 }
 
@@ -10265,7 +10268,11 @@ pub fn reassociate_invariants(options: &relax_session::Options, f: &mut Func) ->
         return false;
     }
     let (_, loops) = natural_loops(f);
-    if loops.is_empty() {
+    reassociate_invariants_with_loops(options, f, &loops)
+}
+
+fn reassociate_invariants_with_loops(options: &relax_session::Options, f: &mut Func, loops: &[(u32, Vec<bool>)]) -> bool {
+    if crate::stats::opt_off(options, "-reassoc") || loops.is_empty() {
         return false;
     }
     let nv = f.vregs.len();
@@ -10292,13 +10299,19 @@ pub fn reassociate_invariants(options: &relax_session::Options, f: &mut Func) ->
         }
     }
     let mut changed = false;
-    for (_, body) in &loops {
+    let mut inl = vec![0u32; nv];
+    let mut epoch = 0u32;
+    for (_, body) in loops {
+        epoch = epoch.wrapping_add(1);
+        if epoch == 0 {
+            inl.fill(0);
+            epoch = 1;
+        }
         // defined in the loop (not invariant)
-        let mut inl = vec![false; nv];
         for (bi, b) in f.blocks.iter().enumerate() {
             if body[bi] {
                 for i in &b.insts {
-                    for_defs(i, |d| inl[d.0 as usize] = true);
+                    for_defs(i, |d| inl[d.0 as usize] = epoch);
                 }
             }
         }
@@ -10309,9 +10322,9 @@ pub fn reassociate_invariants(options: &relax_session::Options, f: &mut Func) ->
             for k in 0..f.blocks[bi].insts.len() {
                 // t2 = t1 + c (c invariant or a constant)
                 let (it2, t2, t1, c) = match f.blocks[bi].insts[k] {
-                    Inst::IBin(IOp::Add, it, t2, x, y) if !inl[y.0 as usize] && inl[x.0 as usize] => (it, t2, x, Some(y)),
-                    Inst::IBin(IOp::Add, it, t2, x, y) if !inl[x.0 as usize] && inl[y.0 as usize] => (it, t2, y, Some(x)),
-                    Inst::IBinI(IOp::Add, it, t2, x, _) if inl[x.0 as usize] => (it, t2, x, None),
+                    Inst::IBin(IOp::Add, it, t2, x, y) if inl[y.0 as usize] != epoch && inl[x.0 as usize] == epoch => (it, t2, x, Some(y)),
+                    Inst::IBin(IOp::Add, it, t2, x, y) if inl[x.0 as usize] != epoch && inl[y.0 as usize] == epoch => (it, t2, y, Some(x)),
+                    Inst::IBinI(IOp::Add, it, t2, x, _) if inl[x.0 as usize] == epoch => (it, t2, x, None),
                     _ => continue,
                 };
                 if t1 == t2 || ndef[t1.0 as usize] != 1 || nuse[t1.0 as usize] != 1 {
@@ -10327,9 +10340,9 @@ pub fn reassociate_invariants(options: &relax_session::Options, f: &mut Func) ->
                 if it1 != it2 {
                     continue;
                 }
-                let (a, b) = if !inl[a0.0 as usize] && inl[b0.0 as usize] {
+                let (a, b) = if inl[a0.0 as usize] != epoch && inl[b0.0 as usize] == epoch {
                     (a0, b0)
-                } else if !inl[b0.0 as usize] && inl[a0.0 as usize] {
+                } else if inl[b0.0 as usize] != epoch && inl[a0.0 as usize] == epoch {
                     (b0, a0)
                 } else {
                     continue;
@@ -10388,9 +10401,12 @@ pub fn licm(options: &relax_session::Options, f: &mut Func) -> bool {
     if forward_only(f) {
         return false;
     }
-    let reassoc = reassociate_invariants(options, f);
-    let n = f.blocks.len();
     let (preds, loops) = natural_loops(f);
+    if loops.is_empty() {
+        return false;
+    }
+    let reassoc = reassociate_invariants_with_loops(options, f, &loops);
+    let n = f.blocks.len();
     let nv = f.vregs.len();
     let mut uses = Vec::new();
     let mut defs = Vec::new();
