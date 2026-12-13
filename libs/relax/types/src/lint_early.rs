@@ -277,9 +277,9 @@ fn ty_has_impl_trait(ast: &Ast, t: TyId) -> bool {
 
 /// rustc `SpecialModuleName`: `mod lib;` / `mod main;` in the crate root.
 fn special_module_name(prog: &Program, krate: u32) {
-    let Some(i) = (0..prog.defs.len()).find(|&i| { let d = prog.defs[i]; d.kind == DefKind::Mod && d.parent == crate::program::NO_DEF && d.krate == krate }) else { return };
-    let root = DefId(i as u32);
-    let m = &prog.mods[prog.def(root).sub as usize];
+    let Some(c) = prog.crates.get(krate as usize) else { return };
+    let Some(m) = prog.mods.get(c.root_mod as usize) else { return };
+    let root = m.def;
     let pf = &prog.files[m.file as usize];
     let ast = &pf.ast;
     for it in ast.root_items.iter() {
@@ -422,8 +422,17 @@ fn tk(pf: &ParsedFile, i: usize) -> crate::lexer::Tok {
 pub(crate) fn enclosing_def(prog: &Program, file: u32, pos: u32, krate: u32) -> DefId {
     let mut best = crate_root(prog, krate);
     let mut size = u32::MAX;
-    for (lo, hi, d) in def_spans(prog, file) {
-        if lo <= pos && pos < hi && hi - lo < size { size = hi - lo; best = d; }
+    let ast = &prog.files[file as usize].ast;
+    for &i in prog.defs_in_file(file) {
+        let id = DefId(i);
+        let d = prog.defs[i as usize];
+        if d.file != file || !prog.is_live_def(id) { continue; }
+        let named_mod = d.kind == DefKind::Mod && d.parent != crate::program::NO_DEF && prog.block_owner.get(&d.sub).is_none();
+        if !(named_mod || matches!(d.kind, DefKind::Fn | DefKind::AssocFn | DefKind::ForeignFn | DefKind::Struct | DefKind::Union | DefKind::Enum
+            | DefKind::TypeAlias | DefKind::AssocTy | DefKind::Trait | DefKind::Impl | DefKind::Const | DefKind::Static | DefKind::AssocConst | DefKind::ForeignStatic)) { continue; }
+        crate::lint::parse_owner(prog, file, d.item);
+        let it = ast.item(d.item);
+        if it.lo <= pos && pos < it.hi && it.hi - it.lo < size { size = it.hi - it.lo; best = id; }
     }
     best
 }
@@ -431,22 +440,26 @@ pub(crate) fn enclosing_def(prog: &Program, file: u32, pos: u32, krate: u32) -> 
 pub(crate) fn crate_root_def(prog: &Program, krate: u32) -> DefId { crate_root(prog, krate) }
 
 fn crate_root(prog: &Program, krate: u32) -> DefId {
-    DefId((0..prog.defs.len()).find(|&i| { let d = prog.defs[i]; d.kind == DefKind::Mod && d.parent == crate::program::NO_DEF && d.krate == krate }).unwrap_or(0) as u32)
+    prog.crates.get(krate as usize)
+        .and_then(|c| prog.mods.get(c.root_mod as usize))
+        .map(|m| m.def)
+        .unwrap_or(DefId(0))
 }
 
 /// The source ranges of the items of a file's definitions.
 fn def_spans(prog: &Program, file: u32) -> Vec<(u32, u32, DefId)> {
     let ast = &prog.files[file as usize].ast;
     let mut out = Vec::new();
-    for i in 0..prog.defs.len() {
-        let d = prog.defs[i];
-        if d.file != file || !prog.is_live_def(DefId(i as u32)) { continue; }
+    for &i in prog.defs_in_file(file) {
+        let id = DefId(i);
+        let d = prog.defs[i as usize];
+        if d.file != file || !prog.is_live_def(id) { continue; }
         let named_mod = d.kind == DefKind::Mod && d.parent != crate::program::NO_DEF && prog.block_owner.get(&d.sub).is_none();
         if !(named_mod || matches!(d.kind, DefKind::Fn | DefKind::AssocFn | DefKind::ForeignFn | DefKind::Struct | DefKind::Union | DefKind::Enum
             | DefKind::TypeAlias | DefKind::AssocTy | DefKind::Trait | DefKind::Impl | DefKind::Const | DefKind::Static | DefKind::AssocConst | DefKind::ForeignStatic)) { continue; }
         crate::lint::parse_owner(prog, file, d.item);
         let it = ast.item(d.item);
-        out.push((it.lo, it.hi, DefId(i as u32)));
+        out.push((it.lo, it.hi, id));
     }
     out
 }
@@ -1812,6 +1825,14 @@ impl<'a> W<'a> {
         self.lt_end_scope();
     }
 
+    fn child_item_def(&self, parent: DefId, it: ItemId) -> Option<DefId> {
+        self.prog.item_defs.get(&(self.file, it.0)).copied()
+            .filter(|&k| { let c = self.prog.def(k); c.parent == parent && c.file == self.file && c.item == it })
+            .or_else(|| self.prog.defs_in_file(self.file).iter().copied().map(DefId).find(|&k| {
+                let c = self.prog.def(k); c.parent == parent && c.file == self.file && c.item == it
+            }))
+    }
+
     /// The lifetime analysis of an impl block: its header, generics and associated items.
     fn lt_impl(&mut self, d: DefId, id: ItemId) {
         let ast = self.ast;
@@ -1824,7 +1845,7 @@ impl<'a> W<'a> {
         self.generics(i.generics);
         let outer = self.def;
         for &it in ast.list(i.items) {
-            let child = (0..self.prog.defs.len()).map(|k| DefId(k as u32)).find(|&k| { let c = self.prog.def(k); c.parent == d && c.file == self.file && c.item == it });
+            let child = self.child_item_def(d, it);
             if let Some(c) = child { self.def = c; }
             match ast.item(it).kind {
                 ItemKind::Fn(..) => self.lt_fn(it),
@@ -1859,7 +1880,7 @@ impl<'a> W<'a> {
         let outer = self.def;
         for &it in ast.list(t.items) {
             if !matches!(ast.item(it).kind, ItemKind::Fn(..)) { continue; }
-            let child = (0..self.prog.defs.len()).map(|k| DefId(k as u32)).find(|&k| { let c = self.prog.def(k); c.parent == d && c.file == self.file && c.item == it });
+            let child = self.child_item_def(d, it);
             if let Some(c) = child { self.def = c; }
             self.lt_fn(it);
             self.def = outer;

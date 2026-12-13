@@ -102,19 +102,39 @@ pub fn duplicate_items(prog: &Program, j: Judged) -> Vec<String> {
 /// source order, is reported; a macro the definition of which another crate wrote is not ours.
 pub fn duplicate_exported_macros(prog: &Program, own: &[bool]) -> Vec<String> {
     let mut errors = Vec::new();
-    let scope = relax_front::macros::MacroScope::new(prog.macros.clone());
+    if !own.iter().any(|&o| o) { return errors; }
+    let mut own_roots: crate::fxhash::HashSet<u32> = Default::default();
+    for (k, &is_own) in own.iter().enumerate() {
+        if is_own {
+            if let Some(c) = prog.crates.get(k) { own_roots.insert(c.root_mod); }
+        }
+    }
+    let mut root_imports: crate::fxhash::HashMap<(u32, crate::program::Sym), Vec<&crate::program::Import>> = Default::default();
+    for im in prog.imports_iter() {
+        if !im.glob && !im.ext && im.segs.len() > 1 && own_roots.contains(&im.module) {
+            if let Some(bind) = im.bind {
+                if im.segs.last().map(|s| s.1) == Some(bind) {
+                    root_imports.entry((im.module, bind)).or_default().push(im);
+                }
+            }
+        }
+    }
+    let mut scope: Option<relax_front::macros::MacroScope> = None;
     for (name, defs) in prog.macros.defs.iter() {
         let mut seen: Vec<(u32, u32, u32)> = Vec::new(); // (krate, file, pos)
-        let mut mine: Vec<&crate::macros::MacroDef> = defs.iter().map(|d| &**d).filter(|d| d.exported && d.builtin == 0 && !d.def_file.is_empty()).collect();
         // (source order: a macro an expansion defines counts at its call)
-        let key = |d: &crate::macros::MacroDef| prog.current_file_by_path(&d.def_file, None).map_or(d.def_pos, |f| prog.files[f].diagnostic_pos(d.def_pos));
-        mine.sort_by(|a, b| (a.def_file.as_str(), key(a)).cmp(&(b.def_file.as_str(), key(b))));
-        for d in mine {
-            let Some(file) = prog.current_file_by_path(&d.def_file, None) else { continue };
-            let krate = prog.file_crate.get(file).copied().unwrap_or(u32::MAX);
-            if !own.get(krate as usize).copied().unwrap_or(false) || d.def_pos >= prog.files[file].src_len { continue; }
-            let kpos = key(d);
-            if d.def_pos < prog.files[file].src_len && seen.iter().any(|&(k, f, p)| k == krate && !(f == file as u32 && p == kpos)) {
+        let mut mine: Vec<(&crate::macros::MacroDef, usize, u32, u32)> = defs.iter().map(|d| &**d)
+            .filter(|d| d.exported && d.builtin == 0 && !d.def_file.is_empty())
+            .filter_map(|d| {
+                let file = prog.current_file_by_path(&d.def_file, None)?;
+                let krate = prog.file_crate.get(file).copied().unwrap_or(u32::MAX);
+                if !own.get(krate as usize).copied().unwrap_or(false) || d.def_pos >= prog.files[file].src_len { return None; }
+                let kpos = prog.files[file].diagnostic_pos(d.def_pos);
+                Some((d, file, krate, kpos))
+            }).collect();
+        mine.sort_by(|a, b| (a.0.def_file.as_str(), a.3).cmp(&(b.0.def_file.as_str(), b.3)));
+        for (d, file, krate, kpos) in mine {
+            if seen.iter().any(|&(k, f, p)| k == krate && !(f == file as u32 && p == kpos)) {
                 errors.push(prog.record_error(file as u32, d.def_pos, "resolve", format!(
                     "E0428: the name `{}` is defined multiple times -- note: `{}` must be defined only once in the macro namespace of this module", name, name)));
             }
@@ -122,24 +142,25 @@ pub fn duplicate_exported_macros(prog: &Program, own: &[bool]) -> Vec<String> {
         }
         // a macro the crate root imports under the same name (`pub use std::panic;`) is the same name
         // in the macro namespace (E0255)
-        let sym = prog.syms.get(name);
+        let Some(sym) = prog.syms.get(name) else { continue };
+        if root_imports.is_empty() { continue; }
         for d in defs.iter().map(|d| &**d).filter(|d| d.exported && d.builtin == 0 && !d.def_file.is_empty()) {
             let Some(file) = prog.current_file_by_path(&d.def_file, None) else { continue };
             let krate = prog.file_crate.get(file).copied().unwrap_or(u32::MAX);
             if !own.get(krate as usize).copied().unwrap_or(false) || d.def_pos >= prog.files[file].src_len { continue; }
             let root = prog.crates[krate as usize].root_mod;
+            let Some(ims) = root_imports.get(&(root, sym)) else { continue };
             let krate_name = prog.syms.str(prog.crates[krate as usize].name);
             let module_name = prog.def_path(prog.mods[root as usize].def);
-            let clash = prog.imports_iter().any(|im| im.module == root && !im.glob && !im.ext && im.bind == sym && sym.is_some()
-                && im.segs.len() > 1 && im.segs.last().map(|s| s.1) == sym
+            let scope = scope.get_or_insert_with(|| relax_front::macros::MacroScope::new(std::sync::Arc::clone(&*prog.macros)));
+            let clash = ims.iter().any(|im| {
                 // A value named `column` does not import the built-in `column!`.
                 // Resolve the import's macro path, including public re-exports,
                 // rather than inferring its namespace from the final spelling.
-                && scope.builtin_macro(krate_name, &module_name, &{
-                    let mut path: Vec<_> = im.segs.iter().map(|s| prog.syms.str(s.1).to_string()).collect();
-                    if im.global { path.insert(0, String::new()); }
-                    path
-                }).is_some());
+                let mut path: Vec<_> = im.segs.iter().map(|s| prog.syms.str(s.1).to_string()).collect();
+                if im.global { path.insert(0, String::new()); }
+                scope.builtin_macro(krate_name, &module_name, &path).is_some()
+            });
             if clash {
                 errors.push(prog.record_error(file as u32, d.def_pos, "resolve", format!(
                     "E0255: the name `{}` is defined multiple times -- note: `{}` must be defined only once in the macro namespace of this module", name, name)));
@@ -178,7 +199,7 @@ pub fn private_assoc_types(prog: &Program, tcx: &Tcx, judged: Judged) -> Vec<Str
     // (a definition an expansion wrote has no visibility the AST states: its checks are skipped)
     let written = |d: DefId| { let def = prog.def(d); def.item.0 != u32::MAX && prog.files.get(def.file as usize).is_some_and(|f| f.ast.items.get(def.item.0 as usize).is_some_and(|it| it.lo < f.src_len)) };
     // the associated types of each impl, in definition order
-    let mut assoc_tys: std::collections::HashMap<DefId, Vec<DefId>> = std::collections::HashMap::new();
+    let mut assoc_tys: crate::fxhash::HashMap<DefId, Vec<DefId>> = Default::default();
     // (an impl's associated types are in its file)
     for a in judged.defs(prog) {
         let adef = prog.def(a);
@@ -307,14 +328,34 @@ pub fn super_paths(prog: &Program, j: Judged) -> Vec<String> {
         }
     }
     let mut seen_items = crate::fxhash::HashSet::default();
+    let mut use_vis_in: crate::fxhash::HashMap<u32, Option<crate::fxhash::HashMap<u32, Option<crate::ast::Row<crate::ast::Path>>>>> = Default::default();
     for im in prog.imports_iter() {
         let krate = prog.mods[im.module as usize].krate;
         if !j.has_crate(krate) || j.files.is_some_and(|fs| !fs.contains(&im.file)) { continue; }
         // the visibility path of the `use` / `extern crate` item this import came from
         if im.pos < prog.files[im.file as usize].src_len && seen_items.insert((im.file, im.pos)) {
-            let ast = &prog.files[im.file as usize].ast;
-            if let Some(item) = ast.items.iter().find(|it| it.lo == im.pos && matches!(it.kind, crate::ast::ItemKind::Use { .. } | crate::ast::ItemKind::ExternCrate(_))) {
-                if let ast::VisKind::In(p) = item.vis().kind() { vis_path_segments(prog, im.file, im.module, p, &mut errors); }
+            let map = use_vis_in.entry(im.file).or_insert_with(|| {
+                let ast = &prog.files[im.file as usize].ast;
+                let any = ast.items.iter().any(|it| {
+                    matches!(it.kind, crate::ast::ItemKind::Use { .. } | crate::ast::ItemKind::ExternCrate(_))
+                        && matches!(it.vis().kind(), ast::VisKind::In(_))
+                });
+                if !any { return None; }
+                let mut by_lo: crate::fxhash::HashMap<u32, Option<crate::ast::Row<crate::ast::Path>>> = Default::default();
+                for it in &ast.items {
+                    if matches!(it.kind, crate::ast::ItemKind::Use { .. } | crate::ast::ItemKind::ExternCrate(_)) {
+                        by_lo.entry(it.lo).or_insert_with(|| match it.vis().kind() {
+                            ast::VisKind::In(p) => Some(p),
+                            _ => None,
+                        });
+                    }
+                }
+                Some(by_lo)
+            });
+            if let Some(by_lo) = map {
+                if let Some(&Some(p)) = by_lo.get(&im.pos) {
+                    vis_path_segments(prog, im.file, im.module, p, &mut errors);
+                }
             }
         }
         if im.ext || !im.global || im.segs.first().map(|s| s.0) != Some(SegKind::Super) { continue; }
@@ -532,7 +573,7 @@ pub fn supertrait_cycles(prog: &Program, tcx: &Tcx, td: DefId) -> Vec<String> {
     let Some(ast::TraitItem { supers, .. }) = ast.as_trait(&ast.item(def.item).kind) else { return Vec::new() };
     let mut out = Vec::new();
     // a cycle through the super bounds: reported once, at its lowest member
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = crate::fxhash::HashSet::default();
     let mut stack = tcx.trait_supers(prog, td);
     let mut cyclic = false;
     let mut members = vec![td];
@@ -545,7 +586,7 @@ pub fn supertrait_cycles(prog: &Program, tcx: &Tcx, td: DefId) -> Vec<String> {
     if cyclic {
         // members that are on the cycle: those that reach `td` again
         let on_cycle = |m: DefId| -> bool {
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = crate::fxhash::HashSet::default();
             let mut stack = tcx.trait_supers(prog, m);
             while let Some(t) = stack.pop() {
                 if t == m { return true; }

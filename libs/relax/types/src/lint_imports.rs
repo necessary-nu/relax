@@ -614,6 +614,8 @@ pub(crate) fn check(prog: &Program, tcx: &Tcx, c: &crate::lint_dead::CrateItems,
     for sc in &scopes {
         unused_macro_use(prog, sc, &crate_written, &mut out);
     }
+    // Pre-indexed non-glob, non-ext imports by module for glob leaf checks, built lazily once per crate.
+    let imports_by_module: std::cell::OnceCell<crate::fxhash::HashMap<u32, Vec<crate::program::Sym>>> = std::cell::OnceCell::new();
     for (si, sc) in scopes.iter().enumerate() {
         let names = &written[si];
         // how often each glob (by its path as written) is imported in the scope, counted once
@@ -629,7 +631,7 @@ pub(crate) fn check(prog: &Program, tcx: &Tcx, c: &crate::lint_dead::CrateItems,
             let mut ls = Vec::new();
             let start = first_pos(sc.ast, &u.tree).unwrap_or(item.lo);
             leaves(prog, sc.file, sc.ast, &u.tree, start, item.hi, &mut Vec::new(), &mut ls);
-            let ctx = Ctx { prog, sc, names, traits };
+            let ctx = Ctx { prog, sc, names, traits, imports_by_module: &imports_by_module };
             let mut unused: Vec<(u32, u32)> = Vec::new();
             let mut by_uses = false;
             // `pub use` that leaves the crate cannot be judged (a glob of nothing exports nothing)
@@ -894,6 +896,7 @@ struct Ctx<'a, 'b> {
     /// the macro names written in the scope
     names: &'b HashSet<String>,
     traits: &'b HashSet<DefId>,
+    imports_by_module: &'b std::cell::OnceCell<crate::fxhash::HashMap<u32, Vec<crate::program::Sym>>>,
 }
 
 impl Ctx<'_, '_> {
@@ -988,15 +991,26 @@ impl Ctx<'_, '_> {
             if td.kind == DefKind::Mod {
                 // the module and what it glob-imports in turn: its macros written here, its
                 // traits whose methods are called
+                let by_mod = self.imports_by_module.get_or_init(|| {
+                    let mut map: crate::fxhash::HashMap<u32, Vec<crate::program::Sym>> = Default::default();
+                    for im in prog.imports_iter() {
+                        if !im.glob && !im.ext {
+                            if let Some(b) = im.bind {
+                                map.entry(im.module).or_default().push(b);
+                            }
+                        }
+                    }
+                    map
+                });
                 let mut stack = vec![td.sub];
-                let mut seen: HashSet<u32> = HashSet::new();
+                let mut seen: crate::fxhash::HashSet<u32> = Default::default();
                 while let Some(mi) = stack.pop() {
                     if !seen.insert(mi) { continue; }
                     let m = &prog.mods[mi as usize];
                     if m.macros().keys().any(|k| self.names.contains(prog.syms.str(*k))) { return true; }
                     // a macro the module imports (`use crate::kit::thrice;`): its import binding
                     // is not in the module's macro table
-                    if prog.imports_iter().any(|im| im.module == mi && !im.glob && !im.ext && im.bind.is_some_and(|b| self.names.contains(prog.syms.str(b)))) { return true; }
+                    if by_mod.get(&mi).is_some_and(|bs| bs.iter().any(|&b| self.names.contains(prog.syms.str(b)))) { return true; }
                     for (_, &d) in m.types.iter() {
                         if prog.def(d).kind == DefKind::Trait && self.traits.contains(&d) { return true; }
                     }
