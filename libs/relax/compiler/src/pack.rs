@@ -35,17 +35,81 @@ impl Drop for Bytes {
     }
 }
 
+/// Cached file identity so macOS `note_mapping` skips `fcntl(F_GETPATH)` and `fstat` per mapping.
+#[derive(Clone)]
+pub struct MapFileInfo {
+    #[cfg(target_vendor = "apple")]
+    path: std::sync::Arc<Path>,
+    #[cfg(target_vendor = "apple")]
+    dev: u64,
+    #[cfg(target_vendor = "apple")]
+    ino: u64,
+}
+
+impl MapFileInfo {
+    #[cfg(target_vendor = "apple")]
+    pub fn from_meta(path: &Path, meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        let path = crate::zone_alloc::kept_with(|| {
+            if path.is_absolute() {
+                std::sync::Arc::<Path>::from(path)
+            } else if let Ok(cwd) = std::env::current_dir() {
+                std::sync::Arc::<Path>::from(cwd.join(path).as_path())
+            } else {
+                std::sync::Arc::<Path>::from(path)
+            }
+        });
+        Self { path, dev: meta.dev(), ino: meta.ino() }
+    }
+
+    #[cfg(not(target_vendor = "apple"))]
+    pub fn from_meta(_path: &Path, _meta: &std::fs::Metadata) -> Self {
+        Self {}
+    }
+
+    pub fn from_file(path: &Path, file: &std::fs::File) -> Option<Self> {
+        #[cfg(target_vendor = "apple")]
+        {
+            let meta = file.metadata().ok()?;
+            Some(Self::from_meta(path, &meta))
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            let _ = (path, file);
+            Some(Self {})
+        }
+    }
+}
+
 impl Bytes {
     /// The file mapped read-only, shared: the page cache's pages (packs are immutable: written whole,
     /// then renamed; a store's committed payloads never change).
     pub fn map(path: &Path) -> Option<Bytes> {
         let f = std::fs::File::open(path).ok()?;
-        let len = f.metadata().ok()?.len() as usize;
+        let meta = f.metadata().ok()?;
+        Self::map_file_meta(&f, path, &meta)
+    }
+
+    /// Maps an already-open `file` of `len` bytes read-only, shared.
+    pub fn map_file(file: &std::fs::File, len: usize) -> Option<Bytes> {
         if len == 0 {
             return None;
         }
-        let ptr = map_view(&f, 0, len)?;
-        note_mapping(ptr as usize, len, &f, 0);
+        let ptr = map_view(file, 0, len)?;
+        note_mapping(ptr as usize, len, file, 0);
+        Some(Bytes { ptr, len })
+    }
+
+    /// Maps an already-open `file` using its already-read `path` and `meta`, avoiding a second
+    /// open, `fstat`, and macOS `fcntl(F_GETPATH)`.
+    pub fn map_file_meta(file: &std::fs::File, path: &Path, meta: &std::fs::Metadata) -> Option<Bytes> {
+        let len = usize::try_from(meta.len()).ok()?;
+        if len == 0 {
+            return None;
+        }
+        let ptr = map_view(file, 0, len)?;
+        let info = MapFileInfo::from_meta(path, meta);
+        note_mapping_known(ptr as usize, len, Some(&info), 0, false);
         Some(Bytes { ptr, len })
     }
 }
@@ -125,12 +189,42 @@ pub(crate) fn release_pages(b: &[u8]) {
 static MAPPINGS: relax_session::sync::Mutex<Vec<Mapping>> = relax_session::sync::Mutex::new(Vec::new());
 
 /// One cache file mapping: where, and (macOS) what to map again over it: the file's path, its
-/// identity (device, inode) and the offset mapped.
+/// identity (device, inode), the offset mapped, and whether the window may extend past current EOF.
 struct Mapping {
     start: usize,
     len: usize,
     #[cfg(target_vendor = "apple")]
-    again: Option<(std::path::PathBuf, u64, u64, u64)>,
+    again: Option<AppleAgain>,
+}
+
+#[cfg(target_vendor = "apple")]
+struct AppleAgain {
+    path: std::sync::Arc<Path>,
+    dev: u64,
+    ino: u64,
+    off: u64,
+    growable: bool,
+}
+
+fn note_mapping_known(start: usize, len: usize, info: Option<&MapFileInfo>, off: u64, growable: bool) {
+    // kept heap: the list outlives every compiler generation
+    let _k = crate::zone_alloc::kept();
+    #[cfg(target_vendor = "apple")]
+    let again = info.map(|i| AppleAgain {
+        path: i.path.clone(),
+        dev: i.dev,
+        ino: i.ino,
+        off,
+        growable,
+    });
+    #[cfg(not(target_vendor = "apple"))]
+    let _ = (info, off, growable);
+    MAPPINGS.lock().unwrap_or_else(|e| e.into_inner()).push(Mapping {
+        start,
+        len,
+        #[cfg(target_vendor = "apple")]
+        again,
+    });
 }
 
 fn note_mapping(start: usize, len: usize, file: &std::fs::File, off: u64) {
@@ -148,7 +242,16 @@ fn note_mapping(start: usize, len: usize, file: &std::fs::File, off: u64) {
         let ok = unsafe { fcntl(file.as_raw_fd(), F_GETPATH, buf.as_mut_ptr()) } == 0;
         let n = buf.iter().position(|b| *b == 0).unwrap_or(0);
         match (ok, file.metadata()) {
-            (true, Ok(m)) if n > 0 => Some((std::path::PathBuf::from(String::from_utf8_lossy(&buf[..n]).into_owned()), m.dev(), m.ino(), off)),
+            (true, Ok(m)) if n > 0 => {
+                let p = std::path::PathBuf::from(String::from_utf8_lossy(&buf[..n]).into_owned());
+                Some(AppleAgain {
+                    path: std::sync::Arc::<Path>::from(p.as_path()),
+                    dev: m.dev(),
+                    ino: m.ino(),
+                    off,
+                    growable: false,
+                })
+            }
             _ => None,
         }
     };
@@ -160,6 +263,11 @@ fn note_mapping(start: usize, len: usize, file: &std::fs::File, off: u64) {
         #[cfg(target_vendor = "apple")]
         again,
     });
+}
+
+#[cfg(test)]
+pub(crate) fn mapping_count() -> usize {
+    MAPPINGS.lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 
 fn forget_mapping(start: usize) {
@@ -207,15 +315,26 @@ pub fn release_resident() -> usize {
         let m = MAPPINGS.lock().unwrap_or_else(|e| e.into_inner());
         let mut n = 0;
         for x in m.iter() {
-            let Some((path, dev, ino, off)) = &x.again else { continue };
-            let Ok(f) = std::fs::File::open(path) else { continue };
+            let Some(again) = &x.again else { continue };
+            let Ok(f) = std::fs::File::open(&*again.path) else { continue };
             let Ok(md) = f.metadata() else { continue };
-            if md.dev() != *dev || md.ino() != *ino || md.len() < *off + x.len as u64 {
+            if md.dev() != again.dev || md.ino() != again.ino {
                 continue;
             }
-            let p = unsafe { mmap(x.start as *mut u8, x.len, PROT_READ, MAP_SHARED | MAP_FIXED, f.as_raw_fd(), *off as i64) };
+            if !again.growable && md.len() < again.off + x.len as u64 {
+                continue;
+            }
+            if again.growable && md.len() <= again.off {
+                continue;
+            }
+            let p = unsafe { mmap(x.start as *mut u8, x.len, PROT_READ, MAP_SHARED | MAP_FIXED, f.as_raw_fd(), again.off as i64) };
             if p as usize == x.start {
-                n += x.len;
+                let released = if again.growable {
+                    x.len.min((md.len() - again.off) as usize)
+                } else {
+                    x.len
+                };
+                n += released;
             }
         }
         return n;
@@ -232,6 +351,30 @@ pub fn release_resident() -> usize {
     }
     #[allow(unreachable_code)]
     0
+}
+
+/// Alignment required for `map_window` offsets.
+#[cfg(unix)]
+pub(crate) fn window_align() -> u64 {
+    view_align()
+}
+
+/// Maps a page-aligned window of `len` bytes starting at `base` (aligned to `window_align()`),
+/// read-only and shared. For append-only `RunStore` files on Unix, `base + len` may extend past
+/// the current file size; readers only touch sub-ranges already written via positioned writes.
+#[cfg(unix)]
+pub(crate) fn map_window(
+    file: &std::fs::File,
+    base: u64,
+    len: usize,
+    info: Option<&MapFileInfo>,
+) -> Option<Bytes> {
+    if len == 0 {
+        return None;
+    }
+    let ptr = map_view(file, base, len)?;
+    note_mapping_known(ptr as usize, len, info, base, true);
+    Some(Bytes { ptr, len })
 }
 
 /// `len` bytes of `file` at `off`, mapped read-only (the page cache's pages, nothing copied) for as

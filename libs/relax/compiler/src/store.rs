@@ -81,6 +81,21 @@ pub struct Ix {
 // The disk index is exactly these 40 little-endian bytes, at 8-byte alignment.
 unsafe impl crate::image::Pod for Ix {}
 
+const _: () = {
+    assert!(std::mem::size_of::<Ix>() == INDEX_ENTRY);
+    assert!(std::mem::align_of::<Ix>() == 8);
+    assert!(std::mem::offset_of!(Ix, key) == 0);
+    assert!(std::mem::offset_of!(Ix, off) == 16);
+    assert!(std::mem::offset_of!(Ix, len) == 24);
+    assert!(std::mem::offset_of!(Ix, kind) == 28);
+    assert!(std::mem::offset_of!(Ix, sum) == 32);
+};
+
+impl Ix {
+    #[cfg(target_endian = "little")]
+    const ZERO: Self = Self { key: 0, off: 0, len: 0, kind: 0, sum: 0 };
+}
+
 /// The payload on disk is a size-prefixed LZ4 block. The entry checksum and length
 /// describe that frame; callers see the logical kind and uncompressed bytes.
 pub const KIND_LZ4: u32 = 1 << 31;
@@ -186,7 +201,7 @@ fn sum64_parallel(b: &[u8], workers: usize) -> u64 {
     let mut sum = Sum64::new();
     let (blocks, tail) = b.as_chunks::<32>();
     let lanes = 4usize.div_ceil(workers.min(4));
-    std::thread::scope(|scope| {
+    crate::pool::scope(|scope| {
         for (group, hs) in sum.h.chunks_mut(lanes).enumerate() {
             scope.spawn(move || {
                 for (i, h) in hs.iter_mut().enumerate() {
@@ -470,13 +485,30 @@ fn slot_index(f: &mut std::fs::File, h: &Header, k: u32, len: u64) -> Option<Vec
     if s.n > h.cap as u64 || s.end < h.data_start() || s.end > len || s.tail > s.end || s.epoch_from > s.end {
         return None;
     }
-    let mut ib = vec![0u8; s.n as usize * INDEX_ENTRY];
+    let n = usize::try_from(s.n).ok()?;
+    let byte_len = n.checked_mul(INDEX_ENTRY)?;
     f.seek(SeekFrom::Start(h.slot_off(k))).ok()?;
-    f.read_exact(&mut ib).ok()?;
-    if sum64(&ib) != s.sum {
-        return None;
+    #[cfg(target_endian = "little")]
+    {
+        let mut ix = vec![Ix::ZERO; n];
+        // SAFETY: `ix` is zero-initialized and `Ix` is `#[repr(C, packed(8))] Pod` matching
+        // the 40-byte little-endian on-disk layout with no padding.
+        let ib = unsafe { std::slice::from_raw_parts_mut(ix.as_mut_ptr().cast::<u8>(), byte_len) };
+        f.read_exact(ib).ok()?;
+        if sum64(ib) != s.sum {
+            return None;
+        }
+        Some(ix)
     }
-    Some(decode_index(&ib))
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut ib = vec![0u8; byte_len];
+        f.read_exact(&mut ib).ok()?;
+        if sum64(&ib) != s.sum {
+            return None;
+        }
+        Some(decode_index(&ib))
+    }
 }
 
 /// The commit a reader or an appender takes, with its index: the active one, or else the one
@@ -796,18 +828,29 @@ pub(crate) unsafe fn reset_statics() {
     relax_session::reset_static(&ACTIVE_RUNS, relax_session::sync::Mutex::new(None));
 }
 
-fn encode_index(ix: &[Ix]) -> Vec<u8> {
-    let mut b = Vec::with_capacity(ix.len() * INDEX_ENTRY);
-    for e in ix {
-        b.extend_from_slice(&e.key.to_le_bytes());
-        b.extend_from_slice(&e.off.to_le_bytes());
-        b.extend_from_slice(&e.len.to_le_bytes());
-        b.extend_from_slice(&e.kind.to_le_bytes());
-        b.extend_from_slice(&e.sum.to_le_bytes());
+fn encode_index(ix: &[Ix]) -> std::borrow::Cow<'_, [u8]> {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `Ix` is `#[repr(C, packed(8))] Pod` with no padding and matches the 40-byte
+        // little-endian disk layout directly (checked by const assertions on `Ix`).
+        let bytes = unsafe { std::slice::from_raw_parts(ix.as_ptr().cast::<u8>(), ix.len() * INDEX_ENTRY) };
+        std::borrow::Cow::Borrowed(bytes)
     }
-    b
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut b = Vec::with_capacity(ix.len() * INDEX_ENTRY);
+        for e in ix {
+            b.extend_from_slice(&e.key.to_le_bytes());
+            b.extend_from_slice(&e.off.to_le_bytes());
+            b.extend_from_slice(&e.len.to_le_bytes());
+            b.extend_from_slice(&e.kind.to_le_bytes());
+            b.extend_from_slice(&e.sum.to_le_bytes());
+        }
+        std::borrow::Cow::Owned(b)
+    }
 }
 
+#[cfg(not(target_endian = "little"))]
 fn decode_index(b: &[u8]) -> Vec<Ix> {
     b.chunks_exact(INDEX_ENTRY)
         .map(|c| Ix {
@@ -833,6 +876,10 @@ static LIVE: relax_session::sync::Mutex<Option<std::collections::HashSet<PathBuf
 /// build's use leaves it, so the stores of a build no run uses any more go (cache.rs prune,
 /// OTHER_UNUSED_FOR) however often later builds read them.
 fn mark_live(base: &Path, opened: Option<&Path>, stamp: Option<&Path>) {
+    mark_live_with_file(base, opened, stamp, None);
+}
+
+fn mark_live_with_file(base: &Path, opened: Option<&Path>, stamp: Option<&Path>, open_file: Option<&std::fs::File>) {
     let _k = crate::zone_alloc::kept();
     if let Some(file) = opened {
         *OPEN_FILES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).entry(file.to_path_buf()).or_insert(0) += 1;
@@ -843,6 +890,13 @@ fn mark_live(base: &Path, opened: Option<&Path>, stamp: Option<&Path>) {
             note_in_pass(dir, Some(&name.to_string_lossy()));
         }
         if let Some(file) = stamp {
+            #[cfg(unix)]
+            if let Some(f) = open_file {
+                let _ = f.set_modified(std::time::SystemTime::now());
+                return;
+            }
+            #[cfg(not(unix))]
+            let _ = open_file;
             let _ = std::fs::File::options().write(true).open(file).and_then(|f| f.set_modified(std::time::SystemTime::now()));
         }
     }
@@ -1122,10 +1176,9 @@ struct ReadSource {
 }
 #[cfg(unix)]
 impl ReadSource {
-    fn new(path: &Path, file: &std::fs::File) -> Option<Self> {
+    fn from_meta(path: &Path, meta: &std::fs::Metadata) -> Self {
         use std::os::unix::fs::MetadataExt;
-        let meta = file.metadata().ok()?;
-        Some(Self { path: path.to_owned(), identity: (meta.dev(), meta.ino()) })
+        Self { path: path.to_owned(), identity: (meta.dev(), meta.ino()) }
     }
     fn open(&self) -> Option<std::fs::File> {
         use std::os::unix::fs::MetadataExt;
@@ -1178,18 +1231,20 @@ impl Drop for Store {
 impl Store {
     /// Opens `path` (None: missing, unreadable or not a valid store), as used by this run.
     pub fn open(path: &Path) -> Option<Store> {
-        let st = Self::open_unmarked(path)?;
-        st.mark_used();
-        Some(st)
+        Self::open_inner(path, true)
     }
 
     /// Records this store as used by this run (mark_live): the cap and the replaced-variant
     /// retirement keep it, other runs see it stamped -- a store of this build; another build's
     /// keeps its own build's stamp.
     pub fn mark_used(&self) {
+        self.mark_used_with_file(None);
+    }
+
+    fn mark_used_with_file(&self, open_file: Option<&std::fs::File>) {
         let stamp = (self.build == this_build()).then_some(self.file.as_path());
         let first = !self.counted.swap(true, std::sync::atomic::Ordering::Relaxed);
-        mark_live(&self.path, first.then_some(self.file.as_path()), stamp);
+        mark_live_with_file(&self.path, first.then_some(self.file.as_path()), stamp, open_file);
     }
 
     /// When the current generation's file was last written or stamped used (mark_live)
@@ -1199,6 +1254,10 @@ impl Store {
 
     /// Opens `path` without marking it used: a scan that may reject it (cache.rs candidate).
     pub fn open_unmarked(path: &Path) -> Option<Store> {
+        Self::open_inner(path, false)
+    }
+
+    fn open_inner(path: &Path, mark: bool) -> Option<Store> {
         let base = base_path(path);
         let file = current(&base);
         let mut f = std::fs::File::open(&file).ok()?;
@@ -1207,10 +1266,11 @@ impl Store {
             let mut hb = [0u8; HEADER];
             f.read_exact(&mut hb).ok()?;
             let h = Header::parse(&hb)?;
-            let len = f.metadata().ok()?.len();
+            let meta = f.metadata().ok()?;
+            let len = meta.len();
             let (k, ix) = usable_slot(&mut f, &h, len)?;
             let s = h.slots[k as usize];
-            let data = Bytes::map(&file)?;
+            let data = Bytes::map_file_meta(&f, &file, &meta)?;
             if (data.len() as u64) < s.end {
                 return None;
             }
@@ -1219,10 +1279,15 @@ impl Store {
                 note_suspect(&file);
             }
             Some(Store { path: base.clone(), file: file.clone(), build: u64_at(&hb, BUILD_AT), index: ix.into(), generation: generation(&hb), data,
-                #[cfg(unix)] source: ReadSource::new(&file, &f),
+                #[cfg(unix)] source: Some(ReadSource::from_meta(&file, &meta)),
                 data_end: s.end, suspect, checked: Default::default(), counted: Default::default(), active_slot: k == h.active })
         })();
         let _ = f.unlock();
+        if mark {
+            if let Some(st) = &r {
+                st.mark_used_with_file(Some(&f));
+            }
+        }
         r
     }
 
@@ -1235,7 +1300,8 @@ impl Store {
         let f = std::fs::File::open(&file).ok()?;
         f.lock_shared().ok()?;
         let result = (|| {
-            let data = Bytes::map(&file)?;
+            let meta = f.metadata().ok()?;
+            let data = Bytes::map_file_meta(&f, &file, &meta)?;
             let hb = data.get(..HEADER)?;
             let h = Header::parse(hb)?;
             if self::generation(hb) != generation { return None; }
@@ -1245,11 +1311,11 @@ impl Store {
             let suspect = (s.tail, s.trusted_from(epoch(base.parent()?)));
             if suspect.0 < suspect.1 { note_suspect(&file); }
             Some(Self { path: base.clone(), file: file.clone(), build: u64_at(hb, BUILD_AT), index: crate::arena::Arena::Mapped(index), generation, data,
-                #[cfg(unix)] source: ReadSource::new(&file, &f),
+                #[cfg(unix)] source: Some(ReadSource::from_meta(&file, &meta)),
                 data_end: s.end, suspect, checked: Default::default(), counted: Default::default(), active_slot: true })
         })();
         let _ = f.unlock();
-        if let Some(st) = &result { st.mark_used(); }
+        if let Some(st) = &result { st.mark_used_with_file(Some(&f)); }
         result
     }
 
@@ -1785,11 +1851,23 @@ fn rewrite<T: Entry>(base: &Path, dir: &Path, old: Vec<Ix>, from: Option<&std::f
 /// index is committed (data synced first, outside the lock, then the inactive slot and the header)
 /// only before another store refers to its entries. Never truncated or rewritten: a full index
 /// makes the caller start another run store. Other processes read it as any store (Store::open).
+#[cfg(unix)]
+const RUN_WINDOW: usize = 32 << 20;
+
+#[cfg(unix)]
+struct RunWindow {
+    base: u64,
+    len: usize,
+    view: std::sync::Arc<crate::pack::Bytes>,
+}
+
 pub struct RunStore {
     /// the file name (the run store's identity in references)
     pub name: std::sync::Arc<str>,
     pub path: PathBuf,
     file: std::fs::File,
+    #[cfg(unix)]
+    file_info: Option<crate::pack::MapFileInfo>,
     cap: u32,
     images: std::sync::Arc<RunImages>,
     /// the epoch its commits are made in (this process's)
@@ -1812,6 +1890,9 @@ struct RunState {
     in_flight: usize,
     /// the written payloads' mappings, by key
     mapped: std::collections::HashMap<u128, std::sync::Arc<RunImage>>,
+    /// large aligned sliding windows backing mapped payloads (Unix)
+    #[cfg(unix)]
+    windows: Vec<RunWindow>,
 }
 
 // All the rollover stores of one sink share these buckets. The bucket lock
@@ -1828,7 +1909,7 @@ struct RunImage {
     key: u128,
     kind: u32,
     bytes: &'static [u8],
-    _view: Option<crate::pack::Bytes>,
+    _view: Option<std::sync::Arc<crate::pack::Bytes>>,
 }
 
 // Compare the writer's chunks with the mapped image, without assembling it.
@@ -1921,13 +2002,56 @@ impl RunStore {
             if still_at(&file, &path) { let _ = std::fs::remove_file(&path); }
             return Err(e);
         }
+        #[cfg(unix)]
+        let file_info = crate::pack::MapFileInfo::from_file(&path, &file);
         mark_live(&path, Some(&path), None);
         crate::zone_alloc::kept_with(|| {
             ACTIVE_RUNS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(path.clone());
         });
-        Ok(RunStore { name: name.into(), path, file, cap, epoch, images,
+        Ok(RunStore {
+            name: name.into(),
+            path,
+            file,
+            #[cfg(unix)]
+            file_info,
+            cap,
+            epoch,
+            images,
             state: relax_session::sync::Mutex::new(RunState { end: start, written: start, ..Default::default() }),
-            commit: relax_session::sync::Mutex::new(()) })
+            commit: relax_session::sync::Mutex::new(()),
+        })
+    }
+
+    #[cfg(unix)]
+    fn map_slice(&self, s: &mut RunState, off: u64, len: usize) -> Option<(Option<std::sync::Arc<crate::pack::Bytes>>, &'static [u8])> {
+        if len == 0 {
+            return Some((None, &[]));
+        }
+        let end = off.checked_add(len as u64)?;
+        for w in s.windows.iter().rev() {
+            if off >= w.base && end <= w.base + w.len as u64 {
+                let rel = (off - w.base) as usize;
+                let ptr = w.view.as_ptr();
+                // SAFETY: `w.view` is an immutable read-only mapping of length `w.len`, kept
+                // alive by the returned `Arc<Bytes>` (`RunImage._view`) and `s.windows` past
+                // every reader of the slice, and `[off, end)` is already written.
+                let bytes = unsafe { std::slice::from_raw_parts(ptr.add(rel), len) };
+                return Some((Some(std::sync::Arc::clone(&w.view)), bytes));
+            }
+        }
+        let align = crate::pack::window_align();
+        let base = off & !(align - 1);
+        let need = usize::try_from(end - base).ok()?;
+        let span = need.max(RUN_WINDOW);
+        let span = span.checked_add(align as usize - 1)? & !(align as usize - 1);
+        let view = crate::pack::map_window(&self.file, base, span, self.file_info.as_ref())?;
+        let view = crate::zone_alloc::kept_with(|| std::sync::Arc::new(view));
+        let rel = (off - base) as usize;
+        let ptr = view.as_ptr();
+        // SAFETY: `view` maps `[base, base + span)` read-only and covers `[off, end)`.
+        let bytes = unsafe { std::slice::from_raw_parts(ptr.add(rel), len) };
+        s.windows.push(RunWindow { base, len: span, view: std::sync::Arc::clone(&view) });
+        Some((Some(view), bytes))
     }
 
     /// Appends a `len`-byte payload streamed by `write` and maps it. Its key: `key` mixed with
@@ -1963,23 +2087,47 @@ impl RunStore {
             s.in_flight += 1;
             off
         };
-        let r = (|| -> std::io::Result<(u64, Option<crate::pack::Bytes>, &'static [u8])> {
-            let s = crate::load_profile::span(profiling(), "run-store-write", "");
-            let mut out = PosWriter { file: &self.file, off, len, buf: Vec::with_capacity(64 * 1024), sum: Sum64::new() };
+        let r = (|| -> std::io::Result<u64> {
+            let _s = crate::load_profile::span(profiling(), "run-store-write", "");
+            let mut out = PosWriter::new(&self.file, off, len);
             write(&mut out)?;
             out.flush()?;
-            drop(s);
-            let _s = crate::load_profile::span(profiling(), "run-store-map", "");
             if out.sum.len != len as u64 {
                 return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "run store payload length"));
             }
-            let sum = out.sum.finish();
-            let (view, bytes) = crate::pack::map_range(&self.file, off, len).ok_or_else(|| std::io::Error::other("cannot map a run store payload"))?;
-            Ok((sum, view, bytes))
+            Ok(out.finish())
         })();
+        #[cfg(not(unix))]
+        let mapped = match r {
+            Ok(sum) => {
+                let _s = crate::load_profile::span(profiling(), "run-store-map", "");
+                match crate::pack::map_range(&self.file, off, len) {
+                    Some((view, bytes)) => Ok((sum, view.map(|v| crate::zone_alloc::kept_with(|| std::sync::Arc::new(v))), bytes)),
+                    None => Err(std::io::Error::other("cannot map a run store payload")),
+                }
+            }
+            Err(e) => Err(e),
+        };
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.in_flight -= 1;
-        match r {
+        #[cfg(unix)]
+        let mapped = match r {
+            Ok(sum) => {
+                let encoded = run_key(key, len, sum);
+                // A content key collision across different inputs must never
+                // replace the mapping backing a previously returned slice.
+                if s.mapped.contains_key(&encoded) {
+                    return Appended::Failed(std::io::Error::other("run image key collision"));
+                }
+                let _s = crate::load_profile::span(profiling(), "run-store-map", "");
+                match self.map_slice(&mut s, off, len) {
+                    Some((view, bytes)) => Ok((sum, view, bytes)),
+                    None => Err(std::io::Error::other("cannot map a run store payload")),
+                }
+            }
+            Err(e) => Err(e),
+        };
+        match mapped {
             Ok((sum, view, bytes)) => {
                 let key = run_key(key, len, sum);
                 // A content key collision across different inputs must never
@@ -2080,6 +2228,8 @@ impl Drop for RunStore {
         let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
         if state.committed == 0 && still_at(&self.file, &self.path) {
             state.mapped.clear();
+            #[cfg(unix)]
+            state.windows.clear();
             let _ = std::fs::remove_file(&self.path);
         }
     }
@@ -2147,6 +2297,34 @@ fn reclaim_retired_run(path: &Path, delete: bool) -> Option<u64> {
     })?
 }
 
+const POS_WRITER_BUF: usize = 64 * 1024;
+
+thread_local! {
+    /// Kept-heap reusable 64 KiB scratch buffer for `PosWriter` (outlives compiler generations).
+    static POS_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_pos_buf() -> Vec<u8> {
+    POS_BUF.try_with(|cell| {
+        cell.try_borrow_mut().ok().map(|mut b| std::mem::take(&mut *b))
+    }).ok().flatten().filter(|b| b.capacity() >= POS_WRITER_BUF).unwrap_or_else(|| {
+        crate::zone_alloc::kept_with(|| Vec::with_capacity(POS_WRITER_BUF))
+    })
+}
+
+fn put_pos_buf(mut buf: Vec<u8>) {
+    buf.clear();
+    if buf.capacity() <= POS_WRITER_BUF * 2 {
+        let _ = POS_BUF.try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut() {
+                if slot.capacity() < buf.capacity() {
+                    *slot = buf;
+                }
+            }
+        });
+    }
+}
+
 /// Buffers small writes; large slices go to the file directly (positioned, no seek).
 struct PosWriter<'a> {
     file: &'a std::fs::File,
@@ -2154,6 +2332,21 @@ struct PosWriter<'a> {
     len: usize,
     buf: Vec<u8>,
     sum: Sum64,
+}
+
+impl<'a> PosWriter<'a> {
+    fn new(file: &'a std::fs::File, off: u64, len: usize) -> Self {
+        Self { file, off, len, buf: take_pos_buf(), sum: Sum64::new() }
+    }
+    fn finish(mut self) -> u64 {
+        std::mem::replace(&mut self.sum, Sum64::new()).finish()
+    }
+}
+
+impl Drop for PosWriter<'_> {
+    fn drop(&mut self) {
+        put_pos_buf(std::mem::take(&mut self.buf));
+    }
 }
 impl Write for PosWriter<'_> {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
@@ -3837,6 +4030,136 @@ mod tests {
         assert_eq!(current(&present), present);
         assert!(current_existing(&present).is_none());
 
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn bytes_map_file_maps_open_descriptor() {
+        let d = tmpdir("map-file");
+        let empty = d.join("empty.bin");
+        std::fs::write(&empty, b"").unwrap();
+        let f_empty = std::fs::File::open(&empty).unwrap();
+        assert!(Bytes::map_file(&f_empty, 0).is_none());
+
+        let path = d.join("data.bin");
+        let payload: Vec<u8> = (0..128 * 1024).map(|i| (i * 17 + 3) as u8).collect();
+        std::fs::write(&path, &payload).unwrap();
+        let f = std::fs::File::open(&path).unwrap();
+        let mapped = Bytes::map_file(&f, payload.len()).expect("map already-open file");
+        assert_eq!(&mapped[..], &payload[..]);
+        assert!(crate::pack::mapping_count() >= 1);
+        drop(mapped);
+        drop(f);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn run_store_sliding_windows_share_mapping_release_and_drop() {
+        let d = tmpdir("run-store-windows");
+        let run = RunStore::create(&d, "front_run", 512).unwrap();
+
+        // Append empty, small, and >64 KiB payloads (exercising TLS PosWriter buffered and direct paths).
+        let mut expected: Vec<(u128, Vec<u8>, &'static [u8])> = Vec::new();
+        for i in 0u32..160 {
+            let len = match i {
+                0 => 0,
+                1 => 96 * 1024 + 7,
+                _ => 256 + (i as usize * 37) % 4096,
+            };
+            let data: Vec<u8> = (0..len).map(|j| ((i as usize).wrapping_mul(31).wrapping_add(j)) as u8).collect();
+            let res = run.append(i as u128 + 1000, 1, data.len(), &|w| {
+                for chunk in data.chunks(1024) {
+                    w.write_all(chunk)?;
+                }
+                Ok(())
+            });
+            match res {
+                Appended::Done(k, slice) => {
+                    assert_eq!(slice, &data[..]);
+                    expected.push((k, data, slice));
+                }
+                other => panic!("unexpected append result: {:?}", std::mem::discriminant(&other)),
+            }
+        }
+
+        // Concurrent appends from pool workers also share the same sliding window.
+        let par_results: Vec<(u128, Vec<u8>, &'static [u8])> = crate::pool::scope(|scope| {
+            let handles: Vec<_> = (0u32..4).map(|t| {
+                let run = &run;
+                scope.spawn(move || {
+                    let mut out = Vec::new();
+                    for j in 0u32..16 {
+                        let id = 10_000 + t * 100 + j;
+                        let data: Vec<u8> = (0..1536).map(|k| (id as usize + k * 13) as u8).collect();
+                        match run.append(id as u128, 1, data.len(), &|w| w.write_all(&data)) {
+                            Appended::Done(k, slice) => {
+                                assert_eq!(slice, &data[..]);
+                                out.push((k, data, slice));
+                            }
+                            other => panic!("unexpected parallel append result: {:?}", std::mem::discriminant(&other)),
+                        }
+                    }
+                    out
+                })
+            }).collect();
+            handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+        });
+        expected.extend(par_results);
+
+        #[cfg(unix)]
+        assert_eq!(run.state.lock().unwrap().windows.len(), 1, "all payloads under 32 MiB must share one window");
+
+        // Releasing resident pages keeps every mapped slice readable and allows further appends into the window.
+        let _ = crate::pack::release_resident();
+        for (_, data, slice) in &expected {
+            assert_eq!(*slice, &data[..]);
+        }
+        let after: Vec<u8> = (0..4096).map(|j| (j * 29 + 7) as u8).collect();
+        let after_key = match run.append(99_999, 1, after.len(), &|w| w.write_all(&after)) {
+            Appended::Done(k, slice) => {
+                assert_eq!(slice, &after[..]);
+                k
+            }
+            other => panic!("unexpected post-release append result: {:?}", std::mem::discriminant(&other)),
+        };
+        #[cfg(unix)]
+        assert_eq!(run.state.lock().unwrap().windows.len(), 1, "post-release append stays in the same window");
+
+        run.commit().unwrap();
+        let st = Store::open(&run.path).expect("reopen committed RunStore");
+        for (k, data, _) in &expected {
+            assert_eq!(&*st.get(*k).unwrap().1, &data[..]);
+        }
+        assert_eq!(&*st.get(after_key).unwrap().1, &after[..]);
+        drop(st);
+        drop(run);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_store_sliding_window_crosses_window_boundary() {
+        let d = tmpdir("run-store-boundary");
+        let run = RunStore::create(&d, "front_run", 16).unwrap();
+        let half = (RUN_WINDOW / 2) + 8192;
+        let p1: Vec<u8> = (0..half).map(|i| (i.wrapping_mul(13) ^ (i >> 9)) as u8).collect();
+        let p2: Vec<u8> = (0..half).map(|i| (i.wrapping_mul(29) ^ (i >> 7)) as u8).collect();
+        let s1 = match run.append(1, 1, p1.len(), &|w| w.write_all(&p1)) {
+            Appended::Done(_, s) => s,
+            _ => panic!("p1 failed"),
+        };
+        assert_eq!(run.state.lock().unwrap().windows.len(), 1);
+        let s2 = match run.append(2, 1, p2.len(), &|w| w.write_all(&p2)) {
+            Appended::Done(_, s) => s,
+            _ => panic!("p2 failed"),
+        };
+        assert_eq!(run.state.lock().unwrap().windows.len(), 2, "payload crossing 32 MiB opens a second sliding window");
+        assert_eq!(s1, &p1[..]);
+        assert_eq!(s2, &p2[..]);
+        let _ = crate::pack::release_resident();
+        assert_eq!(s1, &p1[..]);
+        assert_eq!(s2, &p2[..]);
+        drop(run);
         std::fs::remove_dir_all(d).unwrap();
     }
 }

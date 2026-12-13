@@ -279,6 +279,7 @@ impl Cache {
         }
         if resume.phase == 4 {
             crate::run::yield_section("image slots");
+            let mut slot_scratch = E::default();
             for (i, (id, k, crates)) in chosen.iter().enumerate().skip(resume.at) {
                 if i % 16 == 15 && stop() { resume.at = i; return Err(()); }
                 let Some(payload) = self.image_payload(*k, pend) else { continue };
@@ -295,7 +296,7 @@ impl Cache {
                     if let Some(why) = why { crate::jit::TWIN_KEPT[1][why as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
                     why.is_none()
                 };
-                if image_slot(tab, slots, blob, tail, *k, sum, bytes, &payload, &mut cr, &self.crate_by_ident, &retarget).is_some() {
+                if image_slot(tab, slots, &mut slot_scratch, blob, tail, *k, sum, bytes, &payload, &mut cr, &self.crate_by_ident, &retarget).is_some() {
                     resume.n += 1;
                     set_bit(&mut resume.placed, *id);
                 }
@@ -355,7 +356,8 @@ impl Cache {
                 // (a byte and a hash lookup per symbol: no yield check; the maps it finds missing
                 // are built in checked steps below)
                 let mut crates: Vec<u32> = Vec::new();
-                for b in tab.syms.list.iter().skip(resume.at) {
+                for i in resume.at..tab.syms.len() {
+                    let b = tab.syms.get(i);
                     // (the definition's crate: after the tag, and a thread-local's shape byte)
                     let at = match b.first() { Some(&3) => 1, Some(&11) => 2, _ => continue };
                     if b.len() < at + 16 { continue; }
@@ -383,9 +385,9 @@ impl Cache {
                     let o = data.queue.pop().unwrap();
                     self.image_data_obj(tab, data, o as usize, pend_data);
                 }
-                if i == tab.syms.list.len() { break; }
+                if i == tab.syms.len() { break; }
                 if check() { resume.at = i; return Err(()); }
-                let b = &tab.syms.list[i];
+                let b = tab.syms.get(i);
                 if b.first() == Some(&2) && b.len() >= 17 {
                     let k = u128::from_le_bytes(b[1..17].try_into().unwrap());
                     let o = data.index(k);
@@ -393,8 +395,7 @@ impl Cache {
                 } else if is_static_sym(b) {
                     // a static or a thread-local's: its cached initial value (const_value's
                     // object) goes with the data
-                    let b = b.clone();
-                    if let Some(o) = self.static_value_obj(u, &b, data, pend_const, pend_data) {
+                    if let Some(o) = self.static_value_obj(u, b, data, pend_const, pend_data) {
                         data.statics.push((i as u32, o));
                     }
                 }
@@ -416,9 +417,9 @@ impl Cache {
             // too: the prelink makes their slots with the others, so linking a thunk is a lookup by
             // bytes instead of a fn key decode per symbol (a large app: ~18k of 22k thunks)
             crate::run::yield_section("image thunks");
-            for i in resume.at..tab.syms.list.len() {
+            for i in resume.at..tab.syms.len() {
                 if i % 1024 == 1023 && stop() { resume.at = i; return Err(()); }
-                let b = &tab.syms.list[i];
+                let b = tab.syms.get(i);
                 if matches!(b.first(), Some(7 | 12)) && b.len() > 9 {
                     let mut d = D { b, p: 1 };
                     if skip_fnkey(&mut d, 0, &mut no_atoms).is_some() && d.p == b.len() - 8 {
@@ -438,15 +439,13 @@ impl Cache {
             // per key, the crates it names: a later run decodes a key that names a crate changed
             // since (or one not known here) before it links any slot to it (`prelink`)
             crate::run::yield_section("image key crates");
-            key_crates.reserve(tab.keys.list.len() - resume.at);
-            for k in resume.at..tab.keys.list.len() {
+            key_crates.reserve(tab.keys.len() - resume.at);
+            for k in resume.at..tab.keys.len() {
                 if k % 256 == 255 && stop() { resume.at = k; return Err(()); }
-                let b = std::mem::take(&mut tab.keys.list[k]);
-                key_crates.push(self.key_crates(u, &b));
-                tab.keys.list[k] = b;
+                key_crates.push(self.key_crates(u, tab.keys.get(k)));
             }
             resume.ph[2] = elapsed();
-            if stop() { resume.at = tab.keys.list.len(); return Err(()); }
+            if stop() { resume.at = tab.keys.len(); return Err(()); }
             for c in key_crates.iter().flatten().flatten() {
                 let next = tab.crates.len() as u32;
                 if *tab.crate_at.entry(*c).or_insert(next) == next {
@@ -462,7 +461,7 @@ impl Cache {
         // tables to the code copied last moved tens of MB in one step between two yield checks
         let kc_len = key_crates.iter().map(|kc| 4 + kc.as_ref().map_or(0, |cs| cs.len() * 4)).sum::<usize>();
         let unknown = key_crates.iter().filter(|kc| kc.is_none()).count();
-        let size = [&tab.syms, &tab.files].iter().map(|t| 4 + t.list.iter().map(|b| 4 + b.len()).sum::<usize>()).sum::<usize>()
+        let size = [&tab.syms, &tab.files].iter().map(|t| 4 + t.len() * 4 + t.bytes_len()).sum::<usize>()
             + 4 + sym_slot_keys.len() * 17
             + 4 + thunk_keys.len() * 4
             + 8 + unknown * 4 + kc_len
@@ -472,8 +471,8 @@ impl Cache {
         if size > u32::MAX as usize { return Ok(None); }
         e.0.reserve_exact(size);
         for t in [&tab.syms, &tab.files] {
-            e.u32(t.list.len() as u32);
-            for (i, b) in t.list.iter().enumerate() {
+            e.u32(t.len() as u32);
+            for (i, b) in t.iter().enumerate() {
                 if i % 1024 == 1023 && stop() { return Err(()); }
                 e.bytes(b);
             }
@@ -481,8 +480,8 @@ impl Cache {
         if stop() { return Err(()); }
         // the keys' indices in the order of their bytes: a lookup by bytes is a binary search
         // (sorted in runs of 4096 keys, merged pairwise: a yield check between the steps)
-        let mut sorted: Vec<u32> = (0..tab.keys.list.len() as u32).collect();
-        let by_bytes = |a: &u32, b: &u32| tab.keys.list[*a as usize].cmp(&tab.keys.list[*b as usize]);
+        let mut sorted: Vec<u32> = (0..tab.keys.len() as u32).collect();
+        let by_bytes = |a: &u32, b: &u32| tab.keys.get(*a as usize).cmp(tab.keys.get(*b as usize));
         for run in sorted.chunks_mut(4096) {
             run.sort_unstable_by(by_bytes);
             if stop() { return Err(()); }
@@ -569,9 +568,9 @@ impl Cache {
         if stop() { return Err(()); }
 
         // Assemble in a fresh buffer. If we yield, resume.tail still holds just pc maps and trailers.
-        let nk = tab.keys.list.len() as u64;
+        let nk = tab.keys.len() as u64;
         let arena_off = (tail.len() as u64).next_multiple_of(4);
-        let arena_len: u64 = tab.keys.list.iter().map(|b| b.len() as u64).sum();
+        let arena_len: u64 = tab.keys.bytes_len() as u64;
         let offs_off = (arena_off + arena_len).next_multiple_of(4);
         let sorted_off = offs_off + (nk + 1) * 4;
         let tail_len = sorted_off + nk * 4;
@@ -589,21 +588,19 @@ impl Cache {
         let start = out.0.len();
         out.0.extend_from_slice(tail);
         out.0.resize(start + arena_off as usize, 0);
-        for (i, key) in tab.keys.list.iter().enumerate() {
-            if i % 1024 == 1023 && stop() { return Err(()); }
-            out.0.extend_from_slice(key);
+        for part in tab.keys.bytes.chunks(1 << 20) {
+            out.0.extend_from_slice(part);
+            if stop() { return Err(()); }
         }
         out.0.resize(start + offs_off as usize, 0);
-        let mut end = 0;
         out.u32(0);
-        for key in &tab.keys.list {
-            end += key.len() as u32;
+        for &end in &tab.keys.ends {
             out.u32(end);
         }
         for k in sorted { out.u32(k); }
         out.0.extend_from_slice(&frame);
         if self.verbose {
-            eprintln!("relax cache: startup image of {} slots ({} keys, {} symbols, {} crates, {} KB code); ms: slots to {:.1}, data to {:.1}, key crates to {:.1}, encoded {:.1}; {} boot bytes ({} reserved, capacity {}) framed to {} in {:.1} ms, {} mapped, {} bytes in all", resume.n, tab.keys.list.len(), tab.syms.list.len(), tab.crates.len(), blob.len() / 1024, resume.ph[0], resume.ph[1], resume.ph[2], resume.ph[3], e.0.len(), size, e.0.capacity(), frame.len(), t_frame.elapsed().as_secs_f64() * 1e3, tail_len, out.0.len());
+            eprintln!("relax cache: startup image of {} slots ({} keys, {} symbols, {} crates, {} KB code); ms: slots to {:.1}, data to {:.1}, key crates to {:.1}, encoded {:.1}; {} boot bytes ({} reserved, capacity {}) framed to {} in {:.1} ms, {} mapped, {} bytes in all", resume.n, tab.keys.len(), tab.syms.len(), tab.crates.len(), blob.len() / 1024, resume.ph[0], resume.ph[1], resume.ph[2], resume.ph[3], e.0.len(), size, e.0.capacity(), frame.len(), t_frame.elapsed().as_secs_f64() * 1e3, tail_len, out.0.len());
         }
         Ok(Some((out.0, resume.n, std::mem::take(&mut resume.placed))))
     }
@@ -1106,7 +1103,7 @@ fn encode_image_boot(raw: &[u8]) -> Option<Vec<u8>> {
     let workers = if blocks.len() > 1 { image_workers().min(blocks.len()) } else { 1 };
     if workers > 1 {
         let stride = blocks.len().div_ceil(workers);
-        std::thread::scope(|scope| {
+        crate::pool::scope(|scope| {
             for group in blocks.chunks_mut(stride) { scope.spawn(move || compress(group)); }
         });
     } else {
@@ -1161,7 +1158,7 @@ fn image_boot_v2(boot: &[u8]) -> Option<Vec<u8>> {
     let workers = if count > 1 && raw_len >= 256 * 1024 { image_workers().min(count) } else { 1 };
     let valid = if workers > 1 {
         let stride = count.div_ceil(workers);
-        std::thread::scope(|scope| {
+        crate::pool::scope(|scope| {
             let tasks: Vec<_> = blocks.chunks_mut(stride).map(|group| scope.spawn(move || decode(group))).collect();
             tasks.into_iter().all(|task| task.join().unwrap())
         })
@@ -1192,21 +1189,82 @@ impl ManifestImage {
     }
 }
 
-/// Byte strings numbered in first-seen order (an image's identity tables).
+/// Byte strings numbered in first-seen order (an image's identity tables), backed by one flat
+/// byte buffer, cumulative end offsets, and an open-addressed index table.
 #[derive(Default)]
 struct Interned {
-    list: Vec<Vec<u8>>,
-    at: FxHashMap<Vec<u8>, u32>,
+    bytes: Vec<u8>,
+    ends: Vec<u32>,
+    buckets: Vec<u32>,
+}
+
+#[inline]
+fn intern_hash(b: &[u8]) -> u64 {
+    use std::hash::Hasher;
+    let mut h = crate::fxhash::FxHasher::default();
+    h.write_usize(b.len());
+    h.write(b);
+    let x = h.finish();
+    x ^ (x >> 32)
 }
 
 impl Interned {
-    fn id(&mut self, b: &[u8]) -> u32 {
-        if let Some(&i) = self.at.get(b) {
-            return i;
+    #[inline]
+    fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    #[inline]
+    fn bytes_len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    #[inline]
+    fn get(&self, i: usize) -> &[u8] {
+        let lo = if i == 0 { 0 } else { self.ends[i - 1] as usize };
+        let hi = self.ends[i] as usize;
+        &self.bytes[lo..hi]
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        (0..self.ends.len()).map(|i| self.get(i))
+    }
+
+    fn grow(&mut self) {
+        let new_cap = (self.buckets.len() * 2).max(64);
+        let mask = new_cap - 1;
+        let mut buckets = vec![u32::MAX; new_cap];
+        for i in 0..self.ends.len() {
+            let mut slot = intern_hash(self.get(i)) as usize & mask;
+            while buckets[slot] != u32::MAX {
+                slot = (slot + 1) & mask;
+            }
+            buckets[slot] = i as u32;
         }
-        let i = self.list.len() as u32;
-        self.list.push(b.to_vec());
-        self.at.insert(b.to_vec(), i);
+        self.buckets = buckets;
+    }
+
+    fn id(&mut self, b: &[u8]) -> u32 {
+        if (self.ends.len() + 1) * 2 > self.buckets.len() {
+            self.grow();
+        }
+        let mask = self.buckets.len() - 1;
+        let mut slot = intern_hash(b) as usize & mask;
+        loop {
+            let idx = self.buckets[slot];
+            if idx == u32::MAX {
+                break;
+            }
+            if self.get(idx as usize) == b {
+                return idx;
+            }
+            slot = (slot + 1) & mask;
+        }
+        let i = self.ends.len() as u32;
+        self.bytes.extend_from_slice(b);
+        let end = u32::try_from(self.bytes.len()).expect("interned table exceeds u32");
+        self.ends.push(end);
+        self.buckets[slot] = i;
         i
     }
 }
@@ -1455,7 +1513,6 @@ fn call_targets(payload: &[u8]) -> Option<Vec<(&[u8], bool, bool)>> {
     d.bytes()?;
     let nr = d.u32()? as usize;
     let mut out = Vec::new();
-    let mut scratch = ImageTables::default();
     let mut keys = Vec::new();
     for _ in 0..nr {
         d.u32()?;
@@ -1469,7 +1526,7 @@ fn call_targets(payload: &[u8]) -> Option<Vec<(&[u8], bool, bool)>> {
             }
             22..=24 => { d.u8()?; }
             RELOC_SYM_REF => { d.u8()?; d.u32()?; }
-            _ => { scratch.sym(&mut d)?; }
+            _ => { skip_sym(&mut d, false)?; }
         }
     }
     Some(out)
@@ -1480,7 +1537,7 @@ fn call_targets(payload: &[u8]) -> Option<Vec<(&[u8], bool, bool)>> {
 /// unwind trailer) unless the payload does not decode, or names a crate this program does not
 /// have. `crates`: the crates its key names (the certificate's are added).
 #[allow(clippy::too_many_arguments)]
-fn image_slot(tab: &mut ImageTables, out: &mut E, blob: &mut Vec<u8>, tail: &mut Vec<u8>, entry_key: u128, sum: u64, key: Vec<u8>, payload: &[u8], crates: &mut Vec<u32>, crate_by_ident: &FxHashMap<u128, u32>, retarget: &dyn Fn(&[u8]) -> bool) -> Option<()> {
+fn image_slot(tab: &mut ImageTables, out: &mut E, scratch: &mut E, blob: &mut Vec<u8>, tail: &mut Vec<u8>, entry_key: u128, sum: u64, key: Vec<u8>, payload: &[u8], crates: &mut Vec<u32>, crate_by_ident: &FxHashMap<u128, u32>, retarget: &dyn Fn(&[u8]) -> bool) -> Option<()> {
     let mut d = D { b: payload, p: 0 };
     if d.u32()? != ENTRY_VERSION {
         return None;
@@ -1567,7 +1624,8 @@ fn image_slot(tab: &mut ImageTables, out: &mut E, blob: &mut Vec<u8>, tail: &mut
     crates.sort_unstable();
     crates.dedup();
     let key = tab.keys.id(&key);
-    let mut e = E::default();
+    scratch.0.clear();
+    let e = scratch;
     e.u128(entry_key);
     e.u64(sum);
     e.u32(key);
@@ -2169,9 +2227,8 @@ fn par_all(n: usize, min: usize, ok: &(dyn Fn(std::ops::Range<usize>) -> bool + 
         return ok(0..n);
     }
     let per = n.div_ceil(workers);
-    std::thread::scope(|scope| {
+    crate::pool::scope(|scope| {
         let handles: Vec<_> = (0..n).step_by(per).map(|lo| scope.spawn(move || {
-            let _thread = crate::zone_alloc::compiler_thread();
             ok(lo..(lo + per).min(n))
         })).collect();
         handles.into_iter().fold(true, |all, h| h.join().unwrap() && all)
@@ -2829,7 +2886,6 @@ impl<'a> DecodeView<'a> {
     fn decode_dependent(&self, first: u32, ids: &ImageIds, decoded: &[Option<(usize, WorkerDecode)>],
         part: &[(usize, KeyKind, &[u8])]) -> (Vec<(usize, WorkerDecode)>, ClosureOrds, TouchedClosures)
     {
-        let _thread = crate::zone_alloc::compiler_thread();
         let mut reader = self.reader();
         let _slots = crate::zone_alloc::slots();
         let mut results = Vec::with_capacity(part.len());
@@ -3306,7 +3362,7 @@ fn fill_image_code(buf: &mut [u8], at: u64, patches: &mut [ImagePatch], resolved
     let mut order = image_fill_order(patches, o3_bytes);
     let chunk = order.len().div_ceil(workers);
     let mut rest = buf;
-    std::thread::scope(|scope| {
+    crate::pool::scope(|scope| {
         let mut chunks = order.chunks_mut(chunk).peekable();
         while let Some(group) = chunks.next() {
             let start = group[0].off;
@@ -3331,7 +3387,7 @@ unsafe fn fill_image_code_at(at: u64, total: usize, patches: &mut [ImagePatch], 
     }
     let mut order = image_fill_order(patches, o3_bytes);
     let chunk = order.len().div_ceil(workers);
-    std::thread::scope(|scope| {
+    crate::pool::scope(|scope| {
         let mut chunks = order.chunks_mut(chunk).peekable();
         let mut first = true;
         while let Some(group) = chunks.next() {
@@ -3501,7 +3557,7 @@ impl Linker {
         let resolved: Vec<(usize, &str, u64, i64)> = if workers > 1 {
             let per = items.len().div_ceil(workers);
             let me = SyncRef(u);
-            std::thread::scope(|scope| {
+            crate::pool::scope(|scope| {
                 let resolve = &resolve;
                 let handles: Vec<_> = items.chunks(per).map(|part| scope.spawn(move || { let _me = me; resolve(part) })).collect();
                 handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
@@ -3596,7 +3652,7 @@ impl Linker {
             copy(&layout);
         } else {
             let per = layout.len().div_ceil(workers);
-            std::thread::scope(|scope| {
+            crate::pool::scope(|scope| {
                 let copy = &copy;
                 for part in layout.chunks(per) { scope.spawn(move || copy(part)); }
             });
@@ -3671,7 +3727,7 @@ impl Linker {
         };
         let objs: Vec<(u64, u64, u64, Option<String>)> = if placed.len() >= 512 && image_workers() > 1 {
             let per = placed.len().div_ceil(image_workers());
-            std::thread::scope(|scope| {
+            crate::pool::scope(|scope| {
                 let obj = &obj;
                 let handles: Vec<_> = placed.chunks(per).map(|part| scope.spawn(move || part.iter().map(obj).collect::<Vec<_>>())).collect();
                 handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
@@ -3747,9 +3803,8 @@ impl Linker {
         let per = n.div_ceil(workers);
         let cache = SyncRef(&*self.cache());
         let (nk, ns) = (need.len(), need_sym.len());
-        let parts: Vec<(Vec<(bool, bool)>, Vec<bool>, Vec<bool>)> = std::thread::scope(|scope| {
+        let parts: Vec<(Vec<(bool, bool)>, Vec<bool>, Vec<bool>)> = crate::pool::scope(|scope| {
             let handles: Vec<_> = (0..n).step_by(per).map(|lo| scope.spawn(move || {
-                let _thread = crate::zone_alloc::compiler_thread();
                 let cache = cache;
                 let (mut need, mut need_sym) = (vec![false; nk], vec![false; ns]);
                 let verdicts = (lo..(lo + per).min(n)).map(|si| img_live_slot(cache.0, im, si, &mut need, &mut need_sym, true)).collect();
@@ -3889,10 +3944,9 @@ impl Linker {
             };
             if workers > 1 {
                 let per = n.div_ceil(workers);
-                std::thread::scope(|scope| {
+                crate::pool::scope(|scope| {
                     let (resolve, files) = (&resolve, &files);
                     let handles: Vec<_> = (0..n).step_by(per).map(|lo| scope.spawn(move || {
-                        let _thread = crate::zone_alloc::compiler_thread();
                         // (unit-lifetime state in the slot arena, as img_files's)
                         let mine = crate::zone_alloc::slots_with(|| std::sync::Arc::new(crate::jit::PcFiles { files: files.files.clone(), keep: Box::new(KeepMapped(imr.store.clone())) }));
                         resolve(lo, (lo + per).min(n), &mine)
@@ -4177,7 +4231,7 @@ impl Linker {
             let workers = if im.slots.len() >= 4096 { image_workers() } else { 1 };
             if workers > 1 {
                 let per = im.slots.len().div_ceil(workers);
-                std::thread::scope(|scope| {
+                crate::pool::scope(|scope| {
                     for part in im.slots.chunks(per) { scope.spawn(move || mark(part)); }
                 });
             } else {
@@ -4213,7 +4267,7 @@ impl Linker {
             let workers = if n >= 4096 { image_workers() } else { 1 };
             if workers > 1 {
                 let per = n.div_ceil(workers);
-                std::thread::scope(|scope| {
+                crate::pool::scope(|scope| {
                     let handles: Vec<_> = (0..n).step_by(per).map(|lo| scope.spawn(move || classify(lo..(lo + per).min(n)))).collect();
                     handles.into_iter().flat_map(|h| h.join().unwrap()).collect::<Vec<_>>()
                 })
@@ -4399,14 +4453,19 @@ impl Linker {
         c.ensure_decode_tables(u);
         let t_tables = crate::jit::wall_ns();
         let view = DecodeView::new(u, c);
-        let batches = std::thread::scope(|scope| {
-            // (contiguous shares: neighbouring keys name the same definitions and types, which a
-            // worker's caches then hold; claims interleaved over the workers cost 25% more cpu)
-            let chunk = jobs.len().div_ceil(image_workers());
-            let view = &view;
-            let handles: Vec<_> = jobs.chunks(chunk).map(|part| scope.spawn(move || view.decode(first, part, &std::sync::atomic::AtomicUsize::new(0), part.len()))).collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>()
-        });
+        let workers = image_workers();
+        let batches = if workers > 1 {
+            crate::pool::scope(|scope| {
+                // (contiguous shares: neighbouring keys name the same definitions and types, which a
+                // worker's caches then hold; claims interleaved over the workers cost 25% more cpu)
+                let chunk = jobs.len().div_ceil(workers);
+                let view = &view;
+                let handles: Vec<_> = jobs.chunks(chunk).map(|part| scope.spawn(move || view.decode(first, part, &std::sync::atomic::AtomicUsize::new(0), part.len()))).collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>()
+            })
+        } else {
+            vec![view.decode(first, &jobs, &std::sync::atomic::AtomicUsize::new(0), jobs.len())]
+        };
         let t_wave1 = crate::jit::wall_ns();
         let wave1_cpu = view.cpu.each_ref().map(|a| a.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6);
         // None marks a serial-only key. A worker can also defer an eligible key.
@@ -4421,13 +4480,17 @@ impl Linker {
         let t_merge1 = crate::jit::wall_ns();
         if !dependents.is_empty() {
             let view = DecodeView::new(u, c);
-            let batches = std::thread::scope(|scope| {
-                let width = dependents.len().div_ceil(image_workers());
-                let (view, ids, wave1) = (&view, &*ids, decoded.as_slice());
-                let handles: Vec<_> = dependents.chunks(width).map(|part|
-                    scope.spawn(move || view.decode_dependent(first, ids, wave1, part))).collect();
-                handles.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>()
-            });
+            let batches = if workers > 1 {
+                crate::pool::scope(|scope| {
+                    let width = dependents.len().div_ceil(workers);
+                    let (view, ids, wave1) = (&view, &*ids, decoded.as_slice());
+                    let handles: Vec<_> = dependents.chunks(width).map(|part|
+                        scope.spawn(move || view.decode_dependent(first, ids, wave1, part))).collect();
+                    handles.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>()
+                })
+            } else {
+                vec![view.decode_dependent(first, &ids, decoded.as_slice(), &dependents)]
+            };
             for (results, ords, facts) in batches {
                 c.closure_ords.extend(ords);
                 let worker = touched.len();
@@ -4495,7 +4558,7 @@ fn stage_plain(u: &Unit, first: u32, decoded: &mut [Option<(usize, WorkerDecode)
     let mut take = vec![false; n];
     let counts: Vec<usize> = {
         let all = &*decoded;
-        std::thread::scope(|scope| {
+        crate::pool::scope(|scope| {
             let handles: Vec<_> = take.chunks_mut(width).enumerate().map(|(p, out)| scope.spawn(move || {
                 let mut c = 0;
                 for (j, t) in out.iter_mut().enumerate() {
@@ -4520,7 +4583,7 @@ fn stage_plain(u: &Unit, first: u32, decoded: &mut [Option<(usize, WorkerDecode)
     let mut out: Vec<crate::jit::PredecodedSlot> = Vec::with_capacity(n);
     let base = SendPtr(out.as_mut_ptr());
     let unit = SyncRef(u);
-    std::thread::scope(|scope| {
+    crate::pool::scope(|scope| {
         let mut at = 0;
         for ((part, keep), &c) in decoded.chunks_mut(width).zip(take.chunks(width)).zip(&counts) {
             let dst = at;
@@ -4559,11 +4622,10 @@ fn probe_detached(u: &Unit, slots: &[crate::jit::PredecodedSlot], decoded: &mut 
     let found: Vec<(usize, u32)> = {
         let (all, index, unit) = (&*decoded, &index, SyncRef(u));
         let width = at.len().div_ceil(workers);
-        std::thread::scope(|scope| {
+        crate::pool::scope(|scope| {
             let handles: Vec<_> = at.chunks(width).map(|part| scope.spawn(move || {
                 let unit = unit;
                 let u = unit.0;
-                let _thread = crate::zone_alloc::compiler_thread();
                 let mut out = Vec::with_capacity(part.len());
                 for &j in part {
                     let Some((_, WorkerDecode::Detached(pk, _, _))) = &all[j] else { continue };
@@ -4599,10 +4661,19 @@ fn index_shard(h: u64) -> usize { (h >> 58) as usize }
 /// them by shard (in order), then each shard keeps the first position of each hash.
 fn index_staged(slots: &[crate::jit::PredecodedSlot]) -> Vec<crate::fxhash::HashMap<u64, u32>> {
     let workers = if slots.len() >= 4096 { image_workers() } else { 1 };
+    if workers <= 1 {
+        let mut shards: Vec<crate::fxhash::HashMap<u64, u32>> = (0..INDEX_SHARDS)
+            .map(|_| crate::fxhash::HashMap::with_capacity_and_hasher(slots.len() / INDEX_SHARDS + 16, Default::default()))
+            .collect();
+        for (j, s) in slots.iter().enumerate() {
+            let (_, h, _) = s.map_entry();
+            shards[index_shard(h)].entry(h).or_insert(j as u32);
+        }
+        return shards;
+    }
     let width = slots.len().div_ceil(workers).max(1);
-    let parts: Vec<Vec<Vec<(u64, u32)>>> = std::thread::scope(|scope| {
+    let parts: Vec<Vec<Vec<(u64, u32)>>> = crate::pool::scope(|scope| {
         let handles: Vec<_> = slots.chunks(width).enumerate().map(|(p, part)| scope.spawn(move || {
-            let _thread = crate::zone_alloc::compiler_thread();
             let mut by: Vec<Vec<(u64, u32)>> = (0..INDEX_SHARDS).map(|_| Vec::with_capacity(part.len() / INDEX_SHARDS + 16)).collect();
             for (j, s) in part.iter().enumerate() {
                 let (_, h, _) = s.map_entry();
@@ -4613,10 +4684,9 @@ fn index_staged(slots: &[crate::jit::PredecodedSlot]) -> Vec<crate::fxhash::Hash
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
     let per = INDEX_SHARDS.div_ceil(workers);
-    std::thread::scope(|scope| {
+    crate::pool::scope(|scope| {
         let parts = &parts;
         let handles: Vec<_> = (0..INDEX_SHARDS).step_by(per).map(|lo| scope.spawn(move || {
-            let _thread = crate::zone_alloc::compiler_thread();
             (lo..(lo + per).min(INDEX_SHARDS)).map(|shard| {
                 let n: usize = parts.iter().map(|p| p[shard].len()).sum();
                 let mut m = crate::fxhash::HashMap::with_capacity_and_hasher(n, Default::default());
@@ -4779,17 +4849,21 @@ impl Linker {
         let list = std::mem::take(&mut st.plan_names);
         if list.is_empty() { return; }
         let workers = if list.len() >= 64 { image_workers() } else { 1 };
-        let width = list.len().div_ceil(workers);
-        let unit = SyncRef(&*u);
-        let names: Vec<Box<str>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = list.chunks(width).map(|part| scope.spawn(move || {
-                let unit = unit;
-                let _thread = crate::zone_alloc::compiler_thread();
-                let _slots = crate::zone_alloc::slots();
-                part.iter().map(|&(_, plan)| Box::<str>::from(crate::lower::drop_plan::plan_name(unit.0, plan))).collect::<Vec<_>>()
-            })).collect();
-            handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
-        });
+        let names: Vec<Box<str>> = if workers <= 1 {
+            let _slots = crate::zone_alloc::slots();
+            list.iter().map(|&(_, plan)| Box::<str>::from(crate::lower::drop_plan::plan_name(u, plan))).collect()
+        } else {
+            let width = list.len().div_ceil(workers);
+            let unit = SyncRef(&*u);
+            crate::pool::scope(|scope| {
+                let handles: Vec<_> = list.chunks(width).map(|part| scope.spawn(move || {
+                    let unit = unit;
+                    let _slots = crate::zone_alloc::slots();
+                    part.iter().map(|&(_, plan)| Box::<str>::from(crate::lower::drop_plan::plan_name(unit.0, plan))).collect::<Vec<_>>()
+                })).collect();
+                handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+            })
+        };
         for (&(id, _), name) in list.iter().zip(names) {
             u.fns[id as usize].name = name;
         }
@@ -5771,6 +5845,7 @@ mod tests {
         });
         let mut resume = ImageResume { phase: 6, n: 4096, ..Default::default() };
         let w = &mut resume.work;
+        let mut slot_scratch = E::default();
         for i in 0..resume.n {
             let ty = u.tcx.tys.intern(TyKind::Array(u.tcx.tys.u8_, u.tcx.tys.const_usize(i as u64)));
             let mut key = E::default();
@@ -5780,7 +5855,7 @@ mod tests {
             sym.extend_from_slice(&0u64.to_le_bytes());
             w.tab.syms.id(&sym);
             let (entry, sum, payload) = &templates[i as usize % 2];
-            image_slot(&mut w.tab, &mut w.slots, &mut w.blob, &mut w.tail, *entry, *sum, key.0, payload,
+            image_slot(&mut w.tab, &mut w.slots, &mut slot_scratch, &mut w.blob, &mut w.tail, *entry, *sum, key.0, payload,
                 &mut vec![], &c.crate_by_ident, &|_| false).expect("encode a wide-image slot from its recorded body");
         }
         let mut provided = Vec::new();
@@ -6126,5 +6201,38 @@ mod tests {
         assert!(!cache.has_startup_manifest() && !cache.has_startup_image(), "an unsplit manifest is a miss");
         drop(cache);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn interned_flat_buffer_deduplicates_grows_and_preserves_order() {
+        let mut tab = Interned::default();
+        assert_eq!(tab.len(), 0);
+        assert_eq!(tab.bytes_len(), 0);
+
+        let empty_id = tab.id(b"");
+        assert_eq!(empty_id, 0);
+        assert_eq!(tab.id(b""), 0);
+        assert_eq!(tab.get(0), b"");
+
+        let mut expected: Vec<Vec<u8>> = vec![Vec::new()];
+        for i in 1u32..600 {
+            let entry: Vec<u8> = (0..(i as usize % 47) + 1)
+                .map(|j| ((i as usize).wrapping_mul(31).wrapping_add(j * 7)) as u8)
+                .collect();
+            let id = tab.id(&entry);
+            assert_eq!(id, i);
+            assert_eq!(tab.id(&entry), id);
+            expected.push(entry);
+        }
+        assert_eq!(tab.len(), expected.len());
+        let total_bytes: usize = expected.iter().map(Vec::len).sum();
+        assert_eq!(tab.bytes_len(), total_bytes);
+        for (i, want) in expected.iter().enumerate() {
+            assert_eq!(tab.get(i), want.as_slice());
+            assert_eq!(tab.id(want), i as u32);
+        }
+        let collected: Vec<&[u8]> = tab.iter().collect();
+        let want_refs: Vec<&[u8]> = expected.iter().map(Vec::as_slice).collect();
+        assert_eq!(collected, want_refs);
     }
 }
