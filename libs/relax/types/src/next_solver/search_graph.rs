@@ -22,7 +22,7 @@ pub(crate) struct SolverCache {
     results: InternTable<(QueryResult, AccessedOpaques)>,
     global_cache: Box<[CachePadded<relax_session::sync::Mutex<graph::GlobalCache>>]>,
 }
-const _: () = assert!(std::mem::size_of::<(QueryResult, AccessedOpaques)>() <= 128);
+const _: () = assert!(std::mem::size_of::<(QueryResult, AccessedOpaques)>() <= 40);
 /// hash -> arena index of an interned value: the value lives once, in its arena; a lookup
 /// compares against the arena entry (rustc's interner shape). The types' open-addressing index
 /// (slot: the hash's high half over the id + 1), read without a lock: a sharded RwLock map's
@@ -138,7 +138,7 @@ impl SolverCache {
         let n = self.results.len();
         let chunks = self.results.chunk_bytes();
         let deep: usize = self.results.iter().map(|r| res_deep(r)).sum();
-        out.push((format!("solver results AppendVec ({}; entry {} B; chunks {} B + vecs)", n, size_of::<(QueryResult, AccessedOpaques)>(), chunks), (chunks + deep) as u64));
+        out.push((format!("solver results AppendVec ({}; entry {} B; chunks {} B + constraints)", n, size_of::<(QueryResult, AccessedOpaques)>(), chunks), (chunks + deep) as u64));
         let (m, b) = self.results.index_stats();
         out.push((format!("solver result_ids map ({})", m), b as u64));
         let (m, b) = self.proof_trees.mem_stats(|_, e| inspect::probe_bytes(&e.final_revision));
@@ -167,7 +167,7 @@ impl SolverCache {
     pub(crate) fn approx_bytes(&self) -> usize {
         use std::mem::size_of;
         let inputs = self.inputs.len() * (size_of::<CanonicalQueryInput>() + 48);
-        let results = self.results.len() * (size_of::<(QueryResult, AccessedOpaques)>() + 64);
+        let results = self.results.len() * (size_of::<(QueryResult, AccessedOpaques)>() + 16);
         let index = self.inputs.index_stats().1 + self.results.index_stats().1;
         let trees = self.proof_trees.len() * (size_of::<ProofTreeCacheEntry>() + 4 * size_of::<inspect::Probe>());
         let global: usize = self.global_cache.iter().map(|g| g.lock().unwrap_or_else(|e| e.into_inner()).len()).sum::<usize>() * 96;
@@ -196,12 +196,10 @@ impl SolverCache {
 }
 /// Whether a canonical response names a scratch id (a cached result must name none).
 fn result_has_scratch(result: &QueryResult) -> bool {
-    use crate::types::ListElem;
     let Ok(r) = result else { return false };
-    let c = &r.value.external_constraints;
-    r.var_kinds.is_scratch()
-        || r.value.var_values.iter().any(|a| a.is_scratch())
-        || c.opaque_types.iter().any(|(k, t)| k.args.is_scratch() || t.is_scratch())
+    if r.var_kinds.is_scratch() || r.value.var_values.is_scratch() { return true; }
+    let Some(c) = r.value.external_constraints.as_data() else { return false };
+    c.opaque_types.iter().any(|(k, t)| k.args.is_scratch() || t.is_scratch())
         || c.normalization_nested_goals.iter().any(|(_, g)| g.has_scratch())
 }
 pub struct SolverDelegate<'a> { pub limit: crate::tcx::RecursionLimit, pub tcx: &'a Tcx, pub prog: &'a Program, pub cause: super::fulfill::ObligationCause }

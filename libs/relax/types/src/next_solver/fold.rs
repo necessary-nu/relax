@@ -88,26 +88,36 @@ pub fn fold_param_env(tcx: &crate::tcx::Tcx, env: ParamEnvId, f: &mut dyn TypeFo
     tcx.intern_param_env(ParamEnv { clauses: clauses.into() })
 }
 
-pub fn fold_response(tcx: &crate::tcx::Tcx, response: &Response, f: &mut dyn TypeFolder) -> Response {
+pub fn fold_external_constraints_data(tcx: &crate::tcx::Tcx, ec: &ExternalConstraintsData, f: &mut dyn TypeFolder) -> ExternalConstraintsData {
     let tys = &tcx.tys;
-    let mut var_values = Vec::with_capacity(response.var_values.len());
-    for &arg in &response.var_values { var_values.push(fold_arg(tys, arg, f, 0)); }
-    let mut external_constraints = ExternalConstraintsData::default();
-    for &(constraint, visible) in &response.external_constraints.region_constraints {
+    let mut region_constraints = Vec::with_capacity(ec.region_constraints.len());
+    for &(constraint, visible) in &ec.region_constraints {
         let constraint = match constraint {
             RegionConstraint::RegionOutlives(a, b) => RegionConstraint::RegionOutlives(f.fold_region(tys, a, 0), f.fold_region(tys, b, 0)),
             RegionConstraint::Eq(a, b) => RegionConstraint::Eq(f.fold_region(tys, a, 0), f.fold_region(tys, b, 0)),
             RegionConstraint::TypeOutlives(ty, region) => RegionConstraint::TypeOutlives(f.fold_ty(tys, ty, 0), f.fold_region(tys, region, 0)),
         };
-        external_constraints.region_constraints.push((constraint, visible));
+        region_constraints.push((constraint, visible));
     }
-    for &(key, ty) in &response.external_constraints.opaque_types {
+    let mut opaque_types = Vec::with_capacity(ec.opaque_types.len());
+    for &(key, ty) in &ec.opaque_types {
         let args = fold_generic_args(tys, key.args, f, 0);
-        external_constraints.opaque_types.push((crate::infer::opaque_types::OpaqueTypeKey { def_id: key.def_id, args }, f.fold_ty(tys, ty, 0)));
+        opaque_types.push((crate::infer::opaque_types::OpaqueTypeKey { def_id: key.def_id, args }, f.fold_ty(tys, ty, 0)));
     }
-    for (source, goal) in &response.external_constraints.normalization_nested_goals {
-        external_constraints.normalization_nested_goals.push((*source, fold_goal(tcx, goal, f)));
+    let mut normalization_nested_goals = Vec::with_capacity(ec.normalization_nested_goals.len());
+    for (source, goal) in &ec.normalization_nested_goals {
+        normalization_nested_goals.push((*source, fold_goal(tcx, goal, f)));
     }
+    ExternalConstraintsData { region_constraints, opaque_types, normalization_nested_goals }
+}
+
+pub fn fold_response(tcx: &crate::tcx::Tcx, response: &Response, f: &mut dyn TypeFolder) -> Response {
+    let tys = &tcx.tys;
+    let var_values = fold_generic_args(tys, response.var_values, f, 0);
+    let external_constraints = match response.external_constraints.as_data() {
+        None => ExternalConstraints::EMPTY,
+        Some(ec) => ExternalConstraints::new(fold_external_constraints_data(tcx, ec, f)),
+    };
     Response { certainty: response.certainty, var_values, external_constraints }
 }
 

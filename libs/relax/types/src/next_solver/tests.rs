@@ -994,7 +994,44 @@ fn round28_identity_response_preserves_kinds_and_subroots() {
     assert_eq!(t.tys.list(response.var_kinds).iter().map(|k| k.unpack()).collect::<Vec<_>>(), kinds);
     assert_eq!(response.max_universe, U(2));
     assert!(has_no_inference_or_external_constraints(&t.tys, &response));
-    assert_ne!(response.value.var_values[0], response.value.var_values[1]);
+    let vars = t.tys.list(response.value.var_values);
+    assert_ne!(vars[0], vars[1]);
+}
+
+#[test]
+fn response_compaction_layout_and_empty_constraints() {
+    use std::mem::size_of;
+    assert_eq!(size_of::<Response>(), 16);
+    assert_eq!(size_of::<canonical::Canonical<Response>>(), 24);
+    assert_eq!(size_of::<QueryResult>(), 24);
+    assert_eq!(size_of::<(QueryResult, typing_mode::AccessedOpaques)>(), 40);
+
+    let empty = ExternalConstraints::new(ExternalConstraintsData::default());
+    assert!(empty.is_empty());
+    assert!(empty.as_data().is_none());
+    assert_eq!(empty, ExternalConstraints::EMPTY);
+    let r: QueryResult = Ok(canonical::Canonical {
+        value: Response { certainty: Certainty::Yes, var_values: crate::types::List::EMPTY, external_constraints: empty },
+        max_universe: crate::types::UniverseIndex::ROOT,
+        var_kinds: crate::types::List::EMPTY,
+    });
+    assert_eq!(inspect::query_result_bytes(&r), 0);
+
+    let t = Tcx::new();
+    let static_r = t.tys.intern_region(crate::types::RegionKind::ReStatic);
+    let non_empty = ExternalConstraints::new(ExternalConstraintsData {
+        region_constraints: vec![(RegionConstraint::RegionOutlives(static_r, static_r), false)],
+        opaque_types: Vec::new(),
+        normalization_nested_goals: Vec::new(),
+    });
+    assert!(!non_empty.is_empty());
+    assert_eq!(non_empty.region_constraints().len(), 1);
+    let r_non_empty: QueryResult = Ok(canonical::Canonical {
+        value: Response { certainty: Certainty::Yes, var_values: crate::types::List::EMPTY, external_constraints: non_empty },
+        max_universe: crate::types::UniverseIndex::ROOT,
+        var_kinds: crate::types::List::EMPTY,
+    });
+    assert!(inspect::query_result_bytes(&r_non_empty) >= 16 + size_of::<ExternalConstraintsData>());
 }
 
 #[test]

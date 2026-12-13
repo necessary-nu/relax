@@ -18,11 +18,11 @@ fn response_replay_preserves_native_const_alias_and_external_constraints() {
     }));
     let ty = tys.mk_array(tys.u8_, alias);
     let opaque = OpaqueTypeKey { def_id: DefId(2), args: tys.mk_list(&[GenericArg::Lifetime(region)]) };
-    let response = Response { certainty: Certainty::Yes, var_values: vec![GenericArg::Type(ty), GenericArg::Const(alias), GenericArg::Lifetime(region)],
-        external_constraints: ExternalConstraintsData {
+    let response = Response { certainty: Certainty::Yes, var_values: tys.mk_list(&[GenericArg::Type(ty), GenericArg::Const(alias), GenericArg::Lifetime(region)]),
+        external_constraints: ExternalConstraints::new(ExternalConstraintsData {
             region_constraints: vec![(RegionConstraint::RegionOutlives(tys.intern_region(RegionKind::ReStatic), region), true), (RegionConstraint::TypeOutlives(ty, region), true)],
             opaque_types: vec![(opaque, ty)], normalization_nested_goals: Vec::new(),
-        },
+        }),
     };
     let canonical = canonicalize_query_response(&query, UniverseIndex::ROOT, &response);
     let snapshot = caller.start_snapshot();
@@ -62,7 +62,7 @@ fn response_replay_preserves_subtype_components_and_returns_input_placeholders()
         CanonicalVarKind::PlaceholderTy(PlaceholderType { universe: UniverseIndex::ROOT, bound: BoundVar(2) }),
     ].map(PackedCanonicalVarKind::pack));
     let response = canonicalize_query_response(&query, UniverseIndex::ROOT, &Response {
-        certainty: Certainty::AMBIGUOUS, var_values: values, external_constraints: ExternalConstraintsData::default(),
+        certainty: Certainty::AMBIGUOUS, var_values: tcx.tys.mk_list(&values), external_constraints: ExternalConstraints::EMPTY,
     });
     instantiate_and_apply_query_response(&caller, &prog, &[GenericArg::Type(a), GenericArg::Type(b), GenericArg::Type(param)], &response);
     let (TyKind::Infer(av), TyKind::Infer(bv)) = (tcx.tys.kind(a), tcx.tys.kind(b)) else { panic!() };

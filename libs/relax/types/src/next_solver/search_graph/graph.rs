@@ -985,7 +985,7 @@ impl SearchGraph {
             iteration += 1;
             crate::solver_work::count(crate::solver_work::RERUNS);
             if crate::solver_work::enabled() {
-                let kind = match &delegate.result(result).0 { Ok(r) => { let ec = &r.value.external_constraints; let rc: String = format!("{:?}", ec.region_constraints).chars().take(160).collect(); format!("{:?} id={} rc={} op={} ng={} vars={:?}", r.value.certainty, crate::next_solver::response_values_are_identity(&delegate.tcx.tys, r, false), rc, ec.opaque_types.len(), ec.normalization_nested_goals.len(), delegate.tcx.tys.list(r.var_kinds).len()) } Err(_) => "NoSolution".to_string() };
+                let kind = match &delegate.result(result).0 { Ok(r) => { let ec = &r.value.external_constraints; let rc: String = format!("{:?}", ec.region_constraints()).chars().take(160).collect(); format!("{:?} id={} rc={} op={} ng={} vars={:?}", r.value.certainty, crate::next_solver::response_values_are_identity(&delegate.tcx.tys, r, false), rc, ec.opaque_types().len(), ec.normalization_nested_goals().len(), delegate.tcx.tys.list(r.var_kinds).len()) } Err(_) => "NoSolution".to_string() };
                 let prev = entry.provisional_result.map_or("initial".to_string(), |p| if p == result { "same".into() } else { "changed".into() });
                 let (_, l) = super::goal_label(delegate.prog, delegate.tcx, &delegate.query_input(input).canonical.value.goal.predicate);
                 super::goal_hist_add(5, String::new(), format!("{} -> {} usages {:?}: {}", prev, kind, usages.0, l), 1);

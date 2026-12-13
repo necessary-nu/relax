@@ -357,8 +357,13 @@ impl<'a, 'tcx> EvalCtxt<'a, 'tcx> {
             external_constraints.opaque_types.push((key, ty.ty));
         }
         drop(inner);
-        Ok(canonical::response::canonicalize_query_response(self.delegate, self.max_input_universe,
-            &Response { certainty, var_values: self.var_values.clone(), external_constraints }))
+        Ok(canonical::response::canonicalize_query_response_parts(
+            self.delegate,
+            self.max_input_universe,
+            certainty,
+            &self.var_values,
+            (!external_constraints.is_empty()).then_some(&external_constraints),
+        ))
     }
     pub(super) fn make_ambiguous_response_no_constraints(&self, maybe: MaybeInfo) -> Canonical<Response> {
         response_no_constraints_raw(&self.delegate.tcx.tys, self.max_input_universe,

@@ -663,8 +663,7 @@ pub fn instantiate_canonical_state(infcx: &InferCtxt<'_>, prog: &crate::program:
             GenericArg::Const(_) => GenericArg::Const(infcx.next_const_var_in_universe(universe)),
         });
     }
-    let response = Canonical { value: Response { var_values: state.value.var_values.clone(), certainty: Certainty::Yes, external_constraints: Default::default() }, max_universe: state.max_universe, var_kinds: state.var_kinds };
-    let values = response::compute_query_response_instantiation_values_in_universe(infcx, original, &response, previous);
+    let values = response::compute_query_response_instantiation_values_in_universe(infcx, original, state.max_universe, state.var_kinds, &state.value.var_values, previous);
     let state = fold_state(infcx.tcx, &state.value, &mut CanonicalInstantiator { values: &values });
     crate::infer::relate::relate_args(&mut response::ResponseRelating { infcx, prog }, original, &state.var_values).expect("invalid canonical state");
     state.data
@@ -674,14 +673,24 @@ pub fn instantiate_canonical_state(infcx: &InferCtxt<'_>, prog: &crate::program:
 /// rustc_type_ir/src/canonical.rs:284-304: identity without inference allocation.
 pub fn response_no_constraints_raw(tys: &Types, max_universe: UniverseIndex, var_kinds: List<PackedCanonicalVarKind>, certainty: Certainty) -> Canonical<Response> {
     let kinds = tys.list(var_kinds);
-    let mut var_values = Vec::with_capacity(kinds.len());
-    for (i, kind) in kinds.iter().enumerate() {
+    let make_arg = |i: usize, kind: PackedCanonicalVarKind| {
         let var = BoundVar(i as u32);
-        var_values.push(match kind.unpack() {
+        match kind.unpack() {
             CanonicalVarKind::Ty { .. } | CanonicalVarKind::Int | CanonicalVarKind::Float | CanonicalVarKind::PlaceholderTy(_) => GenericArg::Type(tys.intern(TyKind::Bound(0, BoundTy { var, kind: BoundTyKind::Anon }))),
             CanonicalVarKind::Region(_) | CanonicalVarKind::PlaceholderRegion { .. } => GenericArg::Lifetime(tys.intern_region(RegionKind::ReBound(0, var))),
             CanonicalVarKind::Const(_) | CanonicalVarKind::PlaceholderConst(_) => GenericArg::Const(tys.intern_const(ConstKind::Bound(0, BoundConst { var }))),
-        });
-    }
-    Canonical { max_universe, var_kinds, value: Response { certainty, var_values, external_constraints: Default::default() } }
+        }
+    };
+    let var_values = if kinds.is_empty() {
+        List::EMPTY
+    } else if kinds.len() <= 8 {
+        let mut buf = [GenericArg::Type(TyId(0)); 8];
+        for (i, &kind) in kinds.iter().enumerate() { buf[i] = make_arg(i, kind); }
+        tys.mk_list(&buf[..kinds.len()])
+    } else {
+        let mut var_values = Vec::with_capacity(kinds.len());
+        for (i, &kind) in kinds.iter().enumerate() { var_values.push(make_arg(i, kind)); }
+        tys.mk_list(&var_values)
+    };
+    Canonical { max_universe, var_kinds, value: Response { certainty, var_values, external_constraints: ExternalConstraints::EMPTY } }
 }

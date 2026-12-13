@@ -1,7 +1,7 @@
 // ported from N:rustc_type_ir/src/solve/mod.rs @8d1a764
 use super::{GenericArg, Goal};
 use crate::infer::opaque_types::OpaqueTypeKey;
-use crate::types::{TyId, RegionId};
+use crate::types::{List, TyId, RegionId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NoSolution;
@@ -37,12 +37,55 @@ impl ExternalConstraintsData {
     }
 }
 
+/// Compact boxed external constraints: `None` when empty so `Response` stays 16 bytes inline
+/// with zero heap allocation in the common case where no external constraints are produced.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ExternalConstraints(Option<Box<ExternalConstraintsData>>);
+
+impl ExternalConstraints {
+    pub const EMPTY: Self = Self(None);
+
+    #[inline]
+    pub fn new(data: ExternalConstraintsData) -> Self {
+        if data.is_empty() { Self(None) } else { Self(Some(Box::new(data))) }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    #[inline]
+    pub fn as_data(&self) -> Option<&ExternalConstraintsData> {
+        self.0.as_deref()
+    }
+
+    #[inline]
+    pub fn region_constraints(&self) -> &[(RegionConstraint, bool)] {
+        self.0.as_deref().map_or(&[], |d| &d.region_constraints)
+    }
+
+    #[inline]
+    pub fn opaque_types(&self) -> &[(OpaqueTypeKey, TyId)] {
+        self.0.as_deref().map_or(&[], |d| &d.opaque_types)
+    }
+
+    #[inline]
+    pub fn normalization_nested_goals(&self) -> &[(GoalSource, Goal)] {
+        self.0.as_deref().map_or(&[], |d| &d.normalization_nested_goals)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Response {
     pub certainty: Certainty,
-    pub var_values: Vec<GenericArg>,
-    pub external_constraints: ExternalConstraintsData,
+    pub var_values: List<GenericArg>,
+    pub external_constraints: ExternalConstraints,
 }
+const _: () = {
+    assert!(std::mem::size_of::<ExternalConstraints>() == std::mem::size_of::<usize>());
+    assert!(std::mem::size_of::<Response>() <= 16);
+};
 #[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
 pub enum Certainty {
     Yes,

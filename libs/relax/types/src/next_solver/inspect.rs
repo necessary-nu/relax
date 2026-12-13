@@ -18,8 +18,8 @@ pub enum ProbeKind {
     NormalizedSelfTyAssembly, UnsizeAssembly, ProjectionCompatibility, ShadowedEnvProbing,
     OpaqueTypeStorageLookup { result: ProbeResult }, RigidAlias { result: ProbeResult },
 }
-/// A probe's query result as its readers see it: the certainty, or no solution (the full
-/// response of a `QueryResult` is 136 bytes inline plus its vectors; no reader looks at it).
+/// A probe's query result as its readers see it: the certainty, or no solution (no reader
+/// looks at the full `QueryResult`).
 #[derive(Clone, Copy)]
 pub enum ProbeResult { NoSolution, Ok(Certainty) }
 impl ProbeResult {
@@ -46,10 +46,14 @@ use super::canonical::Canonical;
 pub fn canonical_state_bytes<T>(_: &Canonical<T>) -> usize { 0 }
 pub fn query_result_bytes(r: &QueryResult) -> usize {
     match r {
-        Ok(c) => c.value.var_values.capacity() * std::mem::size_of::<GenericArg>()
-            + c.value.external_constraints.region_constraints.capacity() * std::mem::size_of::<(RegionConstraint, bool)>()
-            + c.value.external_constraints.opaque_types.capacity() * std::mem::size_of::<(OpaqueTypeKey, TyId)>()
-            + c.value.external_constraints.normalization_nested_goals.capacity() * std::mem::size_of::<(GoalSource, Goal)>(),
+        Ok(c) => match c.value.external_constraints.as_data() {
+            None => 0,
+            Some(ec) => 16
+                + std::mem::size_of::<ExternalConstraintsData>()
+                + ec.region_constraints.capacity() * std::mem::size_of::<(RegionConstraint, bool)>()
+                + ec.opaque_types.capacity() * std::mem::size_of::<(OpaqueTypeKey, TyId)>()
+                + ec.normalization_nested_goals.capacity() * std::mem::size_of::<(GoalSource, Goal)>(),
+        },
         Err(_) => 0,
     }
 }
