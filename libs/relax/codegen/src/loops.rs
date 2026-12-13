@@ -36,18 +36,21 @@ pub fn unroll_loops(options: &relax_session::Options, f: &mut Func) -> bool {
     let nb0 = f.blocks.len();
     let mut ndef = vec![0u32; f.vregs.len()];
     let mut nuse = vec![0u32; f.vregs.len()];
+    let mut landing_pad = vec![false; nb0];
     for b in &f.blocks {
         for i in &b.insts {
             for_defs(i, |d| ndef[d.0 as usize] += 1);
             for_uses(i, |u| nuse[u.0 as usize] += 1);
         }
-        if let Term::Branch(c, _, _) = &b.term {
-            nuse[c.0 as usize] += 1;
-        }
-        if let Term::Ret(vs) = &b.term {
-            for v in vs {
-                nuse[v.0 as usize] += 1;
+        match &b.term {
+            Term::Branch(c, _, _) | Term::Switch(c, _) => nuse[c.0 as usize] += 1,
+            Term::Ret(vs) => {
+                for v in vs {
+                    nuse[v.0 as usize] += 1;
+                }
             }
+            Term::Invoke(_, w) if (*w as usize) < nb0 => landing_pad[*w as usize] = true,
+            _ => {}
         }
     }
     let mut changed = false;
@@ -58,7 +61,7 @@ pub fn unroll_loops(options: &relax_session::Options, f: &mut Func) -> bool {
             _ => continue,
         };
         // entered through an unwind edge: a landing pad, leave it
-        if f.blocks.iter().any(|x| matches!(x.term, Term::Invoke(_, w) if w as usize == bi)) {
+        if landing_pad[bi] {
             continue;
         }
         let b = &f.blocks[bi];
@@ -227,17 +230,27 @@ pub fn unroll_loops(options: &relax_session::Options, f: &mut Func) -> bool {
             }
         }
         // temporaries read after the loop: their originals take the last copy's values
-        for (v, nv2) in cur.iter() {
-            let used_outside = f.blocks.iter().enumerate().any(|(bj, bl)| {
-                bj != bi && (bl.insts.iter().any(|i| {
-                    let mut u3 = false;
-                    for_uses(i, |x| u3 |= x.0 == *v);
-                    u3
-                }) || matches!(&bl.term, Term::Branch(cc, _, _) if cc.0 == *v) || matches!(&bl.term, Term::Ret(vs) if vs.iter().any(|x| x.0 == *v)))
-            });
-            if used_outside {
-                ui.push(Inst::Mov(VReg(*v), *nv2));
-                up.push(pos);
+        if !cur.is_empty() {
+            let mut in_bi: FxHashMap<u32, u32> = FxHashMap::default();
+            let blk = &f.blocks[bi];
+            for i in &blk.insts {
+                for_uses(i, |x| {
+                    if cur.contains_key(&x.0) {
+                        *in_bi.entry(x.0).or_insert(0) += 1;
+                    }
+                });
+            }
+            if let Term::Branch(cc, _, _) | Term::Switch(cc, _) = &blk.term {
+                if cur.contains_key(&cc.0) {
+                    *in_bi.entry(cc.0).or_insert(0) += 1;
+                }
+            }
+            for (v, nv2) in cur.iter() {
+                let inside = in_bi.get(v).copied().unwrap_or(0);
+                if nuse[*v as usize] > inside {
+                    ui.push(Inst::Mov(VReg(*v), *nv2));
+                    up.push(pos);
+                }
             }
         }
         // offsets no copy reads (i + K when the last copy reads no i after its increment) go;
@@ -1745,19 +1758,20 @@ pub fn unroll_const_loops(options: &relax_session::Options, f: &mut Func) -> boo
             for_defs(i, |d| ndef[d.0 as usize] += 1);
         }
     }
-    // the single definitions (block, instruction): base-relative counters below
-    let mut def1: FxHashMap<u32, (u32, Inst)> = FxHashMap::default();
+    // the single definitions (block, inst index): base-relative counters below
+    let mut def1: Vec<Option<(u32, u32)>> = vec![None; nv];
     for (bi, b) in f.blocks.iter().enumerate() {
-        for i in &b.insts {
+        for (ii, i) in b.insts.iter().enumerate() {
             for_defs(i, |d| {
                 if ndef[d.0 as usize] == 1 {
-                    def1.insert(d.0, (bi as u32, i.clone()));
+                    def1[d.0 as usize] = Some((bi as u32, ii as u32));
                 }
             });
         }
     }
     let mut changed = false;
     let mut budget = 800usize;
+    let mut dom_cache: Option<relax_backend::passes::DomTree> = None;
     // innermost first (natural_loops sorts by size); loops nested in a changed one are skipped
     let mut touched = vec![false; f.blocks.len()];
     'next: for (h, m0) in &loops {
@@ -1937,7 +1951,10 @@ pub fn unroll_const_loops(options: &relax_session::Options, f: &mut Func) -> boo
             continue;
         }
         let doms = sb != l || step_in_latches;
-        let dom = relax_backend::passes::DomTree::build(f);
+        if dom_cache.is_none() {
+            dom_cache = Some(relax_backend::passes::DomTree::build(f));
+        }
+        let dom = dom_cache.as_ref().unwrap();
         let dom_by = |a: u32, b: u32| dom.pre[a as usize] <= dom.pre[b as usize]
             && dom.post[b as usize] <= dom.post[a as usize];
         if doms && (sb == h || !latches.iter().all(|&x| dom_by(sb, x))) {
@@ -1976,9 +1993,9 @@ pub fn unroll_const_loops(options: &relax_session::Options, f: &mut Func) -> boo
             if !dom_by(init_blk, h) || used_outside[v.0 as usize] { return None; }
             let (base, offset) = match *inst {
                 Inst::Iconst(_, k) => (Base::Const, k),
-                Inst::Mov(_, x) => affine(&def1, &ndef, x)?,
+                Inst::Mov(_, x) => affine(f, &def1, &ndef, x)?,
                 Inst::IBinI(IOp::Add, t, _, x, k) => {
-                    let (base, off) = affine(&def1, &ndef, x)?;
+                    let (base, off) = affine(f, &def1, &ndef, x)?;
                     if base != Base::Const && t.bits != 64 { return None; }
                     (base, extend_const(off.wrapping_add(k), t))
                 }
@@ -1986,8 +2003,8 @@ pub fn unroll_const_loops(options: &relax_session::Options, f: &mut Func) -> boo
             };
             if base != Base::Const && ty.bits != 64 { return None; }
             if let Base::Reg(x) = base {
-                if !f.params.contains(&x) && !def1.get(&x.0).is_some_and(|(b, _)|
-                    m.get(*b as usize) != Some(&true) && dom_by(*b, h)) { return None; }
+                if !f.params.contains(&x) && !def1.get(x.0 as usize).copied().flatten().is_some_and(|(b, _)|
+                    m.get(b as usize) != Some(&true) && dom_by(b, h)) { return None; }
             }
             Some((base, offset))
         };
@@ -2004,8 +2021,9 @@ pub fn unroll_const_loops(options: &relax_session::Options, f: &mut Func) -> boo
                 // truncation before the add can change the delta between copies.
                 if step_const {
                     let Inst::Mov(_, tmp) = f.blocks[block as usize].insts[at] else { continue };
-                    if !matches!(def1.get(&tmp.0), Some((b, Inst::IBinI(IOp::Add, t, _, src, k)))
-                        if *b == block && *src == reg && *k == step && *t == ty) { continue; }
+                    if !def1.get(tmp.0 as usize).copied().flatten().is_some_and(|(b, ii)|
+                        b == block && matches!(f.blocks[b as usize].insts[ii as usize],
+                            Inst::IBinI(IOp::Add, t, _, src, k) if src == reg && k == step && t == ty)) { continue; }
                 }
                 if let Some((base, value)) = start_of(reg, ty) {
                     counters.push(UnrollIv { reg, block, at, ty, step, step_const, base, value });
@@ -2051,8 +2069,8 @@ pub fn unroll_const_loops(options: &relax_session::Options, f: &mut Func) -> boo
         // the end of a base-relative counter: the same base plus a constant, made outside the
         // loop; only (in)equality (exact however the addresses wrap)
         let end_of = |e: VReg| -> Option<i64> {
-            let (eb, ek) = affine(&def1, &ndef, e)?;
-            let outside_def = f.params.contains(&e) || def1.get(&e.0).is_some_and(|(db, _)| !m.get(*db as usize).copied().unwrap_or(false));
+            let (eb, ek) = affine(f, &def1, &ndef, e)?;
+            let outside_def = f.params.contains(&e) || def1.get(e.0 as usize).copied().flatten().is_some_and(|(db, _)| !m.get(db as usize).copied().unwrap_or(false));
             (eb == cbase && outside_def).then_some(ek)
         };
         let find_cmp = |b: &Block, from: usize| -> Option<(Cond, bool, i64, VReg, usize)> {
@@ -2262,6 +2280,7 @@ pub fn unroll_const_loops(options: &relax_session::Options, f: &mut Func) -> boo
         for &b in &idx {
             touched[b as usize] = true;
         }
+        dom_cache = None;
         changed = true;
     }
     changed
@@ -2293,13 +2312,13 @@ enum Base {
 
 /// `v` as a base plus a constant, through single definitions (constants, slot addresses, moves,
 /// adds and subtracts of constants); any other single definition or parameter is its own base.
-fn affine(def1: &FxHashMap<u32, (u32, Inst)>, ndef: &[u32], v: VReg) -> Option<(Base, i64)> {
+fn affine(f: &Func, def1: &[Option<(u32, u32)>], ndef: &[u32], v: VReg) -> Option<(Base, i64)> {
     let (mut v, mut off) = (v, 0i64);
     for _ in 0..32 {
         if ndef.get(v.0 as usize).copied() != Some(1) {
             return None;
         }
-        match def1.get(&v.0).map(|x| &x.1) {
+        match def1.get(v.0 as usize).copied().flatten().map(|(b, ii)| &f.blocks[b as usize].insts[ii as usize]) {
             Some(Inst::Iconst(_, k)) => return Some((Base::Const, off.wrapping_add(*k))),
             Some(Inst::SlotAddr(_, sl)) => return Some((Base::Slot(*sl), off)),
             Some(Inst::Mov(_, a)) => v = *a,

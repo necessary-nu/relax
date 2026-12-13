@@ -1019,11 +1019,29 @@ pub fn specialize_for_args(callee: &Func, consts: &[Option<i64>]) -> Option<Func
         }
         if !changed { break; }
     }
+    let will_fold = callee.blocks.iter().enumerate().any(|(bi, b)| {
+        if !exec[bi] {
+            return !b.insts.is_empty() || !matches!(b.term, Term::Unreachable);
+        }
+        if let Term::Branch(c, _, _) = b.term {
+            if matches!(val[c.0 as usize], V::C(_)) {
+                return true;
+            }
+        }
+        b.insts.iter().any(|i| {
+            if matches!(i, Inst::Iconst(..)) || !is_pure(i) { return false; }
+            let mut one = None;
+            let mut n = 0;
+            i.defs(|d| { one = Some(d); n += 1; });
+            matches!((n, one), (1, Some(d)) if matches!(val[d.0 as usize], V::C(_)) && callee.vregs[d.0 as usize] == Cls::I)
+        })
+    });
+    if !will_fold {
+        return None;
+    }
     let mut g = callee.clone();
-    let mut folded = false;
     for (bi, b) in g.blocks.iter_mut().enumerate() {
         if !exec[bi] {
-            if !b.insts.is_empty() || !matches!(b.term, Term::Unreachable) { folded = true; }
             b.insts.clear();
             b.pos.clear();
             b.term = Term::Unreachable;
@@ -1038,7 +1056,6 @@ pub fn specialize_for_args(callee: &Func, consts: &[Option<i64>]) -> Option<Func
                 if let V::C(k) = val[d.0 as usize] {
                     if callee.vregs[d.0 as usize] == Cls::I {
                         *i = Inst::Iconst(d, k);
-                        folded = true;
                     }
                 }
             }
@@ -1046,12 +1063,8 @@ pub fn specialize_for_args(callee: &Func, consts: &[Option<i64>]) -> Option<Func
         if let Term::Branch(c, t, e) = b.term {
             if let V::C(k) = val[c.0 as usize] {
                 b.term = Term::Jump(if k != 0 { t } else { e });
-                folded = true;
             }
         }
-    }
-    if !folded {
-        return None;
     }
     dce(&mut g);
     Some(g)
@@ -1579,32 +1592,49 @@ pub fn inline_calls_ordered(options: &relax_session::Options, f: &mut Func, self
         let (id, args, rets) = (*id, args.clone(), rets.clone());
         let found = get(id);
         let recursive = ancestry.contains(bi, id);
-        let consts: Vec<Option<i64>> = args.iter().map(|a| kdef.get(a.0 as usize).and_then(|e| if e.0 == 1 { e.1 } else { None })).collect();
         // the bottom-up body first, then the snapshot body: (inlined body, priced body); each
         // priced as written, then (constant arguments) as this site sees it
         let mut pick = None;
         // bottom-up bodies serve sites in loops (where a callee's own inlining pays per
         // iteration); elsewhere the snapshot body decides, top-down, and no preparation is made
         let bottom = if loop_sites[bi] && found.is_some() && !recursive { prepared(id) } else { None };
-        let plain: Vec<(bool, *const Func, *const Func)> = bottom.map(|(b, s)| (true, b, s)).into_iter().chain(found.map(|(p, _)| (false, p, p))).collect();
+        let mut plain: [(bool, *const Func, *const Func); 2] = [(false, std::ptr::null(), std::ptr::null()); 2];
+        let mut plain_len = 0usize;
+        if let Some((b, s)) = bottom {
+            plain[plain_len] = (true, b, s);
+            plain_len += 1;
+        }
+        if let Some((p, _)) = found {
+            plain[plain_len] = (false, p, p);
+            plain_len += 1;
+        }
         // as written first; the constant-argument pricing only for a site those refused
         // (each with its priced body's size as written: what XCratePolicy measures a shrink from)
-        let mut tries: Vec<(bool, bool, *const Func, *const Func, usize)> = plain.iter().map(|&(u, b, s)| (u, false, b, s, meta_of(&mut metas, unsafe { &*s }).inst_count)).collect();
-        let any_const = consts.iter().any(|c| c.is_some());
+        let mut tries: [(bool, bool, *const Func, *const Func, usize); 4] = [(false, false, std::ptr::null(), std::ptr::null(), 0); 4];
+        let mut tries_len = 0usize;
+        for &(u, b, s) in &plain[..plain_len] {
+            tries[tries_len] = (u, false, b, s, meta_of(&mut metas, unsafe { &*s }).inst_count);
+            tries_len += 1;
+        }
         let mut k = 0;
         // the first try's refusal (the body as written): the site's remark when nothing is taken
         let mut why: Option<SiteRemark> = None;
         let want_why = stats.is_some();
         loop {
-            if k == plain.len() && any_const && !recursive {
-                for &(bottom_up, body, shape) in &plain {
+            if k == plain_len && plain_len > 0 && !recursive
+                && args.iter().any(|a| kdef.get(a.0 as usize).is_some_and(|e| e.0 == 1 && e.1.is_some()))
+            {
+                let consts: Vec<Option<i64>> = args.iter().map(|a| kdef.get(a.0 as usize).and_then(|e| if e.0 == 1 { e.1 } else { None })).collect();
+                for &(bottom_up, body, shape) in &plain[..plain_len] {
                     let spec = specialized.entry((id, bottom_up, consts.clone())).or_insert_with(|| specialize_for_args(unsafe { &*shape }, &consts).map(Box::new));
                     if let Some(g) = spec {
-                        tries.push((bottom_up, true, body, &**g as *const Func, meta_of(&mut metas, unsafe { &*shape }).inst_count));
+                        tries[tries_len] = (bottom_up, true, body, &**g as *const Func, meta_of(&mut metas, unsafe { &*shape }).inst_count);
+                        tries_len += 1;
                     }
                 }
             }
-            let Some(&(_, in_context, body, shape, raw_insts)) = tries.get(k) else { break };
+            if k >= tries_len { break; }
+            let (_, in_context, body, shape, raw_insts) = tries[k];
             k += 1;
             let (callee, shape) = unsafe { (&*body, &*shape) };
             if !compatible_float_policy(f, callee) { continue; }

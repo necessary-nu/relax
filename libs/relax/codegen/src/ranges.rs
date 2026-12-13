@@ -274,7 +274,7 @@ fn arith(op: IOp, it: IntTy, a: R, b: R) -> Option<R> {
         }
         // (a count of the type's width or more is not this shift: the backends mask an immediate
         // count to the width, `u32 >> 32` is the value unshifted)
-        IOp::Shr if b.lo == b.hi && b.lo < bits(it) as u64 => mk(al >> bl, ah >> bl, m),
+        IOp::Shr if b.hi < bits(it) as u64 => mk(al >> bh, ah >> bl, m),
         IOp::Shl if b.lo == b.hi && b.lo < 64 => {
             let s = b.lo as u32;
             if ah.leading_zeros() as u32 >= s + 64 {
@@ -347,7 +347,7 @@ fn bound(c: Cond, signed: bool, k: u64) -> Option<R> {
         let k = k as i64;
         return match c {
             Cond::Ge if k >= 0 => Some(R { lo: k as u64, hi: i64::MAX as u64 }),
-            Cond::Gt if k >= -1 => Some(R { lo: (k + 1) as u64, hi: i64::MAX as u64 }),
+            Cond::Gt if k >= -1 && k < i64::MAX => Some(R { lo: (k + 1) as u64, hi: i64::MAX as u64 }),
             Cond::Eq => Some(konst(k)),
             _ => None,
         };
@@ -396,30 +396,56 @@ fn refine(st: &mut State, c: u32, taken: bool, rangemath: bool) {
                     refine_sum(st, lo, hi);
                 }
             }
-            // x < y: x below y's top, y above x's bottom (unsigned, or both natural)
+            // x cond y: narrow both sides (unsigned, or natural signed intervals)
             let (ax, ay) = (st.get(x), st.get(yv));
             let nat = |r: Option<R>| r.map_or(false, |r| r.hi <= i64::MAX as u64);
-            if !signed || (nat(ax) && nat(ay)) {
-                if let Some(ry) = ay {
-                    let hx = match cond {
-                        Cond::Lt => ry.hi.checked_sub(1),
-                        Cond::Le | Cond::Eq => Some(ry.hi),
-                        _ => None,
-                    };
-                    if let Some(h) = hx {
-                        narrow_lin(st, x, R { lo: 0, hi: h });
+            let hi_max = if signed { i64::MAX as u64 } else { u64::MAX };
+            match cond {
+                Cond::Eq => {
+                    if let Some(ry) = ay {
+                        narrow_lin(st, x, ry);
+                    }
+                    if let Some(rx) = ax {
+                        narrow_lin(st, yv, rx);
                     }
                 }
-                if let Some(rx) = ax {
-                    let ly = match cond {
-                        Cond::Lt => rx.lo.checked_add(1),
-                        Cond::Le | Cond::Eq => Some(rx.lo),
-                        _ => None,
-                    };
-                    if let Some(l) = ly {
-                        narrow_lin(st, yv, R { lo: l, hi: u64::MAX });
+                Cond::Lt | Cond::Le => {
+                    if !signed || (nat(ax) && nat(ay)) {
+                        if let Some(ry) = ay {
+                            let hx = if cond == Cond::Lt { ry.hi.checked_sub(1) } else { Some(ry.hi) };
+                            if let Some(h) = hx {
+                                narrow_lin(st, x, R { lo: 0, hi: h });
+                            }
+                        }
+                    }
+                    if !signed || nat(ax) {
+                        if let Some(rx) = ax {
+                            let ly = if cond == Cond::Lt { rx.lo.checked_add(1) } else { Some(rx.lo) };
+                            if let Some(l) = ly.filter(|&l| l <= hi_max) {
+                                narrow_lin(st, yv, R { lo: l, hi: hi_max });
+                            }
+                        }
                     }
                 }
+                Cond::Gt | Cond::Ge => {
+                    if !signed || nat(ay) {
+                        if let Some(ry) = ay {
+                            let lx = if cond == Cond::Gt { ry.lo.checked_add(1) } else { Some(ry.lo) };
+                            if let Some(l) = lx.filter(|&l| l <= hi_max) {
+                                narrow_lin(st, x, R { lo: l, hi: hi_max });
+                            }
+                        }
+                    }
+                    if !signed || (nat(ax) && nat(ay)) {
+                        if let Some(rx) = ax {
+                            let hy = if cond == Cond::Gt { rx.hi.checked_sub(1) } else { Some(rx.hi) };
+                            if let Some(h) = hy {
+                                narrow_lin(st, yv, R { lo: 0, hi: h });
+                            }
+                        }
+                    }
+                }
+                Cond::Ne => {}
             }
         }
     }
@@ -480,19 +506,135 @@ fn narrow_lin(st: &mut State, x: u32, b: R) {
     }
 }
 
+/// Compare fact driving a `Sel` or `SelCmp`, if integer.
+fn sel_cmp_info(st: &State, i: &Inst) -> Option<(Cond, bool, u32, Opnd)> {
+    match i {
+        Inst::Sel(_, c, _, _) => st.cmp.iter().find(|f| f.0 == c.0).map(|&(_, cond, sg, x, y)| (cond, sg, x, y)),
+        Inst::SelCmp(_, Cmp::R(cond, sg, x, y), _, _) => Some((*cond, *sg, x.0, Opnd::V(y.0))),
+        Inst::SelCmp(_, Cmp::K(cond, sg, x, k), _, _) => Some((*cond, *sg, x.0, Opnd::K(*k))),
+        _ => None,
+    }
+}
+
+/// Range of `v` under the assumption that `x cond y` (`signed`) holds.
+/// Returns `Err(())` if the condition is provably false (the arm cannot be taken).
+fn arm_range(st: &State, v: u32, cond: Cond, signed: bool, x: u32, y: Opnd) -> Result<Option<R>, ()> {
+    let (ax, ay) = match y {
+        Opnd::K(_) => (st.get(x), None),
+        Opnd::V(yv) => (st.get(x), st.get(yv)),
+    };
+    match y {
+        Opnd::K(k) => {
+            if let Some(rx) = ax {
+                let d = if signed && k < 0 {
+                    if rx.hi <= i64::MAX as u64 { decide_neg(cond) } else { None }
+                } else {
+                    decide(cond, signed, rx, konst(k))
+                };
+                if d == Some(false) {
+                    return Err(());
+                }
+            }
+            let impossible = if signed {
+                (cond == Cond::Lt && k == i64::MIN) || (cond == Cond::Gt && k == i64::MAX)
+            } else {
+                (cond == Cond::Lt && k == 0) || (cond == Cond::Gt && k as u64 == u64::MAX)
+            };
+            if impossible {
+                return Err(());
+            }
+        }
+        Opnd::V(yv) => {
+            if x == yv && matches!(cond, Cond::Lt | Cond::Gt | Cond::Ne) {
+                return Err(());
+            }
+            if let (Some(rx), Some(ry)) = (ax, ay) {
+                if decide(cond, signed, rx, ry) == Some(false) {
+                    return Err(());
+                }
+            }
+            if !signed {
+                if cond == Cond::Lt && ay.is_some_and(|ry| ry.hi == 0) {
+                    return Err(());
+                }
+                if cond == Cond::Gt && ay.is_some_and(|ry| ry.lo == u64::MAX) {
+                    return Err(());
+                }
+                if cond == Cond::Gt && ax.is_some_and(|rx| rx.hi == 0) {
+                    return Err(());
+                }
+                if cond == Cond::Lt && ax.is_some_and(|rx| rx.lo == u64::MAX) {
+                    return Err(());
+                }
+            }
+        }
+    }
+    let base = st.get(v);
+    let nat = |r: Option<R>| r.map_or(false, |r| r.hi <= i64::MAX as u64);
+    let hi_max = if signed { i64::MAX as u64 } else { u64::MAX };
+    let eq_var = |a: u32, b: u32| a == b || (!st.lin.is_empty() && same_as(st, b).contains(&a));
+    let b = match y {
+        Opnd::K(k) => {
+            if eq_var(v, x) {
+                bound_with(cond, signed, k, base)
+            } else {
+                None
+            }
+        }
+        Opnd::V(yv) => {
+            if eq_var(v, x) {
+                match cond {
+                    Cond::Eq => ay,
+                    Cond::Lt if !signed || (nat(ax) && nat(ay)) => ay.and_then(|ry| ry.hi.checked_sub(1)).map(|h| R { lo: 0, hi: h }),
+                    Cond::Le if !signed || (nat(ax) && nat(ay)) => ay.map(|ry| R { lo: 0, hi: ry.hi }),
+                    Cond::Gt if !signed || nat(ay) => ay.and_then(|ry| ry.lo.checked_add(1)).filter(|&l| l <= hi_max).map(|l| R { lo: l, hi: hi_max }),
+                    Cond::Ge if !signed || nat(ay) => ay.filter(|ry| ry.lo <= hi_max).map(|ry| R { lo: ry.lo, hi: hi_max }),
+                    _ => None,
+                }
+            } else if eq_var(v, yv) {
+                match cond {
+                    Cond::Eq => ax,
+                    Cond::Gt if !signed || (nat(ax) && nat(ay)) => ax.and_then(|rx| rx.hi.checked_sub(1)).map(|h| R { lo: 0, hi: h }),
+                    Cond::Ge if !signed || (nat(ax) && nat(ay)) => ax.map(|rx| R { lo: 0, hi: rx.hi }),
+                    Cond::Lt if !signed || nat(ax) => ax.and_then(|rx| rx.lo.checked_add(1)).filter(|&l| l <= hi_max).map(|l| R { lo: l, hi: hi_max }),
+                    Cond::Le if !signed || nat(ax) => ax.filter(|rx| rx.lo <= hi_max).map(|rx| R { lo: rx.lo, hi: hi_max }),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+    };
+    match (base, b) {
+        (Some(o), Some(n)) => {
+            let r = R { lo: o.lo.max(n.lo), hi: o.hi.min(n.hi) };
+            if r.lo <= r.hi { Ok(Some(r)) } else { Err(()) }
+        }
+        (Some(o), None) => Ok(Some(o)),
+        (None, Some(n)) => Ok(Some(n)),
+        (None, None) => Ok(None),
+    }
+}
+
 /// The interval of a definition's result, from the state before it.
 fn def_range(st: &State, i: &Inst) -> Option<R> {
     let g = |v: VReg| st.get(v.0);
     match i {
         Inst::Iconst(_, k) => Some(konst(*k)),
         Inst::Mov(_, s) => g(*s),
-        Inst::IBin(op, it, _, a, b) => arith(*op, *it, g(*a)?, g(*b)?).or_else(|| match op {
-            IOp::And => {
-                let m = nat_max(*it);
-                [g(*a), g(*b)].iter().flatten().filter(|r| r.hi <= m).map(|r| R { lo: 0, hi: r.hi }).min_by_key(|r| r.hi)
-            }
-            _ => None,
-        }),
+        Inst::IBin(op, it, _, a, b) => {
+            let (ra, rb) = (g(*a), g(*b));
+            let res = match (ra, rb) {
+                (Some(ra), Some(rb)) => arith(*op, *it, ra, rb),
+                _ => None,
+            };
+            res.or_else(|| match (op, ra, rb) {
+                (IOp::And, Some(r), _) | (IOp::And, _, Some(r)) if r.hi <= nat_max(*it) => Some(R { lo: 0, hi: r.hi }),
+                (IOp::Rem, _, Some(rb)) if !it.signed && rb.lo > 0 && rb.hi <= nat_max(*it) => Some(R { lo: 0, hi: rb.hi - 1 }),
+                (IOp::Shr, _, Some(rb)) if !it.signed && rb.lo > 0 && rb.hi < bits(*it) as u64 => Some(R { lo: 0, hi: nat_max(*it) >> rb.lo }),
+                _ => None,
+            })
+        }
         Inst::IBinI(op, it, _, a, k) => {
             let kr = if *k >= 0 { Some(konst(*k)) } else { None };
             match (op, g(*a), kr) {
@@ -521,7 +663,26 @@ fn def_range(st: &State, i: &Inst) -> Option<R> {
                 }
             }
         }
-        Inst::Sel(_, _, a, b) => {
+        Inst::Sel(_, _, a, b) | Inst::SelCmp(_, _, a, b) => {
+            if let Inst::Sel(_, c, _, _) = i {
+                if let Some(rc) = g(*c) {
+                    if rc.lo > 0 {
+                        return g(*a);
+                    }
+                    if rc.hi == 0 {
+                        return g(*b);
+                    }
+                }
+            }
+            if let Some((cond, sg, x, y)) = sel_cmp_info(st, i) {
+                let ta = arm_range(st, a.0, cond, sg, x, y);
+                let fb = arm_range(st, b.0, negate(cond), sg, x, y);
+                return match (ta, fb) {
+                    (Ok(Some(ra)), Ok(Some(rb))) => Some(R { lo: ra.lo.min(rb.lo), hi: ra.hi.max(rb.hi) }),
+                    (Ok(r), Err(())) | (Err(()), Ok(r)) => r,
+                    _ => None,
+                };
+            }
             let (ra, rb) = (g(*a)?, g(*b)?);
             Some(R { lo: ra.lo.min(rb.lo), hi: ra.hi.max(rb.hi) })
         }
@@ -601,6 +762,9 @@ fn basic_relation(st: &State, c: Cond, signed: bool, x: u32, y: Opnd) -> Option<
         let implied = |c: Cond| -> bool {
             if !matches!(c, Cond::Lt | Cond::Le) {
                 return false;
+            }
+            if c == Cond::Le && !st.le.is_empty() && xs.iter().any(|&xv| above(st, signed, xv).iter().any(|u| ys.contains(u))) {
+                return true;
             }
             st.rel.iter().any(|&(rc, rs, rx, ry)| {
                 rs == signed
@@ -791,36 +955,250 @@ fn counter_step(insts: &[Inst], k: usize) -> Option<(VReg, IntTy, i64)> {
     }
 }
 
+/// Invariant CFG, dominator, loop, and threading analyses hoisted out of `fold_ranges` rounds.
+struct LoopInfo {
+    back: Vec<u32>,
+    blocks: Vec<u32>,
+    defd: Vec<bool>,
+    ivk: HashMap<u32, (IntTy, i64)>,
+    bad: Vec<bool>,
+    derived: HashMap<u32, u32>,
+    cands: Vec<(u32, (IntTy, i64))>,
+}
+
+struct CfgInfo {
+    preds: Vec<Vec<u32>>,
+    rpo: Vec<u32>,
+    order: Vec<u32>,
+    marks: HashMap<u32, (u8, R)>,
+    nuse: Vec<u32>,
+    irreducible: Vec<bool>,
+    loop_of: Vec<Option<usize>>,
+    loops: Vec<LoopInfo>,
+    thread_cand: Vec<bool>,
+    has_thread_cand: bool,
+}
+
+impl CfgInfo {
+    fn build(f: &Func, need_iv: bool, thread_on: bool) -> Self {
+        let n = f.blocks.len();
+        let nv = f.vregs.len();
+        let reach = reachable(f);
+        let idom = relax_backend::dom::idoms(f);
+        let mut preds: Vec<Vec<u32>> = vec![Vec::new(); n];
+        for (b, blk) in f.blocks.iter().enumerate() {
+            if reach[b] {
+                for s in blk.term.succs() {
+                    if !preds[s as usize].contains(&(b as u32)) {
+                        preds[s as usize].push(b as u32);
+                    }
+                }
+            }
+        }
+        // reverse postorder
+        let mut rpo: Vec<u32> = Vec::with_capacity(n);
+        {
+            let mut seen = vec![false; n];
+            let mut stack: Vec<(u32, Vec<u32>)> = vec![(0, f.blocks[0].term.succs().collect())];
+            seen[0] = true;
+            while let Some((b, rest)) = stack.last_mut() {
+                if let Some(s) = rest.pop() {
+                    if !seen[s as usize] {
+                        seen[s as usize] = true;
+                        let ss: Vec<u32> = f.blocks[s as usize].term.succs().collect();
+                        stack.push((s, ss));
+                    }
+                } else {
+                    rpo.push(*b);
+                    stack.pop();
+                }
+            }
+            rpo.reverse();
+        }
+        // loads whose type limits their values (Func::ranged): (width, range) of the defining Load
+        let marks: HashMap<u32, (u8, R)> = f.ranged.iter().map(|&(v, b, lo, hi)| (v.0, (b, R { lo, hi }))).collect();
+        let mut order = vec![u32::MAX; n];
+        for (i, b) in rpo.iter().enumerate() {
+            order[*b as usize] = i as u32;
+        }
+        let dominates = |a: u32, mut b: u32| -> bool {
+            loop {
+                if a == b {
+                    return true;
+                }
+                let p = idom[b as usize];
+                if p == b || p as usize >= n {
+                    return false;
+                }
+                b = p;
+            }
+        };
+        // uses per vreg (the div/rem rewrite needs its temporaries used once)
+        let mut nuse = vec![0u32; nv];
+        for b in &f.blocks {
+            for i in &b.insts {
+                relax_backend::regalloc::for_uses(i, |u| {
+                    if (u.0 as usize) < nv {
+                        nuse[u.0 as usize] += 1
+                    }
+                });
+            }
+            match &b.term {
+                Term::Branch(c, _, _) | Term::Switch(c, _) => nuse[c.0 as usize] += 1,
+                Term::Ret(vs) => vs.iter().for_each(|v| nuse[v.0 as usize] += 1),
+                _ => {}
+            }
+        }
+        let mut irreducible = vec![false; n];
+        let mut loop_of = vec![None; n];
+        let mut loops = Vec::new();
+        for &b in &rpo {
+            let bi = b as usize;
+            let mut back: Vec<u32> = Vec::new();
+            let mut irred = false;
+            for &p in &preds[bi] {
+                if order[p as usize] >= order[bi] {
+                    if dominates(b, p) {
+                        back.push(p);
+                    } else {
+                        irred = true;
+                    }
+                }
+            }
+            irreducible[bi] = irred;
+            if !back.is_empty() && !irred {
+                // the natural loop of these back edges: blocks reaching them without passing b
+                let mut inl = vec![false; n];
+                inl[bi] = true;
+                let mut blocks = vec![b];
+                let mut work: Vec<u32> = back.clone();
+                while let Some(x) = work.pop() {
+                    if inl[x as usize] {
+                        continue;
+                    }
+                    inl[x as usize] = true;
+                    blocks.push(x);
+                    for &p in &preds[x as usize] {
+                        if !inl[p as usize] {
+                            work.push(p);
+                        }
+                    }
+                }
+                blocks.sort_unstable();
+                let mut defd = vec![false; nv];
+                let mut ivk: HashMap<u32, (IntTy, i64)> = HashMap::default();
+                let mut bad = if need_iv { vec![false; nv] } else { Vec::new() };
+                let mut copies: Vec<(u32, u32)> = Vec::new();
+                let mut loop_defs: HashMap<u32, u32> = HashMap::default();
+                for &x in &blocks {
+                    let blk = &f.blocks[x as usize];
+                    for (k, i) in blk.insts.iter().enumerate() {
+                        for_defs(i, |d| {
+                            if (d.0 as usize) < nv {
+                                defd[d.0 as usize] = true;
+                            }
+                        });
+                        if !need_iv {
+                            continue;
+                        }
+                        if let Some((d, it, c)) = counter_step(&blk.insts, k) {
+                            let e = ivk.entry(d.0).or_insert((it, c));
+                            e.1 = e.1.max(c);
+                        } else {
+                            if let Inst::Mov(d, s0) = *i {
+                                copies.push((d.0, s0.0));
+                            }
+                            for_defs(i, |d| {
+                                if (d.0 as usize) < nv {
+                                    bad[d.0 as usize] = true;
+                                }
+                            });
+                        }
+                        for_defs(i, |d| *loop_defs.entry(d.0).or_insert(0) += 1);
+                    }
+                }
+                let mut derived: HashMap<u32, u32> = HashMap::default();
+                let mut cands: Vec<(u32, (IntTy, i64))> = Vec::new();
+                if need_iv && !ivk.is_empty() {
+                    // copies of a loop variable taken before its step (`t = i; i += 1` with the latch's
+                    // `i < n`, the body's `t < n` check): each a variable of the same range, when the loop
+                    // defines it only by such copies
+                    for &(d, s0) in &copies {
+                        if ivk.contains_key(&s0) && !ivk.contains_key(&d) {
+                            derived.insert(d, s0);
+                        }
+                    }
+                    derived.retain(|d, _| copies.iter().filter(|c| c.0 == *d && ivk.contains_key(&c.1)).count() == loop_defs.get(d).copied().unwrap_or(0) as usize);
+                    for &d in derived.keys() {
+                        if (d as usize) < nv {
+                            bad[d as usize] = false;
+                        }
+                    }
+                    cands = ivk.iter().map(|(v, k)| (*v, *k)).chain(derived.iter().filter_map(|(d, s0)| ivk.get(s0).map(|k| (*d, *k)))).collect();
+                }
+                loop_of[bi] = Some(loops.len());
+                loops.push(LoopInfo { back, blocks, defd, ivk, bad, derived, cands });
+            }
+        }
+        let mut thread_cand = vec![false; n];
+        let mut has_thread_cand = false;
+        if thread_on {
+            for b in 1..n {
+                let blk = &f.blocks[b];
+                let Term::Branch(_, t, e) = blk.term else { continue };
+                let ob = order[b];
+                if reach[b]
+                    && t != e
+                    && preds[b].len() >= 2
+                    && blk.insts.len() <= THREAD_INSTS
+                    && !blk.insts.iter().any(|i| matches!(i, Inst::Call(..)))
+                    && ob != u32::MAX
+                    && !preds[b].iter().any(|&p| order[p as usize] >= ob || matches!(f.blocks[p as usize].term, Term::Invoke(..)))
+                {
+                    thread_cand[b] = true;
+                    has_thread_cand = true;
+                }
+            }
+        }
+        Self { preds, rpo, order, marks, nuse, irreducible, loop_of, loops, thread_cand, has_thread_cand }
+    }
+}
+
 /// The pass (see the module doc). Returns whether anything changed.
 pub fn fold_ranges(options: &relax_session::Options, f: &mut Func) -> bool {
     if ranges_off(options) || f.blocks.len() < 2 {
         return false;
     }
     // a counting-up loop variable anywhere (v = v + k, or v = t after t = v + k)?
-    let any_iv = f.blocks.iter().any(|b| (0..b.insts.len()).any(|k| counter_step(&b.insts, k).is_some()));
+    let any_iv = !iv_off(options) && f.blocks.iter().any(|b| (0..b.insts.len()).any(|k| counter_step(&b.insts, k).is_some()));
     let mut res = Vec::new();
     // the return ranges of the direct callees (`Func::call_summaries`; RELAX_OPT=-ipsummary: none)
     let sums: Vec<(u32, IpSummary)> = if relax_backend::stats::opt_off(options, "-ipsummary") { Vec::new() } else { f.call_summaries.iter().copied().filter(|x| x.1.return_range().is_some()).collect() };
     let sums = &sums[..];
     let rangemath = !relax_backend::stats::opt_off(options, "-rangemath");
-    if !any_iv || iv_off(options) {
-        let mut ed = Edges::default();
-        let ch = run(f, &HashMap::default(), false, &mut res, Some(&mut ed), sums, rangemath);
-        return thread_decided(f, &ed, rangemath) | ch;
+    let thread_on = !relax_backend::stats::opt_env_off("-threadedge");
+    let cfg = CfgInfo::build(f, any_iv, thread_on);
+    let mut patches: Vec<(u32, u32, Inst)> = Vec::new();
+    let mut ed: HashMap<(u32, u32), State> = HashMap::default();
+    if !any_iv {
+        let out = cfg.has_thread_cand.then_some(&mut ed);
+        run(f, &cfg, &HashMap::default(), false, &mut res, &mut patches, out, sums, rangemath);
+        let ch = apply_patches(f, &mut patches);
+        return (cfg.has_thread_cand && thread_decided(f, &cfg, &ed, rangemath)) | ch;
     }
     // hypotheses found not to hold, per (header, vreg): left out of the next round
     let mut off: HashMap<(u32, u32), u8> = HashMap::default();
     for round in 0..4 {
-        let mut g = f.clone();
         res.clear();
-        let mut ed = Edges::default();
-        let ch = run(&mut g, &off, true, &mut res, Some(&mut ed), sums, rangemath);
+        ed.clear();
+        let out = cfg.has_thread_cand.then_some(&mut ed);
+        run(f, &cfg, &off, true, &mut res, &mut patches, out, sums, rangemath);
         if iv_trace() {
             eprintln!("iv: round {} hyps {} failed {}", round, res.len(), res.iter().filter(|r| !r.1).count());
         }
         if res.iter().all(|r| r.1) {
-            *f = g;
-            return thread_decided(f, &ed, rangemath) | ch;
+            let ch = apply_patches(f, &mut patches);
+            return (cfg.has_thread_cand && thread_decided(f, &cfg, &ed, rangemath)) | ch;
         }
         let mut weaker = false;
         for (key, ok) in &res {
@@ -836,9 +1214,21 @@ pub fn fold_ranges(options: &relax_session::Options, f: &mut Func) -> bool {
         }
     }
     res.clear();
-    let mut ed = Edges::default();
-    let ch = run(f, &HashMap::default(), false, &mut res, Some(&mut ed), sums, rangemath);
-    thread_decided(f, &ed, rangemath) | ch
+    ed.clear();
+    let out = cfg.has_thread_cand.then_some(&mut ed);
+    run(f, &cfg, &HashMap::default(), false, &mut res, &mut patches, out, sums, rangemath);
+    let ch = apply_patches(f, &mut patches);
+    (cfg.has_thread_cand && thread_decided(f, &cfg, &ed, rangemath)) | ch
+}
+
+fn apply_patches(f: &mut Func, patches: &mut Vec<(u32, u32, Inst)>) -> bool {
+    if patches.is_empty() {
+        return false;
+    }
+    for (bi, k, inst) in patches.drain(..) {
+        f.blocks[bi as usize].insts[k as usize] = inst;
+    }
+    true
 }
 
 fn iv_trace() -> bool {
@@ -850,167 +1240,56 @@ fn iv_off(options: &relax_session::Options) -> bool {
     options.no_iv_ranges
 }
 
-/// One forward pass. `spec`: loop variables get the hypotheses `lv` allows; each one used is
-/// reported in `res` as ((header, vreg), holds on every back edge).
-/// `out`: the states on the edges and the blocks' reverse-postorder numbers (thread_decided).
+/// One forward pass on `&Func`, recording rewrites in `patches`. `spec`: loop variables get the
+/// hypotheses `lv` allows; each one used is reported in `res` as ((header, vreg), holds on every
+/// back edge). `out`: retained incoming edge states for `thread_decided` candidates.
 /// `sums`: the direct callees whose result has a known range (sorted by slot).
-fn run(f: &mut Func, lv: &HashMap<(u32, u32), u8>, spec: bool, res: &mut Vec<((u32, u32), bool)>, out: Option<&mut Edges>, sums: &[(u32, IpSummary)], rangemath: bool) -> bool {
+fn run(
+    f: &Func,
+    cfg: &CfgInfo,
+    lv: &HashMap<(u32, u32), u8>,
+    spec: bool,
+    res: &mut Vec<((u32, u32), bool)>,
+    patches: &mut Vec<(u32, u32, Inst)>,
+    out: Option<&mut HashMap<(u32, u32), State>>,
+    sums: &[(u32, IpSummary)],
+    rangemath: bool,
+) {
+    patches.clear();
     let n = f.blocks.len();
-    let reach = reachable(f);
-    let idom = relax_backend::dom::idoms(f);
-    let mut preds: Vec<Vec<u32>> = vec![Vec::new(); n];
-    for (b, blk) in f.blocks.iter().enumerate() {
-        if reach[b] {
-            for s in blk.term.succs() {
-                if !preds[s as usize].contains(&(b as u32)) {
-                    preds[s as usize].push(b as u32);
-                }
-            }
-        }
-    }
-    // reverse postorder
-    let mut rpo: Vec<u32> = Vec::with_capacity(n);
-    {
-        let mut seen = vec![false; n];
-        let mut stack: Vec<(u32, Vec<u32>)> = vec![(0, f.blocks[0].term.succs().collect())];
-        seen[0] = true;
-        while let Some((b, rest)) = stack.last_mut() {
-            if let Some(s) = rest.pop() {
-                if !seen[s as usize] {
-                    seen[s as usize] = true;
-                    let ss: Vec<u32> = f.blocks[s as usize].term.succs().collect();
-                    stack.push((s, ss));
-                }
-            } else {
-                rpo.push(*b);
-                stack.pop();
-            }
-        }
-        rpo.reverse();
-    }
-    // loads whose type limits their values (Func::ranged): (width, range) of the defining Load
-    let marks: HashMap<u32, (u8, R)> = f.ranged.iter().map(|&(v, b, lo, hi)| (v.0, (b, R { lo, hi }))).collect();
-    let mut order = vec![u32::MAX; n];
-    for (i, b) in rpo.iter().enumerate() {
-        order[*b as usize] = i as u32;
-    }
-    let dominates = |a: u32, mut b: u32| -> bool {
-        loop {
-            if a == b {
-                return true;
-            }
-            let p = idom[b as usize];
-            if p == b || p as usize >= n {
-                return false;
-            }
-            b = p;
-        }
-    };
-    let nv = f.vregs.len();
-    // uses per vreg (the div/rem rewrite needs its temporaries used once)
-    let mut nuse = vec![0u32; nv];
-    for b in &f.blocks {
-        for i in &b.insts {
-            relax_backend::regalloc::for_uses(i, |u| {
-                if (u.0 as usize) < nv {
-                    nuse[u.0 as usize] += 1
-                }
-            });
-        }
-        match &b.term {
-            Term::Branch(c, _, _) | Term::Switch(c, _) => nuse[c.0 as usize] += 1,
-            Term::Ret(vs) => vs.iter().for_each(|v| nuse[v.0 as usize] += 1),
-            _ => {}
-        }
-    }
-    // hypotheses in use: (header, vreg, interval, back-edge preds)
-    let mut hyps: Vec<(u32, u32, R, Vec<u32>)> = Vec::new();
-    // per edge (from, to): the state on it; filled as blocks are processed in RPO
+    // hypotheses in use: (header, vreg, interval, loop index)
+    let mut hyps: Vec<(u32, u32, R, usize)> = Vec::new();
+    let mut has_hyp = vec![false; n];
+    // per edge (from, to): the state on it; filled as blocks are processed in RPO, removed once
+    // consumed unless `to` is a `thread_decided` candidate
     let mut edge: HashMap<(u32, u32), State> = HashMap::default();
-    let mut changed = false;
-    for &b in &rpo {
+    let keep_thread = out.is_some();
+    for &b in &cfg.rpo {
         let bi = b as usize;
+        let keep_in = keep_thread && cfg.thread_cand[bi];
         // in-state: the meet of processed predecessors; a loop header keeps what its body
         // never defines; an unprocessed predecessor that is not a back edge (irreducible
         // flow) leaves no facts
         let mut st: Option<State> = None;
-        let mut back: Vec<u32> = Vec::new();
-        let mut irreducible = false;
-        for &p in &preds[bi] {
-            if order[p as usize] >= order[bi] {
-                if dominates(b, p) {
-                    back.push(p);
-                } else {
-                    irreducible = true;
-                }
+        for &p in &cfg.preds[bi] {
+            if cfg.order[p as usize] >= cfg.order[bi] {
                 continue;
             }
-            let e = edge.get(&(p, b)).cloned().unwrap_or_default();
+            let e = if keep_in {
+                edge.get(&(p, b)).cloned().unwrap_or_default()
+            } else {
+                edge.remove(&(p, b)).unwrap_or_default()
+            };
             st = Some(match st {
                 None => e,
                 Some(s) => s.join(&e),
             });
         }
-        let mut st = if irreducible || bi == 0 { State::default() } else { st.unwrap_or_default() };
-        if !back.is_empty() && !irreducible {
-            // the natural loop of these back edges: blocks reaching them without passing b
-            let mut inl = vec![false; n];
-            inl[bi] = true;
-            let mut work: Vec<u32> = back.clone();
-            while let Some(x) = work.pop() {
-                if inl[x as usize] {
-                    continue;
-                }
-                inl[x as usize] = true;
-                for &p in &preds[x as usize] {
-                    if !inl[p as usize] {
-                        work.push(p);
-                    }
-                }
-            }
-            let mut defd = vec![false; nv];
-            // loop variables: v -> (type, largest step); `bad`: some other definition
-            let mut ivk: HashMap<u32, (IntTy, i64)> = HashMap::default();
-            let mut bad: Vec<u32> = Vec::new();
-            let mut copies: Vec<(u32, u32)> = Vec::new();
-            let mut loop_defs: HashMap<u32, u32> = HashMap::default();
-            for (x, blk) in f.blocks.iter().enumerate() {
-                if inl[x] {
-                    for (k, i) in blk.insts.iter().enumerate() {
-                        for_defs(i, |d| {
-                            if (d.0 as usize) < nv {
-                                defd[d.0 as usize] = true;
-                            }
-                        });
-                        if !spec {
-                            continue;
-                        }
-                        if let Some((d, it, c)) = counter_step(&blk.insts, k) {
-                            let e = ivk.entry(d.0).or_insert((it, c));
-                            e.1 = e.1.max(c);
-                        } else {
-                            if let Inst::Mov(d, s0) = *i {
-                                copies.push((d.0, s0.0));
-                            }
-                            for_defs(i, |d| bad.push(d.0));
-                        }
-                        for_defs(i, |d| *loop_defs.entry(d.0).or_insert(0) += 1);
-                    }
-                }
-            }
-            // copies of a loop variable taken before its step (`t = i; i += 1` with the latch's
-            // `i < n`, the body's `t < n` check): each a variable of the same range, when the loop
-            // defines it only by such copies
-            let mut derived: HashMap<u32, u32> = HashMap::default();
-            for &(d, s0) in &copies {
-                if ivk.contains_key(&s0) && !ivk.contains_key(&d) {
-                    derived.insert(d, s0);
-                }
-            }
-            derived.retain(|d, _| copies.iter().filter(|c| c.0 == *d && ivk.contains_key(&c.1)).count() == loop_defs.get(d).copied().unwrap_or(0) as usize);
-            bad.retain(|d| !derived.contains_key(d));
+        let mut st = if cfg.irreducible[bi] || bi == 0 { State::default() } else { st.unwrap_or_default() };
+        if let Some(li) = cfg.loop_of[bi] {
+            let lp = &cfg.loops[li];
             let mut add: Vec<(u32, R)> = Vec::new();
-            if spec && !ivk.is_empty() {
+            if spec && !lp.ivk.is_empty() {
                 // a loop variable is bounded when the loop compares it (or its sum v + k) with a
                 // constant or with a value the loop does not define and whose interval is known
                 // on entry; others would fail the check and cost a round
@@ -1019,14 +1298,12 @@ fn run(f: &mut Func, lv: &HashMap<(u32, u32), u8>, spec: bool, res: &mut Vec<((u
                 // through (y a constant or a value the loop does not define): the first hypothesis
                 // tried, [entry minimum, that]
                 let mut test_hi: HashMap<u32, u64> = HashMap::default();
-                for (x, blk) in f.blocks.iter().enumerate() {
-                    if !inl[x] {
-                        continue;
-                    }
+                for &x in &lp.blocks {
+                    let blk = &f.blocks[x as usize];
                     for (k, i) in blk.insts.iter().enumerate() {
                         let (a, ok) = match *i {
                             Inst::ICmpI(_, _, _, a, _) => (a, true),
-                            Inst::ICmp(_, _, _, a, y) => (a, !defd.get(y.0 as usize).copied().unwrap_or(true) && st.get(y.0).is_some()),
+                            Inst::ICmp(_, _, _, a, y) => (a, !lp.defd.get(y.0 as usize).copied().unwrap_or(true) && st.get(y.0).is_some()),
                             _ => continue,
                         };
                         if !ok {
@@ -1044,9 +1321,9 @@ fn run(f: &mut Func, lv: &HashMap<(u32, u32), u8>, spec: bool, res: &mut Vec<((u
                             let e = test_hi.entry(a.0).or_insert(h);
                             *e = (*e).max(h);
                         }
-                        if ivk.contains_key(&a.0) {
+                        if lp.ivk.contains_key(&a.0) {
                             bounded.push(a.0);
-                        } else if let Some(&s0) = derived.get(&a.0) {
+                        } else if let Some(&s0) = lp.derived.get(&a.0) {
                             // the copy and the variable it copies: both bounded by the test
                             bounded.push(a.0);
                             bounded.push(s0);
@@ -1062,17 +1339,16 @@ fn run(f: &mut Func, lv: &HashMap<(u32, u32), u8>, spec: bool, res: &mut Vec<((u
                                 for_defs(j, |w| d |= w == a);
                                 d
                             }) {
-                                Some(Inst::IBinI(IOp::Add, _, t, v, c)) if *t == a && *c >= 1 && ivk.contains_key(&v.0) => bounded.push(v.0),
-                                Some(Inst::Mov(t, v)) if *t == a && ivk.contains_key(&v.0) => bounded.push(v.0),
+                                Some(Inst::IBinI(IOp::Add, _, t, v, c)) if *t == a && *c >= 1 && lp.ivk.contains_key(&v.0) => bounded.push(v.0),
+                                Some(Inst::Mov(t, v)) if *t == a && lp.ivk.contains_key(&v.0) => bounded.push(v.0),
                                 _ => {}
                             }
                         }
                     }
                 }
-                let cands: Vec<(u32, (IntTy, i64))> = ivk.iter().map(|(v, k)| (*v, *k)).chain(derived.iter().filter_map(|(d, s0)| ivk.get(s0).map(|k| (*d, *k)))).collect();
-                for &(v, (it, kmax)) in &cands {
+                for &(v, (it, kmax)) in &lp.cands {
                     let level = lv.get(&(b, v)).copied().unwrap_or(0);
-                    if bad.contains(&v) || !bounded.contains(&v) || level == 1 || f.vregs.get(v as usize) != Some(&Cls::I) {
+                    if lp.bad.get(v as usize).copied().unwrap_or(false) || !bounded.contains(&v) || level == 1 || f.vregs.get(v as usize) != Some(&Cls::I) {
                         continue;
                     }
                     let Some(e) = st.get(v) else { continue };
@@ -1095,66 +1371,106 @@ fn run(f: &mut Func, lv: &HashMap<(u32, u32), u8>, spec: bool, res: &mut Vec<((u
                     add.push((v, R { lo: e.lo, hi }));
                 }
             }
-            st.keep_outside(&defd);
-            for (v, h) in add {
-                st.rng.insert(v, h);
-                hyps.push((b, v, h, back.clone()));
+            st.keep_outside(&lp.defd);
+            if !add.is_empty() {
+                has_hyp[bi] = true;
+                for (v, h) in add {
+                    st.rng.insert(v, h);
+                    hyps.push((b, v, h, li));
+                }
             }
         }
         // the instructions
         let guard_calls = &f.guard_calls;
-        let blk = &mut f.blocks[bi];
+        let blk = &f.blocks[bi];
+        let mut pend_at = usize::MAX;
+        let mut pend_len = 0usize;
+        let mut pend: [Option<Inst>; 5] = [None, None, None, None, None];
         for k in 0..blk.insts.len() {
-            changed |= nonneg_div(&mut blk.insts, k, &st, &nuse);
+            let mut from_div = if k >= pend_at && k < pend_at + pend_len {
+                pend[k - pend_at].take()
+            } else {
+                None
+            };
+            if from_div.is_none() {
+                if let Some((len, repl)) = nonneg_div_check(&blk.insts, k, &st, &cfg.nuse) {
+                    pend = repl;
+                    pend_at = k;
+                    pend_len = len;
+                    from_div = pend[0].take();
+                }
+            }
+            let inst_ref = from_div.as_ref().unwrap_or(&blk.insts[k]);
             // (a guarded inline copy's slow call runs a patched body: nothing is known of its
             // result, `Func::guard_call`)
             let guarded = !sums.is_empty()
                 && !guard_calls.is_empty()
-                && matches!(&blk.insts[k], Inst::Call(Callee::Fn(id), ..) if {
+                && matches!(inst_ref, Inst::Call(Callee::Fn(id), ..) if {
                     let p = blk.pos.get(k).copied().unwrap_or(0) & !POS_PATCHED;
                     guard_calls.iter().any(|&(q, s)| q == p && s == *id)
                 });
-            changed |= step(&mut st, &mut blk.insts[k], &marks, if guarded { &[] } else { sums }, rangemath);
+            let rewritten = step(&mut st, inst_ref, &cfg.marks, if guarded { &[] } else { sums }, rangemath);
+            if let Some(new_inst) = rewritten {
+                patches.push((b, k as u32, new_inst));
+            } else if let Some(div_inst) = from_div {
+                patches.push((b, k as u32, div_inst));
+            }
         }
         // out-edges
+        let ob = cfg.order[bi];
+        let needs_edge = |s: u32| -> bool {
+            let os = cfg.order[s as usize];
+            os != u32::MAX && (os > ob || has_hyp[s as usize])
+        };
         match blk.term {
             Term::Branch(c, t, e) if t != e => {
-                let mut a = st.clone();
-                refine(&mut a, c.0, true, rangemath);
-                edge.insert((b, t), a);
-                let mut z = st;
-                refine(&mut z, c.0, false, rangemath);
-                edge.insert((b, e), z);
+                let need_t = needs_edge(t);
+                let need_e = needs_edge(e);
+                if need_t && need_e {
+                    let mut a = st.clone();
+                    refine(&mut a, c.0, true, rangemath);
+                    edge.insert((b, t), a);
+                    refine(&mut st, c.0, false, rangemath);
+                    edge.insert((b, e), st);
+                } else if need_t {
+                    refine(&mut st, c.0, true, rangemath);
+                    edge.insert((b, t), st);
+                } else if need_e {
+                    refine(&mut st, c.0, false, rangemath);
+                    edge.insert((b, e), st);
+                }
+            }
+            Term::Jump(s) | Term::Branch(_, s, _) => {
+                if needs_edge(s) {
+                    edge.insert((b, s), st);
+                }
             }
             _ => {
-                let ss: Vec<u32> = blk.term.succs().collect();
-                for s in ss {
-                    edge.insert((b, s), st.clone());
+                let mut ss: Vec<u32> = Vec::new();
+                for s in blk.term.succs() {
+                    if needs_edge(s) && !ss.contains(&s) {
+                        ss.push(s);
+                    }
+                }
+                if let Some((&last, rest)) = ss.split_last() {
+                    for &s in rest {
+                        edge.insert((b, s), st.clone());
+                    }
+                    edge.insert((b, last), st);
                 }
             }
         }
     }
-    for (h, v, r, back) in &hyps {
-        let ok = back.iter().all(|p| match edge.get(&(*p, *h)).and_then(|s| s.get(*v)) {
+    for &(h, v, r, li) in &hyps {
+        let ok = cfg.loops[li].back.iter().all(|p| match edge.get(&(*p, h)).and_then(|s| s.get(v)) {
             Some(x) => x.lo >= r.lo && x.hi <= r.hi,
             None => false,
         });
-        res.push(((*h, *v), ok));
+        res.push(((h, v), ok));
     }
     if let Some(o) = out {
-        o.edge = edge;
-        o.order = order;
-        o.marks = marks;
+        *o = edge;
     }
-    changed
-}
-
-/// What `run` knew on each edge, for threading.
-#[derive(Default)]
-struct Edges {
-    edge: HashMap<(u32, u32), State>,
-    order: Vec<u32>,
-    marks: HashMap<u32, (u8, R)>,
 }
 
 /// Blocks this small are copied onto the edges that decide their branch (thread_decided).
@@ -1170,45 +1486,26 @@ const THREAD_INSTS: usize = 8;
 /// once against a byte the decoder just loaded -- both decided on their edges, joined at the test.
 /// B is never a loop header (nor entered by irreducible flow): a copy of a header would enter its
 /// loop past it.
-fn thread_decided(f: &mut Func, ed: &Edges, rangemath: bool) -> bool {
-    // RELAX_OPT=-threadedge: off (bisection)
-    if relax_backend::stats::opt_env_off("-threadedge") {
+fn thread_decided(f: &mut Func, cfg: &CfgInfo, edge: &HashMap<(u32, u32), State>, rangemath: bool) -> bool {
+    if edge.is_empty() {
         return false;
     }
-    let n = f.blocks.len();
-    let reach = reachable(f);
-    let mut preds: Vec<Vec<u32>> = vec![Vec::new(); n];
-    for (b, blk) in f.blocks.iter().enumerate() {
-        if reach[b] {
-            for s in blk.term.succs() {
-                if !preds[s as usize].contains(&(b as u32)) {
-                    preds[s as usize].push(b as u32);
-                }
-            }
-        }
-    }
     let mut plan: Vec<(u32, u32, u32)> = Vec::new();
-    for b in 1..n {
+    for b in 1..f.blocks.len() {
+        if !cfg.thread_cand[b] {
+            continue;
+        }
         let blk = &f.blocks[b];
         let Term::Branch(c, t, e) = blk.term else { continue };
-        if !reach[b] || t == e || preds[b].len() < 2 || blk.insts.len() > THREAD_INSTS || blk.insts.iter().any(|i| matches!(i, Inst::Call(..))) {
-            continue;
-        }
-        let ob = ed.order.get(b).copied().unwrap_or(u32::MAX);
-        // (nor a landing pad: an invoke's unwind edge cannot be retargeted to a copy)
-        if ob == u32::MAX || preds[b].iter().any(|&p| ed.order.get(p as usize).map_or(true, |&o| o >= ob) || matches!(f.blocks[p as usize].term, Term::Invoke(..))) {
-            continue;
-        }
-        for &p in &preds[b] {
+        for &p in &cfg.preds[b] {
             if !matches!(f.blocks[p as usize].term, Term::Jump(_) | Term::Branch(..)) {
                 continue;
             }
-            let Some(st0) = ed.edge.get(&(p, b as u32)) else { continue };
+            let Some(st0) = edge.get(&(p, b as u32)) else { continue };
             let mut st = st0.clone();
             for i in &blk.insts {
-                let mut j = i.clone();
                 // (no call in a block that small is copied: no summary to read)
-                step(&mut st, &mut j, &ed.marks, &[], rangemath);
+                step(&mut st, i, &cfg.marks, &[], rangemath);
             }
             if let Some(R { lo, hi }) = st.get(c.0) {
                 if lo == hi {
@@ -1286,34 +1583,33 @@ fn record_arithmetic(st: &mut State, i: &Inst, result_range: Option<R>) {
     }
 }
 
-/// One instruction's transfer: decides the compares (and `(b + k) - b`) the state fixes, rewriting
-/// `i` into a constant, then applies its definitions to the state. Returns whether `i` changed.
+/// One instruction's transfer: decides the compares (and `(b + k) - b`) the state fixes, returning
+/// the rewritten instruction if any, then applies its definitions to the state.
 /// `sums`: the direct callees whose result has a known range (sorted by slot).
-fn step(st: &mut State, i: &mut Inst, marks: &HashMap<u32, (u8, R)>, sums: &[(u32, IpSummary)], rangemath: bool) -> bool {
-    let mut changed = false;
+fn step(st: &mut State, orig: &Inst, marks: &HashMap<u32, (u8, R)>, sums: &[(u32, IpSummary)], rangemath: bool) -> Option<Inst> {
+    let mut owned: Option<Inst> = None;
     // A narrowing conversion is an identity when the full source value fits
     // in the nonnegative part of the destination. This includes comparisons
     // materialized as narrow enum discriminants.
-    if let Inst::Conv(Conv::IntToInt(to), d, src) = *i {
+    if let Inst::Conv(Conv::IntToInt(to), d, src) = *orig {
         if st.get(src.0).is_some_and(|r| r.hi <= nat_max(to)) {
-            *i = Inst::Mov(d, src);
-            changed = true;
+            owned = Some(Inst::Mov(d, src));
         }
     }
     if rangemath {
-        if let Inst::IBin(IOp::Sub, ty, d, sum, sub) = *i {
+        if let Inst::IBin(IOp::Sub, ty, d, sum, sub) = *owned.as_ref().unwrap_or(orig) {
             if let Some(other) = cancelled_addend(st, sum, sub, ty) {
                 if bits(ty) == 64 || st.get(other.0).is_some_and(|r| r.hi <= nat_max(ty)) {
-                    *i = Inst::Mov(d, other);
-                    if d == other { return true; }
+                    let repl = Inst::Mov(d, other);
+                    if d == other { return Some(repl); }
+                    owned = Some(repl);
                 } else {
-                    *i = Inst::Conv(Conv::IntToInt(ty), d, other);
+                    owned = Some(Inst::Conv(Conv::IntToInt(ty), d, other));
                 }
-                changed = true;
             }
         }
     }
-    let division = match *i {
+    let division = match *owned.as_ref().unwrap_or(orig) {
         Inst::IBinI(op @ (IOp::Div | IOp::Rem), it, d, x, k) => Some((op, it, d, x, k as u64)),
         Inst::IBin(op @ (IOp::Div | IOp::Rem), it, d, x, y) => st.get(y.0)
             .filter(|r| r.lo == r.hi).map(|r| (op, it, d, x, r.lo)),
@@ -1322,17 +1618,17 @@ fn step(st: &mut State, i: &mut Inst, marks: &HashMap<u32, (u8, R)>, sums: &[(u3
     if let Some((op, it, d, x, k)) = division {
         if it.signed && k > 1 && k.is_power_of_two() && k <= nat_max(it)
             && st.get(x.0).is_some_and(|r| r.hi <= nat_max(it)) {
-            *i = match op {
+            owned = Some(match op {
                 IOp::Div => Inst::IBinI(IOp::Shr, it, d, x, i64::from(k.trailing_zeros())),
                 IOp::Rem if k - 1 <= i32::MAX as u64 => Inst::IBinI(IOp::And, it, d, x, (k - 1) as i64),
                 // Bzhi keeps the low bits and takes their count as a small immediate.
                 _ => Inst::IBinI(IOp::Bzhi, it, d, x, i64::from(k.trailing_zeros())),
-            };
-            changed = true;
+            });
         }
     }
+    let i = owned.as_ref().unwrap_or(orig);
     // decide compares first (the state before the instruction)
-    let fold = match &*i {
+    let fold = match i {
         Inst::ICmpI(c, s, d, x, k) => {
             let by_rng = st.get(x.0).and_then(|rx| if *s && *k < 0 { if rx.hi <= i64::MAX as u64 { decide_neg(*c) } else { None } } else { decide(*c, *s, rx, konst(*k)) });
             by_rng.or_else(|| decide_rel(st, *c, *s, x.0, Opnd::K(*k), rangemath)).map(|t| (*d, t))
@@ -1347,12 +1643,12 @@ fn step(st: &mut State, i: &mut Inst, marks: &HashMap<u32, (u8, R)>, sums: &[(u3
         _ => None,
     };
     // (b + k) - b
-    let sub_k = match &*i {
+    let sub_k = match i {
         Inst::IBin(IOp::Sub, it, d, p, q) => st.lin.iter().find(|l| l.0 == p.0 && l.1 == q.0 && (l.3 as u32) == bits(*it)).map(|l| (*d, extend_const(l.2, *it))),
         _ => None,
     };
     let mut r = def_range(&st, i);
-    if let Inst::Load(Mem::Int(w, false), d, ..) | Inst::LoadX(Mem::Int(w, false), d, ..) = &*i {
+    if let Inst::Load(Mem::Int(w, false), d, ..) | Inst::LoadX(Mem::Int(w, false), d, ..) = i {
         if let Some(&(mw, m)) = marks.get(&d.0) {
             if mw == *w {
                 r = Some(match r {
@@ -1364,7 +1660,7 @@ fn step(st: &mut State, i: &mut Inst, marks: &HashMap<u32, (u8, R)>, sums: &[(u3
     }
     // the result of a callee whose every return lies in a known range (set here, before the
     // definitions are applied below: the result's old facts go first, then this one stands)
-    if let Inst::Call(Callee::Fn(c), _, rets) = &*i {
+    if let Inst::Call(Callee::Fn(c), _, rets) = i {
         if rets.len() == 1 && !sums.is_empty() {
             if let Ok(x) = sums.binary_search_by_key(c, |x| x.0) {
                 if let Some((_, lo, hi)) = sums[x].1.return_range() {
@@ -1373,23 +1669,30 @@ fn step(st: &mut State, i: &mut Inst, marks: &HashMap<u32, (u8, R)>, sums: &[(u3
             }
         }
     }
-    let cmpf = match &*i {
+    let cmpf = match i {
         Inst::ICmpI(c, s, d, x, k) if d != x => Some((d.0, *c, *s, x.0, Opnd::K(*k))),
         Inst::ICmp(c, s, d, x, y) if d != x && d != y => Some((d.0, *c, *s, x.0, Opnd::V(y.0))),
         _ => None,
     };
-    // d = c ? x : y with c = (x < y): d = min(x, y), d <= x and d <= y
-    let sel_min = match &*i {
-        Inst::Sel(d, c, a, b2) if d != a && d != b2 => st.cmp.iter().find(|f| f.0 == c.0).and_then(|&(_, cond, sg, x, y)| {
-            if matches!(cond, Cond::Lt | Cond::Le) && x == a.0 && y == Opnd::V(b2.0) {
-                Some((sg, a.0, b2.0))
-            } else {
-                None
-            }
-        }),
+    // d = c ? a : b2 with c comparing a and b2 as min(a, b2): d <= a and d <= b2
+    let sel_min = match i {
+        Inst::Sel(d, _, a, b2) | Inst::SelCmp(d, _, a, b2) if d != a && d != b2 => {
+            sel_cmp_info(st, i).and_then(|(cond, sg, x, y)| match y {
+                Opnd::V(yv) => {
+                    let is_min = (matches!(cond, Cond::Lt | Cond::Le) && x == a.0 && yv == b2.0)
+                        || (matches!(cond, Cond::Gt | Cond::Ge) && x == b2.0 && yv == a.0);
+                    is_min.then_some((sg, a.0, b2.0))
+                }
+                Opnd::K(k) => {
+                    let is_min = (matches!(cond, Cond::Lt | Cond::Le) && x == a.0 && st.get(b2.0) == Some(konst(k)))
+                        || (matches!(cond, Cond::Gt | Cond::Ge) && x == b2.0 && st.get(a.0) == Some(konst(k)));
+                    is_min.then_some((sg, a.0, b2.0))
+                }
+            })
+        }
         _ => None,
     };
-    let linf = match &*i {
+    let linf = match i {
         // exact as u64 intervals only for 64-bit or unsigned types (a narrow signed
         // value is sign-extended)
         Inst::IBinI(IOp::Add, it, d, x, k) if d != x && (bits(*it) == 64 || !it.signed) => Some((d.0, x.0, *k, bits(*it) as u8)),
@@ -1398,15 +1701,14 @@ fn step(st: &mut State, i: &mut Inst, marks: &HashMap<u32, (u8, R)>, sums: &[(u3
         _ => None,
     };
     if let Some((d, t)) = fold {
-        *i = Inst::Iconst(d, t as i64);
-        changed = true;
+        owned = Some(Inst::Iconst(d, t as i64));
     } else if let Some((d, k)) = sub_k {
-        *i = Inst::Iconst(d, k);
-        changed = true;
+        owned = Some(Inst::Iconst(d, k));
     }
+    let i = owned.as_ref().unwrap_or(orig);
     // `x = x + k` in place: afterwards x is its old value's copy plus k (`t = i; i = i + 1`: the
     // step's result relates to t), when an exact copy of the old value survives the redefinition
-    let step_of_copy = match &*i {
+    let step_of_copy = match i {
         Inst::IBinI(IOp::Add, it, d, x, k) if d == x && (bits(*it) == 64 || !it.signed) => st.lin.iter().find_map(|&(a, b, k0, w)| {
             if k0 != 0 || w < 64 {
                 None
@@ -1425,7 +1727,7 @@ fn step(st: &mut State, i: &mut Inst, marks: &HashMap<u32, (u8, R)>, sums: &[(u3
     // a copy `d = s` holds what is known of s's order against other values: a later
     // redefinition of s (the counter's increment) leaves the facts about the copy, which
     // is the value the bounds check after the step reads
-    let copied: Vec<(Cond, bool, u32, Opnd)> = match &*i {
+    let copied: Vec<(Cond, bool, u32, Opnd)> = match i {
         Inst::Mov(d, x) if d != x => st
             .rel
             .iter()
@@ -1456,7 +1758,7 @@ fn step(st: &mut State, i: &mut Inst, marks: &HashMap<u32, (u8, R)>, sums: &[(u3
             push_capped(&mut st.le, (l.0, d, l.1));
             push_capped(&mut st.le, (l.0, d, l.2));
         }
-        let r = match &*i {
+        let r = match i {
             Inst::Iconst(_, k) => Some(konst(*k)),
             _ => r,
         };
@@ -1472,52 +1774,55 @@ fn step(st: &mut State, i: &mut Inst, marks: &HashMap<u32, (u8, R)>, sums: &[(u3
             }
         }
     }
-    changed
+    owned
 }
 
 /// `div_by_const`'s signed division / remainder by c = 2^sh at insts[k] (sg = x >> 63;
 /// bias = sg >>> (64 - sh); t = x + bias; then d = t >> sh, or m = t & -c; d = x - m) with x
 /// known non-negative: bias is 0, so d = x >>> sh, or d = x & (c - 1). The temporaries become
 /// dead constants (simplify removes them).
-fn nonneg_div(insts: &mut [Inst], k: usize, st: &State, nuse: &[u32]) -> bool {
-    let Inst::IBinI(IOp::Shr, it0, sg, x, 63) = insts[k] else { return false };
+fn nonneg_div_check(insts: &[Inst], k: usize, st: &State, nuse: &[u32]) -> Option<(usize, [Option<Inst>; 5])> {
+    let Inst::IBinI(IOp::Shr, it0, sg, x, 63) = insts[k] else { return None };
     if it0 != I64 || k + 3 >= insts.len() {
-        return false;
+        return None;
     }
     match st.get(x.0) {
         Some(r) if r.hi <= i64::MAX as u64 => {}
-        _ => return false,
+        _ => return None,
     }
     let once = |v: VReg| nuse.get(v.0 as usize) == Some(&1);
-    let Inst::IBinI(IOp::Shr, it1, bias, sg2, s2) = insts[k + 1] else { return false };
-    let Inst::IBin(IOp::Add, it2, t, x2, bias2) = insts[k + 2] else { return false };
+    let Inst::IBinI(IOp::Shr, it1, bias, sg2, s2) = insts[k + 1] else { return None };
+    let Inst::IBin(IOp::Add, it2, t, x2, bias2) = insts[k + 2] else { return None };
     if it1 != U64 || it2 != I64 || sg2 != sg || bias2 != bias || x2 != x || !(34..64).contains(&s2) || !once(sg) || !once(bias) || !once(t) || t == x || sg == x || bias == x {
-        return false;
+        return None;
     }
     let sh = 64 - s2;
     match insts[k + 3] {
         Inst::IBinI(IOp::Shr, it, d, t2, sh2) if t2 == t && sh2 == sh => {
-            insts[k] = Inst::Iconst(sg, 0);
-            insts[k + 1] = Inst::Iconst(bias, 0);
-            insts[k + 2] = Inst::Iconst(t, 0);
-            insts[k + 3] = Inst::IBinI(IOp::Shr, it, d, x, sh);
-            return true;
+            Some((4, [
+                Some(Inst::Iconst(sg, 0)),
+                Some(Inst::Iconst(bias, 0)),
+                Some(Inst::Iconst(t, 0)),
+                Some(Inst::IBinI(IOp::Shr, it, d, x, sh)),
+                None,
+            ]))
         }
         Inst::IBinI(IOp::And, it3, m, t2, mk) if k + 4 < insts.len() && t2 == t && it3 == I64 && mk == -(1i64 << sh) && once(m) && m != x => {
             if let Inst::IBin(IOp::Sub, it, d, x3, m2) = insts[k + 4] {
                 if x3 == x && m2 == m {
-                    insts[k] = Inst::Iconst(sg, 0);
-                    insts[k + 1] = Inst::Iconst(bias, 0);
-                    insts[k + 2] = Inst::Iconst(t, 0);
-                    insts[k + 3] = Inst::Iconst(m, 0);
-                    insts[k + 4] = Inst::IBinI(IOp::And, it, d, x, (1i64 << sh) - 1);
-                    return true;
+                    return Some((5, [
+                        Some(Inst::Iconst(sg, 0)),
+                        Some(Inst::Iconst(bias, 0)),
+                        Some(Inst::Iconst(t, 0)),
+                        Some(Inst::Iconst(m, 0)),
+                        Some(Inst::IBinI(IOp::And, it, d, x, (1i64 << sh) - 1)),
+                    ]));
                 }
             }
+            None
         }
-        _ => {}
+        _ => None,
     }
-    false
 }
 
 /// Fact lists keep their newest MAX_FACTS entries (joins compare them pairwise).
@@ -1542,9 +1847,8 @@ fn decide_neg(c: Cond) -> Option<bool> {
 mod tests {
     use super::*;
 
-    fn transfer(st: &mut State, mut i: Inst) -> Inst {
-        step(st, &mut i, &HashMap::default(), &[], true);
-        i
+    fn transfer(st: &mut State, i: Inst) -> Inst {
+        step(st, &i, &HashMap::default(), &[], true).unwrap_or(i)
     }
 
     #[test]
@@ -1564,9 +1868,11 @@ mod tests {
         for (signed, hi, keep_value) in [(true, 1, true), (true, 127, true), (true, 128, false), (false, 255, true), (false, 256, false)] {
             let mut state = State::default();
             state.rng.insert(src.0, R { lo: 0, hi });
-            let mut i = Inst::Conv(Conv::IntToInt(IntTy { bits: 8, signed }), dst, src);
-            assert_eq!(step(&mut state, &mut i, &HashMap::default(), &[], true), keep_value);
-            assert_eq!(matches!(i, Inst::Mov(d, s) if d == dst && s == src), keep_value);
+            let i = Inst::Conv(Conv::IntToInt(IntTy { bits: 8, signed }), dst, src);
+            let repl = step(&mut state, &i, &HashMap::default(), &[], true);
+            assert_eq!(repl.is_some(), keep_value);
+            let out = repl.unwrap_or(i);
+            assert_eq!(matches!(out, Inst::Mov(d, s) if d == dst && s == src), keep_value);
         }
         // (x + y) - x recovers only as many bits as the subtraction keeps.
         // An in-place conversion must discard y's old facts; a self-move preserves them.
@@ -1736,6 +2042,209 @@ mod tests {
     fn bounds() {
         assert_eq!(bound(Cond::Lt, false, 258), Some(R { lo: 0, hi: 257 }));
         assert_eq!(bound(Cond::Lt, true, 3), None);
+        assert_eq!(bound(Cond::Gt, true, i64::MAX as u64), None);
         assert_eq!(bound_with(Cond::Lt, true, 3, Some(R { lo: 0, hi: 10 })), Some(R { lo: 0, hi: 2 }));
+    }
+
+    #[test]
+    fn ibin_single_known_operand_ranges() {
+        let (unk, known, dst) = (VReg(0), VReg(1), VReg(2));
+        let u8t = IntTy { bits: 8, signed: false };
+        let i8t = IntTy { bits: 8, signed: true };
+        let u32t = IntTy { bits: 32, signed: false };
+
+        // IBin(And) with only one known operand, in either operand position
+        let mut st = State::default();
+        st.rng.insert(known.0, R { lo: 0, hi: 255 });
+        assert_eq!(def_range(&st, &Inst::IBin(IOp::And, U64, dst, unk, known)), Some(R { lo: 0, hi: 255 }));
+        assert_eq!(def_range(&st, &Inst::IBin(IOp::And, U64, dst, known, unk)), Some(R { lo: 0, hi: 255 }));
+        // Narrow signed And requires mask <= nat_max (127 for i8)
+        st.rng.insert(known.0, R { lo: 0, hi: 127 });
+        assert_eq!(def_range(&st, &Inst::IBin(IOp::And, i8t, dst, unk, known)), Some(R { lo: 0, hi: 127 }));
+        st.rng.insert(known.0, R { lo: 0, hi: 128 });
+        assert_eq!(def_range(&st, &Inst::IBin(IOp::And, i8t, dst, unk, known)), None);
+        // Signed 64-bit And with potentially negative mask bounds nothing
+        st.rng.insert(known.0, R { lo: 0, hi: u64::MAX });
+        assert_eq!(def_range(&st, &Inst::IBin(IOp::And, I64, dst, unk, known)), None);
+
+        // IBin(Rem) unsigned with single known non-zero divisor
+        st.rng.insert(known.0, R { lo: 1, hi: 16 });
+        assert_eq!(def_range(&st, &Inst::IBin(IOp::Rem, U64, dst, unk, known)), Some(R { lo: 0, hi: 15 }));
+        assert_eq!(def_range(&st, &Inst::IBin(IOp::Rem, I64, dst, unk, known)), None);
+        st.rng.insert(known.0, R { lo: 0, hi: 16 });
+        assert_eq!(def_range(&st, &Inst::IBin(IOp::Rem, U64, dst, unk, known)), None);
+        st.rng.insert(known.0, R { lo: 1, hi: 300 });
+        assert_eq!(def_range(&st, &Inst::IBin(IOp::Rem, u8t, dst, unk, known)), None);
+
+        // IBin(Shr) unsigned with single known in-range shift count
+        st.rng.insert(known.0, R { lo: 2, hi: 4 });
+        assert_eq!(def_range(&st, &Inst::IBin(IOp::Shr, U64, dst, unk, known)), Some(R { lo: 0, hi: u64::MAX >> 2 }));
+        assert_eq!(def_range(&st, &Inst::IBin(IOp::Shr, u32t, dst, unk, known)), Some(R { lo: 0, hi: (u32::MAX as u64) >> 2 }));
+        assert_eq!(def_range(&st, &Inst::IBin(IOp::Shr, I64, dst, unk, known)), None);
+        st.rng.insert(known.0, R { lo: 0, hi: 4 });
+        assert_eq!(def_range(&st, &Inst::IBin(IOp::Shr, U64, dst, unk, known)), None);
+        st.rng.insert(known.0, R { lo: 1, hi: 64 });
+        assert_eq!(def_range(&st, &Inst::IBin(IOp::Shr, U64, dst, unk, known)), None);
+
+        // IBin(Shr) with both operands known and a non-constant shift range
+        st.rng.insert(unk.0, R { lo: 16, hi: 64 });
+        st.rng.insert(known.0, R { lo: 1, hi: 2 });
+        assert_eq!(def_range(&st, &Inst::IBin(IOp::Shr, u32t, dst, unk, known)), Some(R { lo: 4, hi: 32 }));
+    }
+
+    #[test]
+    fn refine_gt_ge_and_eq_var_vs_var() {
+        let (x, y, c) = (VReg(0), VReg(1), VReg(2));
+
+        // Unsigned Gt: x > y narrows both x (lower) and y (upper)
+        let mut st = State::default();
+        st.rng.insert(x.0, R { lo: 0, hi: 10 });
+        st.rng.insert(y.0, R { lo: 2, hi: 100 });
+        transfer(&mut st, Inst::ICmp(Cond::Gt, false, c, x, y));
+        refine(&mut st, c.0, true, true);
+        assert_eq!(st.get(x.0), Some(R { lo: 3, hi: 10 }));
+        assert_eq!(st.get(y.0), Some(R { lo: 2, hi: 9 }));
+
+        // Unsigned Ge: x >= y narrows x >= y.lo and y <= x.hi
+        let mut st = State::default();
+        st.rng.insert(x.0, R { lo: 0, hi: 15 });
+        st.rng.insert(y.0, R { lo: 5, hi: 20 });
+        transfer(&mut st, Inst::ICmp(Cond::Ge, false, c, x, y));
+        refine(&mut st, c.0, true, true);
+        assert_eq!(st.get(x.0), Some(R { lo: 5, hi: 15 }));
+        assert_eq!(st.get(y.0), Some(R { lo: 5, hi: 15 }));
+
+        // Signed Ge with unknown lhs and non-negative rhs proves lhs >= rhs.lo and non-negative
+        let mut st = State::default();
+        st.rng.insert(y.0, R { lo: 5, hi: 20 });
+        transfer(&mut st, Inst::ICmp(Cond::Ge, true, c, x, y));
+        refine(&mut st, c.0, true, true);
+        assert_eq!(st.get(x.0), Some(R { lo: 5, hi: i64::MAX as u64 }));
+
+        // Signed Lt with unknown lhs must NOT assume lhs >= 0 (lhs could be negative)
+        let mut st = State::default();
+        st.rng.insert(y.0, R { lo: 5, hi: 20 });
+        transfer(&mut st, Inst::ICmp(Cond::Lt, true, c, x, y));
+        refine(&mut st, c.0, true, true);
+        assert_eq!(st.get(x.0), None);
+
+        // Signed Gt with non-negative lhs and unknown rhs must NOT assume rhs >= 0
+        let mut st = State::default();
+        st.rng.insert(x.0, R { lo: 0, hi: 10 });
+        transfer(&mut st, Inst::ICmp(Cond::Gt, true, c, x, y));
+        refine(&mut st, c.0, true, true);
+        assert_eq!(st.get(y.0), None);
+    }
+
+    #[test]
+    fn sel_and_selcmp_clamps_and_swapped_min() {
+        let [n, k256, k0, b, c, d, t] = std::array::from_fn(|i| VReg(i as u32));
+
+        // Unsigned n.min(256) with unknown n: c = (n < 256); d = c ? n : 256
+        let mut st = State::default();
+        transfer(&mut st, Inst::Iconst(k256, 256));
+        transfer(&mut st, Inst::ICmpI(Cond::Lt, false, c, n, 256));
+        transfer(&mut st, Inst::Sel(d, c, n, k256));
+        assert_eq!(st.get(d.0), Some(R { lo: 0, hi: 256 }));
+        assert_eq!(decide_rel(&st, Cond::Le, false, d.0, Opnd::V(n.0), true), Some(true));
+
+        // Swapped arms: c = (n >= 256); d = c ? 256 : n
+        let mut st = State::default();
+        transfer(&mut st, Inst::Iconst(k256, 256));
+        transfer(&mut st, Inst::ICmpI(Cond::Ge, false, c, n, 256));
+        transfer(&mut st, Inst::Sel(d, c, k256, n));
+        assert_eq!(st.get(d.0), Some(R { lo: 0, hi: 256 }));
+        assert_eq!(decide_rel(&st, Cond::Le, false, d.0, Opnd::V(n.0), true), Some(true));
+
+        // Swapped var-vs-var min: c = (n > b); d = c ? b : n (b in [10, 256], n unknown)
+        let mut st = State::default();
+        st.rng.insert(b.0, R { lo: 10, hi: 256 });
+        transfer(&mut st, Inst::ICmp(Cond::Gt, false, c, n, b));
+        transfer(&mut st, Inst::Sel(d, c, b, n));
+        assert_eq!(st.get(d.0), Some(R { lo: 0, hi: 256 }));
+        assert_eq!(decide_rel(&st, Cond::Le, false, d.0, Opnd::V(n.0), true), Some(true));
+        assert_eq!(decide_rel(&st, Cond::Le, false, d.0, Opnd::V(b.0), true), Some(true));
+
+        // SelCmp immediate clamp and swapped var-vs-var min
+        let mut st = State::default();
+        transfer(&mut st, Inst::Iconst(k256, 256));
+        transfer(&mut st, Inst::SelCmp(d, Cmp::K(Cond::Lt, false, n, 256), n, k256));
+        assert_eq!(st.get(d.0), Some(R { lo: 0, hi: 256 }));
+        let mut st = State::default();
+        transfer(&mut st, Inst::SelCmp(d, Cmp::R(Cond::Gt, false, n, b), b, n));
+        assert_eq!(decide_rel(&st, Cond::Le, false, d.0, Opnd::V(n.0), true), Some(true));
+        assert_eq!(decide_rel(&st, Cond::Le, false, d.0, Opnd::V(b.0), true), Some(true));
+
+        // Signed clamp: x.max(0).min(256) on completely unknown signed x
+        let mut st = State::default();
+        transfer(&mut st, Inst::Iconst(k0, 0));
+        transfer(&mut st, Inst::Iconst(k256, 256));
+        transfer(&mut st, Inst::ICmpI(Cond::Gt, true, c, n, 0));
+        transfer(&mut st, Inst::Sel(t, c, n, k0));
+        assert_eq!(st.get(t.0), Some(R { lo: 0, hi: i64::MAX as u64 }));
+        transfer(&mut st, Inst::ICmpI(Cond::Lt, true, c, t, 256));
+        transfer(&mut st, Inst::Sel(d, c, t, k256));
+        assert_eq!(st.get(d.0), Some(R { lo: 0, hi: 256 }));
+
+        // Signed n.min(256) on unknown signed n must NOT claim [0, 256] (n may be negative)
+        let mut st = State::default();
+        transfer(&mut st, Inst::Iconst(k256, 256));
+        transfer(&mut st, Inst::ICmpI(Cond::Lt, true, c, n, 256));
+        transfer(&mut st, Inst::Sel(d, c, n, k256));
+        assert_eq!(st.get(d.0), None);
+
+        // Impossible unsigned true arm: (n < 0) ? n : 0 -> [0, 0]
+        let mut st = State::default();
+        transfer(&mut st, Inst::Iconst(k0, 0));
+        transfer(&mut st, Inst::ICmpI(Cond::Lt, false, c, n, 0));
+        transfer(&mut st, Inst::Sel(d, c, n, k0));
+        assert_eq!(st.get(d.0), Some(konst(0)));
+    }
+
+    #[test]
+    fn fold_ranges_iv_weakening_and_nonneg_div_patches() {
+        // Loop with `t = i; i = i + 1; if t < 16`: round 0 tries [0, 15] for `i`, which fails
+        // on the back edge (where `i` can reach 16), so round 1 weakens `i` and still proves
+        // `i >= 0` (eliminating signed nonneg_div bias sequence) without leaving round-0 patches!
+        let mut f = Func::new("iv_weaken_nonneg_div".into(), 0);
+        let [i, t, c_loop, c_false_fold, sg, bias, sum, q, acc] = std::array::from_fn(|_| f.vreg(Cls::I));
+        f.rets = vec![Cls::I];
+        let [b0, b1, b2] = std::array::from_fn(|_| f.block());
+        f.blocks[b0 as usize].insts = vec![Inst::Iconst(i, 0), Inst::Iconst(acc, 0)];
+        f.blocks[b0 as usize].pos = vec![0; 2];
+        f.blocks[b0 as usize].term = Term::Jump(b1);
+        f.blocks[b1 as usize].insts = vec![
+            Inst::Mov(t, i),
+            Inst::IBinI(IOp::Add, I64, i, i, 1),
+            // Would wrongly fold to 1 if round 0's failed [0, 15] hypothesis leaked!
+            Inst::ICmpI(Cond::Lt, false, c_false_fold, i, 16),
+            // Signed division of non-negative `t` by 8 (sh = 3, s2 = 61): nonneg_div rewrites 4 insts.
+            Inst::IBinI(IOp::Shr, I64, sg, t, 63),
+            Inst::IBinI(IOp::Shr, U64, bias, sg, 61),
+            Inst::IBin(IOp::Add, I64, sum, t, bias),
+            Inst::IBinI(IOp::Shr, I64, q, sum, 3),
+            Inst::IBin(IOp::Add, I64, acc, acc, q),
+            Inst::IBin(IOp::Add, I64, acc, acc, c_false_fold),
+            Inst::ICmpI(Cond::Lt, false, c_loop, t, 16),
+        ];
+        f.blocks[b1 as usize].pos = vec![0; f.blocks[b1 as usize].insts.len()];
+        f.blocks[b1 as usize].term = Term::Branch(c_loop, b1, b2);
+        f.blocks[b2 as usize].term = Term::Ret(vec![acc]);
+        f.verify().unwrap();
+
+        let changed = fold_ranges(&relax_session::Options::default(), &mut f);
+        f.verify().unwrap();
+        assert!(changed);
+        // Round 0's failed hypothesis for `i` must NOT fold `i < 16` (since `i` reaches 16 on back edge).
+        assert!(
+            matches!(f.blocks[b1 as usize].insts[2], Inst::ICmpI(Cond::Lt, false, d, v, 16) if d == c_false_fold && v == i),
+            "failed round-0 hypothesis must not leak: {:?}",
+            f.blocks[b1 as usize].insts[2]
+        );
+        // Weakened hypothesis proves `t` non-negative, so nonneg_div patches the 4-inst bias sequence.
+        assert!(matches!(f.blocks[b1 as usize].insts[3], Inst::Iconst(d, 0) if d == sg));
+        assert!(matches!(f.blocks[b1 as usize].insts[4], Inst::Iconst(d, 0) if d == bias));
+        assert!(matches!(f.blocks[b1 as usize].insts[5], Inst::Iconst(d, 0) if d == sum));
+        assert!(matches!(f.blocks[b1 as usize].insts[6], Inst::IBinI(IOp::Shr, I64, d, src, 3) if d == q && src == t));
     }
 }

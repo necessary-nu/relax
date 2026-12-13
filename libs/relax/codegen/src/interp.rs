@@ -2840,13 +2840,44 @@ impl<'a> Lw<'a> {
 /// - copy propagation: `c = Mov s` with c defined only there and every use of c after it in the
 ///   same block, s not written from the move to c's last use: c reads s's cell.
 /// Scalar classes only. Off with RELAX_INTERP_NOCOALESCE.
-fn coalesce(f: &Func) -> (Vec<u32>, std::collections::HashSet<(u32, u32)>) {
+struct SkipBits {
+    off: Vec<usize>,
+    bits: Vec<u64>,
+}
+
+impl SkipBits {
+    fn empty() -> Self {
+        Self { off: Vec::new(), bits: Vec::new() }
+    }
+    fn new(f: &Func) -> Self {
+        let mut off = Vec::with_capacity(f.blocks.len());
+        let mut total = 0usize;
+        for b in &f.blocks {
+            off.push(total);
+            total += b.insts.len();
+        }
+        Self { off, bits: vec![0u64; (total + 63) / 64] }
+    }
+    #[inline]
+    fn insert(&mut self, bi: usize, k: usize) {
+        let idx = self.off[bi] + k;
+        self.bits[idx >> 6] |= 1u64 << (idx & 63);
+    }
+    #[inline]
+    fn contains(&self, bi: usize, k: usize) -> bool {
+        let Some(&base) = self.off.get(bi) else { return false };
+        let idx = base + k;
+        (self.bits[idx >> 6] >> (idx & 63)) & 1 != 0
+    }
+}
+
+fn coalesce(f: &Func) -> (Vec<u32>, SkipBits) {
     let n = f.vregs.len();
     let mut alias: Vec<u32> = (0..n as u32).collect();
-    let mut skip = std::collections::HashSet::new();
     if no_coalesce() {
-        return (alias, skip);
+        return (alias, SkipBits::empty());
     }
+    let mut skip = SkipBits::new(f);
     let (mut defs, mut uses) = (vec![0u32; n], vec![0u32; n]);
     for p in &f.params {
         defs[p.0 as usize] += 1;
@@ -2902,10 +2933,10 @@ fn coalesce(f: &Func) -> (Vec<u32>, std::collections::HashSet<(u32, u32)>) {
             if defs[s.0 as usize] == 1 && uses[s.0 as usize] == 1 && alias[s.0 as usize] == s.0 && alias[d.0 as usize] == d.0 {
                 if let Some(i) = (0..j).rev().find(|&i| writes(&alias, &b.insts[i], s)) {
                     let constant = matches!(b.insts[i], Inst::Iconst(..) | Inst::Fconst(..) | Inst::Addr(..) | Inst::FnAddr(..) | Inst::VConst(..));
-                    let clean = !constant && single_def(&b.insts[i]) && (i + 1..j).all(|k| !reads(&alias, &b.insts[k], d) && !writes(&alias, &b.insts[k], d) && !skip.contains(&(bi as u32, k as u32)));
+                    let clean = !constant && single_def(&b.insts[i]) && (i + 1..j).all(|k| !reads(&alias, &b.insts[k], d) && !writes(&alias, &b.insts[k], d) && !skip.contains(bi, k));
                     if clean {
                         alias[s.0 as usize] = d.0;
-                        skip.insert((bi as u32, j as u32));
+                        skip.insert(bi, j);
                         continue;
                     }
                 }
@@ -2928,10 +2959,10 @@ fn coalesce(f: &Func) -> (Vec<u32>, std::collections::HashSet<(u32, u32)>) {
                 if seen == uses[d.0 as usize] && seen > 0 {
                     let end = if in_term { b.insts.len() } else { last.unwrap() };
                     // s unchanged until d's last use (a write at `end` itself reads first)
-                    let ok = (j + 1..end).all(|k| !writes(&alias, &b.insts[k], s)) && (!in_term || (j + 1..b.insts.len()).all(|k| !writes(&alias, &b.insts[k], s)));
+                    let ok = (j + 1..end).all(|k| !writes(&alias, &b.insts[k], s));
                     if ok {
                         alias[d.0 as usize] = s.0;
-                        skip.insert((bi as u32, j as u32));
+                        skip.insert(bi, j);
                     }
                 }
             }
@@ -3037,9 +3068,10 @@ fn lower(options: &relax_session::Options, f: &Func, slots: SlotsPtr, syms: u64,
         for p in &f.params {
             konst[p.0 as usize] = Some(None);
         }
+        let mut defs: Vec<VReg> = Vec::new();
         for b in &f.blocks {
             for i in &b.insts {
-                let mut defs: Vec<VReg> = Vec::new();
+                defs.clear();
                 let (k, prov) = match i {
                     Inst::Iconst(d, v) => {
                         defs.push(*d);
@@ -3062,7 +3094,7 @@ fn lower(options: &relax_session::Options, f: &Func, slots: SlotsPtr, syms: u64,
                         (None, None)
                     }
                 };
-                for d in defs {
+                for &d in &defs {
                     let first = konst[d.0 as usize].is_none();
                     let e = &mut konst[d.0 as usize];
                     *e = match (*e, k) {
@@ -3135,9 +3167,10 @@ fn lower(options: &relax_session::Options, f: &Func, slots: SlotsPtr, syms: u64,
         }
         // uses other than a memory base or a call argument need the value in its cell
         let mut tu = Vec::new();
+        let mut foldable: Vec<VReg> = Vec::new();
         for b in &f.blocks {
             for i in &b.insts {
-                let mut foldable: Vec<VReg> = Vec::new();
+                foldable.clear();
                 match i {
                     Inst::Load(_, _, base, _) => foldable.push(*base),
                     Inst::LoadX(_, _, base, idx, _, _) if base != idx => foldable.push(*base),
@@ -3200,7 +3233,7 @@ fn lower(options: &relax_session::Options, f: &Func, slots: SlotsPtr, syms: u64,
                     continue;
                 }
             }
-            if skip.contains(&(bi as u32, k as u32)) {
+            if skip.contains(bi, k) {
                 continue;
             }
             if let Inst::SlotAddr(d, _) = i {
