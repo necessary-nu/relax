@@ -1246,7 +1246,7 @@ fn json_string(s: &str) -> String {
 /// The cargo selection of a native build (its own cargo target): the packages whose scripts and
 /// libraries cargo builds for real, and the C toolchain they are built with (`c_toolchain`).
 fn selection_key(scripts: &[String], libs: &[String], toolchain: &[u8]) -> u64 {
-    let mut h = fnv(b"target-compiler-probes-v6-toolchain", 0xcbf29ce484222325);
+    let mut h = fnv(b"target-compiler-probes-v7-wrapped-probes", 0xcbf29ce484222325);
     for list in [scripts, libs] {
         h = fnv(b"\xff", h);
         for name in list { h = fnv(name.as_bytes(), h); h = fnv(b"\0", h); }
