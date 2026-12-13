@@ -775,8 +775,8 @@ fn copy_within_reference(x: u64, len: u32, from: i64, to: i64) -> u64 {
 #[test]
 fn a_copy_within_one_slot_is_a_memmove_at_every_size_and_offset() {
     relax_backend::rir::force_verify_passes();
-    opt::set_mem_fns(Sym::new(u32::MAX - 2), Sym::new(u32::MAX - 1));
-    let (_, memmove) = relax_backend::passes::mem_fns().expect("the memcpy / memmove pair");
+    opt::set_mem_fns(Sym::new(u32::MAX - 2), Sym::new(u32::MAX - 1), Sym::new(u32::MAX - 3));
+    let (_, memmove, _) = relax_backend::passes::mem_fns().expect("the memcpy / memmove / memset triple");
     let o = relax_session::Options::default();
     let calls = |f: &Func| f.blocks.iter().flat_map(|b| b.insts.iter()).filter(|i| matches!(i, Inst::Call(..))).count();
     for len in 1..=relax_backend::passes::INLINE_COPY_MAX as u32 {

@@ -651,7 +651,7 @@ impl Unit {
             rethrow: u.syms.intern(crate::syms::SymKind::Rt("rethrow"), u.rt.rethrow),
             ic_record: u.syms.intern(crate::syms::SymKind::Rt("ic_record"), relax_ic_record as *const () as usize as u64),
         };
-        relax_codegen::opt::set_mem_fns(u.rs.memcpy, u.rs.memmove);
+        relax_codegen::opt::set_mem_fns(u.rs.memcpy, u.rs.memmove, u.rs.memset);
         relax_codegen::loops::set_memset(u.rs.memset);
         if w32 {
             // the shadow stacks' thread-local words, one place for every unit of the run (the

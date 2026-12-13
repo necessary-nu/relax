@@ -1917,6 +1917,8 @@ pub fn simplify(options: &relax_session::Options, f: &mut Func, ro: Option<RoRea
         let mut edits = Vec::new();
         // memmoves of a known small size, expanded after the walk: (block, index, size)
         let mut moves: Vec<(usize, usize, u32)> = Vec::new();
+        // memsets of a known small size, expanded after the walk: (block, index, size, const_byte)
+        let mut sets: Vec<(usize, usize, u32, Option<u8>)> = Vec::new();
         let a = |v: VReg| VReg(alias[v.0 as usize]);
         for bi in 0..f.blocks.len() {
             if !reach[bi] {
@@ -2399,13 +2401,31 @@ pub fn simplify(options: &relax_session::Options, f: &mut Func, ro: Option<RoRea
                         }
                     }
                 }
-                // memmove of a known small size: loads, then stores (overlap-safe; not a
-                // `Copy`, which is a memcpy to the passes and the backends)
+                // memmove / memset of a known small size:
+                // - memmove: loads, then stores (overlap-safe; not a `Copy`, which is a memcpy to
+                //   the passes and the backends)
+                // - memset: nop for 0 bytes, or non-overlapping 8/4/2/1-byte stores (SROA-friendly)
                 if let Inst::Call(Callee::Host(m), args, rets) = &new {
-                    if rets.is_empty() && args.len() == 3 && Some(*m) == mem_fns().map(|m| m.1) {
-                        if let Some(K::I(n)) = kn[args[2].0 as usize] {
-                            if (0..=INLINE_COPY_MAX).contains(&n) {
-                                moves.push((bi, ii, n as u32));
+                    if rets.is_empty() && args.len() == 3 {
+                        if let Some((_, memmove, memset)) = mem_fns() {
+                            if *m == memmove {
+                                if let Some(K::I(n)) = kn[args[2].0 as usize] {
+                                    if (0..=INLINE_COPY_MAX).contains(&n) {
+                                        moves.push((bi, ii, n as u32));
+                                    }
+                                }
+                            } else if *m == memset {
+                                if let Some(K::I(n)) = kn[args[2].0 as usize] {
+                                    if (0..=INLINE_COPY_MAX).contains(&n) {
+                                        let cb = match kn[args[1].0 as usize] {
+                                            Some(K::I(b)) => Some((b & 0xff) as u8),
+                                            _ => None,
+                                        };
+                                        if n == 0 || cb.is_some() || f.vregs[args[1].0 as usize] == Cls::I {
+                                            sets.push((bi, ii, n as u32, cb));
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -2433,7 +2453,7 @@ pub fn simplify(options: &relax_session::Options, f: &mut Func, ro: Option<RoRea
                 _ => {}
             }
         }
-        changed |= !moves.is_empty();
+        changed |= !moves.is_empty() || !sets.is_empty();
         for &(bi, ii, n) in moves.iter().rev() {
             let Inst::Call(_, ref args, _) = f.blocks[bi].insts[ii] else { unreachable!() };
             let (d, s2) = (args[0], args[1]);
@@ -2456,6 +2476,13 @@ pub fn simplify(options: &relax_session::Options, f: &mut Func, ro: Option<RoRea
             let ts: Vec<VReg> = parts.iter().map(|_| f.vreg(Cls::I)).collect();
             let mut seq: Vec<Inst> = parts.iter().zip(&ts).map(|(&(w, o), &t)| Inst::Load(Mem::Int(w, false), t, s2, o)).collect();
             seq.extend(parts.iter().zip(&ts).map(|(&(w, o), &t)| Inst::Store(Mem::Int(w, false), d, o, t)));
+            let p = f.blocks[bi].pos[ii];
+            edits.push(FoldEdit { block: bi, at: ii, remove: 1, insts: seq, pos: p });
+        }
+        for &(bi, ii, n, cb) in sets.iter().rev() {
+            let Inst::Call(_, ref args, _) = f.blocks[bi].insts[ii] else { unreachable!() };
+            let (d, b) = (args[0], args[1]);
+            let seq = expand_memset(f, d, b, cb, n);
             let p = f.blocks[bi].pos[ii];
             edits.push(FoldEdit { block: bi, at: ii, remove: 1, insts: seq, pos: p });
         }
@@ -3405,13 +3432,75 @@ pub fn no_noalias(options: &relax_session::Options) -> bool {
     options.no_noalias
 }
 
-/// Largest constant-size memcpy turned into an inline `Copy`.
+/// Largest constant-size memcpy / memmove / memset turned into inline ops.
 pub const INLINE_COPY_MAX: i64 = 64;
 
-pub static MEM_FNS: std::sync::OnceLock<(Sym, Sym)> = std::sync::OnceLock::new();
+pub static MEM_FNS: std::sync::OnceLock<(Sym, Sym, Sym)> = std::sync::OnceLock::new();
 
-pub fn mem_fns() -> Option<(Sym, Sym)> {
+pub fn mem_fns() -> Option<(Sym, Sym, Sym)> {
     MEM_FNS.get().copied()
+}
+
+/// Whether a call to a registered host memory function (`memcpy`, `memmove`, `memset`) neither
+/// captures nor returns its `k`-th pointer argument (requires `rets.is_empty()` because the C ABI
+/// returns `dst`).
+pub fn mem_fn_nocapture(c: &Callee, rets: &[VReg], k: usize) -> bool {
+    if !rets.is_empty() {
+        return false;
+    }
+    let Callee::Host(sym) = *c else { return false };
+    let Some((memcpy, memmove, memset)) = mem_fns() else { return false };
+    ((sym == memcpy || sym == memmove) && k < 2) || (sym == memset && k == 0)
+}
+
+/// Expand a small constant-size `memset(dst, byte_vreg, n)` (`0..=INLINE_COPY_MAX`) into zero
+/// instructions (`n == 0`) or non-overlapping 8/4/2/1-byte stores. Non-overlapping stores keep
+/// stack-slot destinations promotable by SROA.
+fn expand_memset(f: &mut Func, dst: VReg, byte_vreg: VReg, const_byte: Option<u8>, n: u32) -> Vec<Inst> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut seq = Vec::new();
+    let val = match const_byte {
+        Some(b) => {
+            let pat = if n >= 8 {
+                u64::from_ne_bytes([b; 8]) as i64
+            } else if n >= 4 {
+                u32::from_ne_bytes([b; 4]) as i64
+            } else if n >= 2 {
+                u16::from_ne_bytes([b; 2]) as i64
+            } else {
+                b as i64
+            };
+            let w = f.vreg(Cls::I);
+            seq.push(Inst::Iconst(w, pat));
+            w
+        }
+        None if n == 1 => byte_vreg,
+        None => {
+            let b8 = f.vreg(Cls::I);
+            seq.push(Inst::IBinI(IOp::And, U64, b8, byte_vreg, 0xff));
+            let mul = if n >= 8 {
+                0x0101_0101_0101_0101i64
+            } else if n >= 4 {
+                0x0101_0101i64
+            } else {
+                0x0101i64
+            };
+            let w = f.vreg(Cls::I);
+            seq.push(Inst::IBinI(IOp::Mul, U64, w, b8, mul));
+            w
+        }
+    };
+    let mut off = 0u32;
+    for width in [8u8, 4, 2, 1] {
+        let wb = u32::from(width);
+        while off + wb <= n {
+            seq.push(Inst::Store(Mem::Int(width, false), dst, off as i32, val));
+            off += wb;
+        }
+    }
+    seq
 }
 
 /// Most instructions a branch block may have to be copied into a predecessor by `thread_known`.
@@ -7775,15 +7864,21 @@ fn private_slot_pointers(f: &Func) -> Vec<Option<u32>> {
                 }
             });
             // the one operand each form may take as a slot pointer; every other use leaks it
-            let allowed = match *i {
-                Inst::Mov(_, a) => Some(a),
-                Inst::IBinI(IOp::Add | IOp::Sub, t, _, a, _) if t.bits == 64 => Some(a),
-                Inst::IBin(IOp::Add, t, _, a, b) if t.bits == 64 && (of[a.0 as usize].is_none() || of[b.0 as usize].is_none()) => Some(if of[a.0 as usize].is_some() { a } else { b }),
-                Inst::IBin(IOp::Sub, t, _, a, b) if t.bits == 64 && of[b.0 as usize].is_none() => Some(a),
-                Inst::Load(_, _, base, _) => Some(base),
-                Inst::Store(_, base, _, v) if base != v => Some(base),
-                Inst::LoadX(_, _, base, idx, ..) if base != idx => Some(base),
-                Inst::StoreX(_, base, idx, _, _, v) if base != idx && base != v => Some(base),
+            let allowed = match i {
+                Inst::Mov(_, a) => Some(*a),
+                Inst::IBinI(IOp::Add | IOp::Sub, t, _, a, _) if t.bits == 64 => Some(*a),
+                Inst::IBin(IOp::Add, t, _, a, b) if t.bits == 64 && (of[a.0 as usize].is_none() || of[b.0 as usize].is_none()) => Some(if of[a.0 as usize].is_some() { *a } else { *b }),
+                Inst::IBin(IOp::Sub, t, _, a, b) if t.bits == 64 && of[b.0 as usize].is_none() => Some(*a),
+                Inst::Load(_, _, base, _) => Some(*base),
+                Inst::Store(_, base, _, v) if base != v => Some(*base),
+                Inst::LoadX(_, _, base, idx, ..) if base != idx => Some(*base),
+                Inst::StoreX(_, base, idx, _, _, v) if base != idx && base != v => Some(*base),
+                // memset(slot, b, n) writes to the slot without escaping its address
+                Inst::Call(Callee::Host(m), args, rets)
+                    if rets.is_empty() && args.len() == 3 && mem_fns().is_some_and(|mf| *m == mf.2) && args[0] != args[1] && args[0] != args[2] =>
+                {
+                    Some(args[0])
+                }
                 _ => None,
             };
             for_uses(i, |u| {
@@ -7824,9 +7919,14 @@ const SLOT_STORES: usize = 64;
 fn slot_stores_through(of: &[Option<u32>], at: (usize, usize), i: &Inst, known: &mut Vec<SlotStore>, record: bool) {
     // a redefined base names another address
     for_defs(i, |d| known.retain(|k| k.base != d));
-    let write = match *i {
-        Inst::Store(m, base, off, _) => Some((base, Some((off as i64, mem_size(m) as i64)))),
-        Inst::StoreX(_, base, ..) => Some((base, None)),
+    let write = match i {
+        Inst::Store(m, base, off, _) => Some((*base, Some((*off as i64, mem_size(*m) as i64)))),
+        Inst::StoreX(_, base, ..) => Some((*base, None)),
+        Inst::Call(Callee::Host(m), args, rets)
+            if rets.is_empty() && args.len() == 3 && mem_fns().is_some_and(|mf| *m == mf.2) =>
+        {
+            Some((args[0], None))
+        }
         // (every other writer of memory takes no private slot pointer: it would have leaked it)
         _ => None,
     };
@@ -8009,11 +8109,17 @@ fn local_cse_with_dom(options: &relax_session::Options, f: &mut Func, dom: Optio
     }
     // store forwarding / load invalidation needs pointer roots only when both occur
     let (mut has_load, mut has_store) = (false, false);
+    let mf = mem_fns();
     for b in &f.blocks {
         for i in &b.insts {
             match i {
                 Inst::Load(..) => has_load = true,
                 Inst::Store(..) => has_store = true,
+                Inst::Call(Callee::Host(m), args, rets)
+                    if rets.is_empty() && args.len() == 3 && mf.is_some_and(|(mc, mm, ms)| *m == mc || *m == mm || *m == ms) =>
+                {
+                    has_store = true;
+                }
                 _ => {}
             }
             for_defs(i, |d| ndef[d.0 as usize] += 1);
@@ -8166,6 +8272,8 @@ fn local_cse_with_dom(options: &relax_session::Options, f: &mut Func, dom: Optio
     let mut st = ScopedCse::new(nv);
     let mut work = vec![CseWork::Enter(0, None, u32::MAX)];
     let mut ops: Vec<VReg> = Vec::new();
+    // Deferred path-fact memset expansions: (block, index, size, const_byte)
+    let mut memset_edits: Vec<(usize, usize, u32, Option<u8>)> = Vec::new();
     // Reachability cache shared across all join blocks in the function (bitsets, never rebuilt per join).
     let rwords = (n + 63) / 64;
     let reaches_memo: std::cell::RefCell<FxHashMap<u32, Vec<u64>>> = Default::default();
@@ -8297,12 +8405,25 @@ fn local_cse_with_dom(options: &relax_session::Options, f: &mut Func, dom: Optio
             // Use the path fact here: global folding cannot assign one constant to
             // the length vreg on both the success and the panic paths.
             if let Inst::Call(Callee::Host(a), args, rets) = &b.insts[k] {
-                if rets.is_empty() && args.len() == 3 && Some(*a) == mem_fns().map(|m| m.0) {
-                    if let Some(n) = fx.fact[args[2].0 as usize] {
-                        if (0..=INLINE_COPY_MAX).contains(&n) {
-                            b.insts[k] = Inst::Copy(args[0], args[1], n as u32);
-                            changed = true;
-                            uses_defs(&b.insts[k], &mut uses, &mut defs);
+                if rets.is_empty() && args.len() == 3 {
+                    if let Some((memcpy, _, memset)) = mem_fns() {
+                        if *a == memcpy {
+                            if let Some(n) = fx.fact[args[2].0 as usize] {
+                                if (0..=INLINE_COPY_MAX).contains(&n) {
+                                    b.insts[k] = Inst::Copy(args[0], args[1], n as u32);
+                                    changed = true;
+                                    uses_defs(&b.insts[k], &mut uses, &mut defs);
+                                }
+                            }
+                        } else if *a == memset {
+                            if let Some(n) = fx.fact[args[2].0 as usize] {
+                                if (0..=INLINE_COPY_MAX).contains(&n) {
+                                    let cb = fx.fact[args[1].0 as usize].map(|v| (v & 0xff) as u8);
+                                    if n == 0 || cb.is_some() || f.vregs[args[1].0 as usize] == Cls::I {
+                                        memset_edits.push((bi, k, n as u32, cb));
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -8386,6 +8507,15 @@ fn local_cse_with_dom(options: &relax_session::Options, f: &mut Func, dom: Optio
             match &b.insts[k] {
                 // a readonly callee writes no memory and runs no atomic access: the loads stand
                 Inst::Call(Callee::Fn(_), ..) if call_sum.is_some_and(|x| x.1.is_readonly()) => {}
+                // host memcpy / memmove / memset only writes through args[0]
+                Inst::Call(Callee::Host(m), args, rets)
+                    if rets.is_empty() && args.len() == 3 && mem_fns().is_some_and(|(mc, mm, ms)| *m == mc || *m == mm || *m == ms) =>
+                {
+                    let dst = args[0];
+                    if st.live_loads > 0 {
+                        st.retain_avail(|e| !e.is_load || !may_alias(e.ops[0], dst));
+                    }
+                }
                 Inst::Call(..) | Inst::Copy(..) | Inst::AtomicLoad(..) | Inst::AtomicStore(..) | Inst::AtomicRmw(..) | Inst::AtomicCas(..) | Inst::Fence(..) | Inst::FpEnv(..) | Inst::Cpuid(..) | Inst::Xgetbv(..) | Inst::VStore(..) => {
                     if st.live_loads > 0 { st.retain_avail(|e| !e.is_load); }
                 }
@@ -8502,6 +8632,19 @@ fn local_cse_with_dom(options: &relax_session::Options, f: &mut Func, dom: Optio
                 None
             };
             work.push(CseWork::Enter(ch, edge, bi as u32));
+        }
+    }
+    if !memset_edits.is_empty() {
+        changed = true;
+        memset_edits.sort_by_key(|e| (e.0, e.1));
+        for (bi, ii, n, cb) in memset_edits.into_iter().rev() {
+            let Inst::Call(_, ref args, _) = f.blocks[bi].insts[ii] else { unreachable!() };
+            let (d, b) = (args[0], args[1]);
+            let seq = expand_memset(f, d, b, cb, n);
+            let p = f.blocks[bi].pos[ii];
+            let len = seq.len();
+            f.blocks[bi].insts.splice(ii..ii + 1, seq);
+            f.blocks[bi].pos.splice(ii..ii + 1, std::iter::repeat(p).take(len));
         }
     }
     intersect_nonnull(f, &shared);
@@ -8935,9 +9078,9 @@ pub fn sroa_inner(f: &mut Func, mut stats: Option<&mut SroaStats>, tile: bool) -
     let guard_nocap = |bi: usize, k: usize, sl: u32| -> bool {
         f.guard_call(bi, k)
             && match &f.blocks[bi].insts[k] {
-                Inst::Call(c, args, _) => args.iter().enumerate().all(|(j, a)| {
+                Inst::Call(c, args, rets) => args.iter().enumerate().all(|(j, a)| {
                     let sret = j == 0 && matches!(c, Callee::Fn(id) | Callee::CFn(id, _) if f.sret_callees.contains(id));
-                    at(*a).0 != sl || (at(*a).1 == 0 && (sret || sroa_nocapture(c, j)))
+                    at(*a).0 != sl || (at(*a).1 == 0 && (sret || sroa_nocapture(c, j) || mem_fn_nocapture(c, rets, j)))
                 }),
                 _ => false,
             }
@@ -9467,7 +9610,7 @@ pub fn sroa_inner(f: &mut Func, mut stats: Option<&mut SroaStats>, tile: bool) -
                 let nocap = guard_nocap(bi, k, sl as u32)
                     || depth[bi] < acc_depth[sl]
                         && match &f.blocks[bi].insts[k] {
-                            Inst::Call(c, args, _) => args.iter().enumerate().all(|(j, a)| at(*a).0 != sl as u32 || (at(*a).1 == 0 && sroa_nocapture(c, j))),
+                            Inst::Call(c, args, rets) => args.iter().enumerate().all(|(j, a)| at(*a).0 != sl as u32 || (at(*a).1 == 0 && (sroa_nocapture(c, j) || mem_fn_nocapture(c, rets, j)))),
                             _ => false,
                         };
                 if nocap {
@@ -10438,7 +10581,16 @@ pub fn licm(options: &relax_session::Options, f: &mut Func) -> bool {
     // (of the call at `blocks[bi].insts[ii]`, `site_summary`: a guarded copy's slow call runs
     // the body a live patch put in the slot, which may keep what the summarised one did not)
     let sum_nocapture = |f: &Func, bi: usize, ii: usize, k: usize| ips && site_summary(f, bi, ii).arg_nocapture(k);
-    let keeps_none = |f: &Func, bi: usize, ii: usize, c: &Callee, k: usize| sroa_nocapture(c, k) || facts.iter().any(|x| x.0 == *c && x.1 as usize == k && !x.2) || sum_nocapture(f, bi, ii, k);
+    let keeps_none = |f: &Func, bi: usize, ii: usize, c: &Callee, k: usize| {
+        let rets = match &f.blocks[bi].insts[ii] {
+            Inst::Call(_, _, r) => r.as_slice(),
+            _ => &[],
+        };
+        sroa_nocapture(c, k)
+            || mem_fn_nocapture(c, rets, k)
+            || facts.iter().any(|x| x.0 == *c && x.1 as usize == k && !x.2)
+            || sum_nocapture(f, bi, ii, k)
+    };
     // a param handed to a call anywhere in the function may be kept by it (then reached later through a
     // loaded pointer, which the roots take as not derived from the param): captured for the hoist,
     // unless the callee provably keeps no pointer it gets there (`f1.decode(&mut r,
@@ -12950,6 +13102,354 @@ mod tests {
         // the no-count estimate gives the panic block next to nothing
         let s = crate::profile::structural_for_test(&f);
         assert!(s[4] < s[3] * 1e-2, "{s:?}");
+    }
+
+    fn ensure_test_mem_fns() -> (Sym, Sym, Sym) {
+        *MEM_FNS.get_or_init(|| (Sym::new(u32::MAX - 2), Sym::new(u32::MAX - 1), Sym::new(u32::MAX - 3)))
+    }
+
+    #[test]
+    fn memset_const_size_folds_zero_nonzero_zst_and_dynamic_byte() {
+        let (_, _, memset) = ensure_test_mem_fns();
+        let o = opts(&[]);
+        let calls = |f: &Func| f.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i, Inst::Call(..))).count();
+        let stores = |f: &Func| -> Vec<(u8, i32)> {
+            f.blocks.iter().flat_map(|b| &b.insts).filter_map(|i| match *i {
+                Inst::Store(Mem::Int(w, false), _, off, _) => Some((w, off)),
+                _ => None,
+            }).collect()
+        };
+
+        // 1. ZST / size == 0: folds to nop for both constant and dynamic fill bytes
+        for dynamic_byte in [false, true] {
+            let mut f = Func::new("memset_zero_len".into(), 0);
+            let dst = f.vreg(Cls::I);
+            let byte = f.vreg(Cls::I);
+            let len = f.vreg(Cls::I);
+            f.params = if dynamic_byte { vec![dst, byte] } else { vec![dst] };
+            f.block();
+            let mut insts = Vec::new();
+            if !dynamic_byte {
+                insts.push(Inst::Iconst(byte, 0x5a));
+            }
+            insts.push(Inst::Iconst(len, 0));
+            insts.push(Inst::Call(Callee::Host(memset), vec![dst, byte, len], Vec::new()));
+            f.blocks[0].pos = vec![0; insts.len()];
+            f.blocks[0].insts = insts;
+            f.blocks[0].term = Term::Ret(Vec::new());
+            simplify(&o, &mut f, None, true, true);
+            f.verify().unwrap();
+            assert_eq!(calls(&f), 0, "size 0 (dynamic={dynamic_byte}) should drop memset:\n{}", f.dump());
+            assert!(stores(&f).is_empty(), "size 0 should emit no stores:\n{}", f.dump());
+        }
+
+        // 2. Zero fill (16 bytes) -> two 8-byte stores of 0
+        {
+            let mut f = Func::new("memset_zero_16".into(), 0);
+            let (dst, byte, len) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+            f.params = vec![dst];
+            f.block();
+            f.blocks[0].insts = vec![
+                Inst::Iconst(byte, 0),
+                Inst::Iconst(len, 16),
+                Inst::Call(Callee::Host(memset), vec![dst, byte, len], Vec::new()),
+            ];
+            f.blocks[0].pos = vec![0; 3];
+            f.blocks[0].term = Term::Ret(Vec::new());
+            simplify(&o, &mut f, None, true, true);
+            f.verify().unwrap();
+            assert_eq!(calls(&f), 0);
+            assert_eq!(stores(&f), vec![(8, 0), (8, 8)]);
+            let store_val = f.blocks[0].insts.iter().find_map(|i| match *i {
+                Inst::Store(_, _, 0, v) => Some(v),
+                _ => None,
+            }).unwrap();
+            assert!(f.blocks[0].insts.iter().any(|i| matches!(*i, Inst::Iconst(d, 0) if d == store_val)));
+        }
+
+        // 3. Non-zero constant byte fills (various sizes up to INLINE_COPY_MAX)
+        for (n, b, expected_stores, expected_pat) in [
+            (1i64, 0xabi64, vec![(1u8, 0i32)], 0xabi64),
+            (3, 0x5a, vec![(2, 0), (1, 2)], 0x5a5a),
+            (7, -1, vec![(4, 0), (2, 4), (1, 6)], 0xffff_ffff),
+            (15, 0x5a, vec![(8, 0), (4, 8), (2, 12), (1, 14)], 0x5a5a_5a5a_5a5a_5a5au64 as i64),
+            (64, 0x33, (0..8).map(|k| (8, k * 8)).collect(), 0x3333_3333_3333_3333u64 as i64),
+        ] {
+            let mut f = Func::new(format!("memset_{n}"), 0);
+            let (dst, byte, len) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+            f.params = vec![dst];
+            f.block();
+            f.blocks[0].insts = vec![
+                Inst::Iconst(byte, b),
+                Inst::Iconst(len, n),
+                Inst::Call(Callee::Host(memset), vec![dst, byte, len], Vec::new()),
+            ];
+            f.blocks[0].pos = vec![0; 3];
+            f.blocks[0].term = Term::Ret(Vec::new());
+            simplify(&o, &mut f, None, true, true);
+            f.verify().unwrap();
+            assert_eq!(calls(&f), 0, "size {n} should fold:\n{}", f.dump());
+            assert_eq!(stores(&f), expected_stores, "size {n} stores:\n{}", f.dump());
+            let store_val = f.blocks[0].insts.iter().find_map(|i| match *i {
+                Inst::Store(_, _, 0, v) => Some(v),
+                _ => None,
+            }).unwrap();
+            assert!(
+                f.blocks[0].insts.iter().any(|i| matches!(*i, Inst::Iconst(d, k) if d == store_val && k == expected_pat)),
+                "size {n} expected pat {expected_pat:#x}:\n{}",
+                f.dump()
+            );
+        }
+
+        // 4. Sizes above INLINE_COPY_MAX or negative (huge unsigned) stay as memset calls
+        for n in [INLINE_COPY_MAX + 1, -1] {
+            let mut f = Func::new("memset_large".into(), 0);
+            let (dst, byte, len) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+            f.params = vec![dst];
+            f.block();
+            f.blocks[0].insts = vec![
+                Inst::Iconst(byte, 0),
+                Inst::Iconst(len, n),
+                Inst::Call(Callee::Host(memset), vec![dst, byte, len], Vec::new()),
+            ];
+            f.blocks[0].pos = vec![0; 3];
+            f.blocks[0].term = Term::Ret(Vec::new());
+            simplify(&o, &mut f, None, true, true);
+            f.verify().unwrap();
+            assert_eq!(calls(&f), 1, "size {n} must not fold:\n{}", f.dump());
+        }
+
+        // 5. Dynamic fill byte with small constant size folds inline
+        {
+            let mut f = Func::new("memset_dyn_12".into(), 0);
+            let (dst, byte, len) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+            f.params = vec![dst, byte];
+            f.block();
+            f.blocks[0].insts = vec![
+                Inst::Iconst(len, 12),
+                Inst::Call(Callee::Host(memset), vec![dst, byte, len], Vec::new()),
+            ];
+            f.blocks[0].pos = vec![0; 2];
+            f.blocks[0].term = Term::Ret(Vec::new());
+            simplify(&o, &mut f, None, true, true);
+            f.verify().unwrap();
+            assert_eq!(calls(&f), 0);
+            assert_eq!(stores(&f), vec![(8, 0), (4, 8)]);
+        }
+
+        // 6. Path-fact constant length in local_cse_with_dom folds memset on the guarded arm
+        {
+            let mut f = Func::new("memset_path_fact".into(), 0);
+            let (dst, len, c, zero) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+            f.params = vec![dst, len];
+            for _ in 0..3 {
+                f.block();
+            }
+            f.blocks[0].insts = vec![Inst::ICmpI(Cond::Eq, false, c, len, 16)];
+            f.blocks[0].pos = vec![0];
+            f.blocks[0].term = Term::Branch(c, 1, 2);
+            f.blocks[1].insts = vec![
+                Inst::Iconst(zero, 0),
+                Inst::Call(Callee::Host(memset), vec![dst, zero, len], Vec::new()),
+            ];
+            f.blocks[1].pos = vec![0; 2];
+            f.blocks[1].term = Term::Ret(Vec::new());
+            f.blocks[2].term = Term::Ret(Vec::new());
+            simplify(&o, &mut f, None, true, true);
+            f.verify().unwrap();
+            assert_eq!(calls(&f), 0, "path-fact memset should fold:\n{}", f.dump());
+            assert_eq!(stores(&f), vec![(8, 0), (8, 8)]);
+        }
+    }
+
+    #[test]
+    fn memset_non_escaping_slot_sroa_licm_cse_and_diamond() {
+        let (_, _, memset) = ensure_test_mem_fns();
+        let o = opts(&[]);
+
+        // 1. Small constant-size memset on a stack slot -> simplify + SROA eliminates slot completely
+        for (byte_val, expected) in [(0i64, 0i64), (0xab, 0xabab_abab_abab_ababu64 as i64)] {
+            let mut f = Func::new("memset_sroa_small".into(), 0);
+            let sl = f.slot(16, 8);
+            let (p, b, len, x, y, sum) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+            f.rets = vec![Cls::I];
+            f.block();
+            f.blocks[0].insts = vec![
+                Inst::SlotAddr(p, sl),
+                Inst::Iconst(b, byte_val),
+                Inst::Iconst(len, 16),
+                Inst::Call(Callee::Host(memset), vec![p, b, len], Vec::new()),
+                Inst::Load(Mem::Int(8, false), x, p, 0),
+                Inst::Load(Mem::Int(8, false), y, p, 8),
+                Inst::IBin(IOp::Xor, U64, sum, x, y),
+            ];
+            f.blocks[0].pos = vec![0; 7];
+            f.blocks[0].term = Term::Ret(vec![x]);
+            simplify(&o, &mut f, None, true, true);
+            assert!(sroa(&mut f), "SROA should promote folded memset slot:\n{}", f.dump());
+            simplify(&o, &mut f, None, true, true);
+            f.verify().unwrap();
+            assert!(!f.blocks[0].insts.iter().any(|i| matches!(i, Inst::Call(..) | Inst::Load(..) | Inst::Store(..))), "{}", f.dump());
+            let Term::Ret(ref rv) = f.blocks[0].term else { panic!("expected Ret:\n{}", f.dump()) };
+            assert!(
+                f.blocks[0].insts.iter().any(|i| matches!(*i, Inst::Iconst(d, k) if d == rv[0] && k == expected)),
+                "expected folded constant {expected:#x}:\n{}",
+                f.dump()
+            );
+            let _ = sum;
+        }
+
+        // 2. Large/dynamic memset before a loop -> SROA treats memset as nocapture reload site
+        {
+            let mut f = Func::new("memset_sroa_loop".into(), 0);
+            let sl = f.slot(128, 8);
+            let (n, zero, p, i, c, v, v2, i2, res) = (
+                f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I),
+                f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I),
+            );
+            f.params = vec![n];
+            f.rets = vec![Cls::I];
+            for _ in 0..4 {
+                f.block();
+            }
+            f.blocks[0].insts = vec![
+                Inst::SlotAddr(p, sl),
+                Inst::Iconst(zero, 0),
+                Inst::Call(Callee::Host(memset), vec![p, zero, n], Vec::new()),
+                Inst::Iconst(i, 0),
+            ];
+            f.blocks[0].term = Term::Jump(1);
+            f.blocks[1].insts = vec![Inst::ICmpI(Cond::Lt, false, c, i, 10)];
+            f.blocks[1].term = Term::Branch(c, 2, 3);
+            f.blocks[2].insts = vec![
+                Inst::Load(Mem::Int(8, false), v, p, 0),
+                Inst::IBinI(IOp::Add, U64, v2, v, 1),
+                Inst::Store(Mem::Int(8, false), p, 0, v2),
+                Inst::IBinI(IOp::Add, U64, i2, i, 1),
+                Inst::Mov(i, i2),
+            ];
+            f.blocks[2].term = Term::Jump(1);
+            f.blocks[3].insts = vec![Inst::Load(Mem::Int(8, false), res, p, 0)];
+            f.blocks[3].term = Term::Ret(vec![res]);
+            for b in &mut f.blocks {
+                b.pos = vec![0; b.insts.len()];
+            }
+            f.verify().unwrap();
+            assert!(sroa(&mut f), "SROA should promote loop slot initialized by nocapture memset:\n{}", f.dump());
+            f.verify().unwrap();
+            assert!(
+                !f.blocks[2].insts.iter().any(|i| matches!(i, Inst::Load(..) | Inst::Store(..))),
+                "loop body should have no memory ops after SROA:\n{}",
+                f.dump()
+            );
+        }
+
+        // 3. LICM hoists invariant load from a slot initialized by memset before the loop
+        {
+            let mut f = Func::new("memset_licm_slot".into(), 0);
+            let sl = f.slot(128, 8);
+            let (n, zero, p, i, acc, c, v) = (
+                f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I),
+                f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I),
+            );
+            f.params = vec![n];
+            f.rets = vec![Cls::I];
+            for _ in 0..4 {
+                f.block();
+            }
+            f.blocks[0].insts = vec![
+                Inst::SlotAddr(p, sl),
+                Inst::Iconst(zero, 0),
+                Inst::Call(Callee::Host(memset), vec![p, zero, n], Vec::new()),
+                Inst::Iconst(i, 0),
+                Inst::Iconst(acc, 0),
+            ];
+            f.blocks[0].term = Term::Jump(1);
+            f.blocks[1].insts = vec![
+                Inst::Load(Mem::Int(8, false), v, p, 0),
+                Inst::Call(Callee::Fn(99), Vec::new(), Vec::new()),
+                Inst::IBin(IOp::Add, U64, acc, acc, v),
+                Inst::IBinI(IOp::Add, U64, i, i, 1),
+                Inst::ICmpI(Cond::Lt, false, c, i, 10),
+            ];
+            f.blocks[1].term = Term::Branch(c, 1, 2);
+            f.blocks[2].term = Term::Ret(vec![acc]);
+            f.blocks[3].term = Term::Unreachable;
+            for b in &mut f.blocks {
+                b.pos = vec![0; b.insts.len()];
+            }
+            f.verify().unwrap();
+            assert!(licm(&o, &mut f), "LICM should hoist invariant load from memset-initialized slot:\n{}", f.dump());
+            f.verify().unwrap();
+            assert!(!f.blocks[1].insts.iter().any(|i| matches!(i, Inst::Load(..))), "load should be hoisted out of loop:\n{}", f.dump());
+        }
+
+        // 4. local_cse_with_dom preserves loads of slot1 across memset(slot0) and invalidates loads of slot0
+        for same_slot in [false, true] {
+            let mut f = Func::new("memset_cse_alias".into(), 0);
+            let s0 = f.slot(128, 8);
+            let s1 = f.slot(128, 8);
+            let (p0, p1, z, len, a, b, out) = (
+                f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I),
+                f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I),
+            );
+            f.rets = vec![Cls::I];
+            f.block();
+            let lp = if same_slot { p0 } else { p1 };
+            f.blocks[0].insts = vec![
+                Inst::SlotAddr(p0, s0),
+                Inst::SlotAddr(p1, s1),
+                Inst::Iconst(z, 0),
+                Inst::Iconst(len, 128),
+                Inst::Load(Mem::Int(8, false), a, lp, 0),
+                Inst::Call(Callee::Host(memset), vec![p0, z, len], Vec::new()),
+                Inst::Load(Mem::Int(8, false), b, lp, 0),
+                Inst::IBin(IOp::Add, U64, out, a, b),
+            ];
+            f.blocks[0].pos = vec![0; 8];
+            f.blocks[0].term = Term::Ret(vec![out]);
+            local_cse(&o, &mut f);
+            f.verify().unwrap();
+            let nloads = f.blocks[0].insts.iter().filter(|i| matches!(i, Inst::Load(..))).count();
+            assert_eq!(nloads, if same_slot { 2 } else { 1 }, "same_slot={same_slot}:\n{}", f.dump());
+        }
+
+        // 5. forward_diamond_slots: memset does not escape the slot, and a memset in an arm kills head stores
+        for memset_in_arm in [false, true] {
+            let mut f = Func::new("memset_diamond".into(), 0);
+            let sl = f.slot(128, 8);
+            let (cond, x, p, z, len, res) = (
+                f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I),
+                f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I),
+            );
+            f.params = vec![cond, x];
+            f.rets = vec![Cls::I];
+            for _ in 0..4 {
+                f.block();
+            }
+            f.blocks[0].insts = vec![
+                Inst::SlotAddr(p, sl),
+                Inst::Iconst(z, 0),
+                Inst::Iconst(len, 128),
+                Inst::Call(Callee::Host(memset), vec![p, z, len], Vec::new()),
+                Inst::Store(Mem::Int(8, false), p, 0, x),
+            ];
+            f.blocks[0].term = Term::Branch(cond, 1, 2);
+            if memset_in_arm {
+                f.blocks[1].insts = vec![Inst::Call(Callee::Host(memset), vec![p, z, len], Vec::new())];
+            }
+            f.blocks[1].term = Term::Jump(3);
+            f.blocks[2].term = Term::Jump(3);
+            f.blocks[3].insts = vec![Inst::Load(Mem::Int(8, false), res, p, 0)];
+            f.blocks[3].term = Term::Ret(vec![res]);
+            for b in &mut f.blocks {
+                b.pos = vec![0; b.insts.len()];
+            }
+            f.verify().unwrap();
+            let forwarded = forward_diamond_slots(&mut f);
+            f.verify().unwrap();
+            assert_eq!(forwarded, !memset_in_arm, "memset_in_arm={memset_in_arm}:\n{}", f.dump());
+        }
     }
 }
 
