@@ -377,10 +377,14 @@ pub const RUSTC_VERSION: &str = "1.98.0";
 /// spawn of RUSTC the host answers in-process, tool.rs, never starts one). Returns whether it
 /// answered (`rustc_answer`); a failed answer exits with its status.
 pub fn relax_as_rustc() -> bool {
-    let args: Vec<String> = os::proc::args_bytes().iter().skip(1).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
-    if std::env::var_os("RELAX_AS_RUSTC").is_none() && !native::is_target_rustc_probe(&args) {
+    let raw: Vec<String> = os::proc::args_bytes().iter().skip(1).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+    let args: &[String] = if std::env::var_os("RELAX_AS_RUSTC").is_some() {
+        &raw
+    } else if let Some(probe) = native::target_rustc_probe_args(&raw) {
+        probe
+    } else {
         return false;
-    }
+    };
     // the script's own run (and a nested script's) is a Relax command, not a RUSTC question
     if args.first().is_some_and(|a| a == "run") {
         return false;
@@ -391,7 +395,7 @@ pub fn relax_as_rustc() -> bool {
     if args.iter().any(|a| a == "-") {
         let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut input);
     }
-    let (status, out, err) = rustc_answer(&args, &input);
+    let (status, out, err) = rustc_answer(args, &input);
     {
         use std::io::Write;
         let mut o = std::io::stdout().lock();

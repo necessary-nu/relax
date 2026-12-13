@@ -1040,6 +1040,7 @@ fn run_cargo_with(pkg: &[(String, String, String)], scripts_of: &[(usize, Vec<St
         .env("RELAX_NATIVE_BUILD_DIR", &build)
         .env("RELAX_NATIVE_LINK_ARGS", &link_dir)
         .env_remove("RELAX_AS_RUSTC")
+        .env_remove("CARGO_CFG_TARGET_ARCH")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env_remove("RUSTC_WORKSPACE_WRAPPER")
         .stdout(Stdio::piped())
@@ -1751,20 +1752,54 @@ fn is_target_out_dir(out_dir: &str, cargo_target: &std::path::Path, triple: &str
         .and_then(|p| p.components().next()).is_some_and(|c| c.as_os_str() == triple)
 }
 
+/// Cargo sets `CARGO_CFG_*` (and `OUT_DIR`) when executing a build script, and never when
+/// invoking `RUSTC_WRAPPER` to compile a crate (`run_cargo_with` clears `CARGO_CFG_TARGET_ARCH`
+/// from cargo's own environment). Build scripts such as `proc-macro2`, `serde` and `anyhow`
+/// invoke `$RUSTC_WRAPPER $RUSTC ...` for feature probes; those must run the compiler rather than
+/// being stubbed as target units.
+fn in_native_build_script() -> bool {
+    std::env::var_os("OUT_DIR").is_some() && std::env::var_os("CARGO_CFG_TARGET_ARCH").is_some()
+}
+
+fn target_rustc_probe_args_with<'a>(
+    args: &'a [String],
+    has_native_rustc: bool,
+    rustc: Option<&str>,
+    in_build_script: bool,
+    out_dir: Option<&str>,
+    build_dir: Option<&std::path::Path>,
+    triple: Option<&str>,
+) -> Option<&'a [String]> {
+    if !has_native_rustc {
+        return None;
+    }
+    let first = args.first()?;
+    let wrapped = rustc.is_some_and(|r| first == r);
+    if wrapped && !in_build_script {
+        return None;
+    }
+    let (Some(out), Some(target), Some(triple)) = (out_dir, build_dir, triple) else { return None };
+    is_target_out_dir(out, target, triple).then(|| if wrapped { &args[1..] } else { args })
+}
+
 /// Native execution does not change the compiler consuming a target script's output.
-/// Cargo calls `<wrapper> <RUSTC> ...`; a script calls `<RUSTC> ...` directly.
-/// An explicit target keeps Cargo's host and target script directories separate,
-/// including packages used on both sides with identical features.
-pub fn is_target_rustc_probe(args: &[String]) -> bool {
-    if std::env::var_os("RELAX_NATIVE_RUSTC").is_none() {
-        return false;
-    }
-    let Some(first) = args.first() else { return false };
-    if std::env::var("RUSTC").is_ok_and(|rustc| first == &rustc) {
-        return false;
-    }
-    let (Ok(out), Some(target), Ok(triple)) = (std::env::var("OUT_DIR"), std::env::var_os("RELAX_NATIVE_BUILD_DIR"), std::env::var("RELAX_NATIVE_TARGET")) else { return false };
-    is_target_out_dir(&out, std::path::Path::new(&target), &triple)
+/// Cargo calls `<wrapper> <RUSTC> ...`; a script calls `<RUSTC> ...` directly or
+/// `<RUSTC_WRAPPER> <RUSTC> ...` (proc-macro2, serde, anyhow).
+/// Returns the rustc argument slice when this invocation is a target build script's probe.
+pub fn target_rustc_probe_args<'a>(args: &'a [String]) -> Option<&'a [String]> {
+    let rustc = std::env::var("RUSTC").ok();
+    let out = std::env::var("OUT_DIR").ok();
+    let build = std::env::var_os("RELAX_NATIVE_BUILD_DIR");
+    let triple = std::env::var("RELAX_NATIVE_TARGET").ok();
+    target_rustc_probe_args_with(
+        args,
+        std::env::var_os("RELAX_NATIVE_RUSTC").is_some(),
+        rustc.as_deref(),
+        in_native_build_script(),
+        out.as_deref(),
+        build.as_deref().map(std::path::Path::new),
+        triple.as_deref(),
+    )
 }
 
 /// This executable as cargo's `RUSTC_WRAPPER` (`RELAX_NATIVE_SCRIPTS` set) or as a stubbed
@@ -1786,11 +1821,12 @@ pub fn wrapper() -> Option<i32> {
     }
     let native_rustc = std::env::var_os("RELAX_NATIVE_RUSTC");
     let direct = native_rustc.is_some() && std::env::var_os("RUSTC").is_some_and(|rustc| os_args[1] != rustc);
+    let script_probe = native_rustc.is_some() && in_native_build_script();
     let rustc = native_rustc.unwrap_or_else(|| os_args[1].clone());
     let rustc_name = rustc.to_string_lossy().into_owned();
     let from = if direct { 1 } else { 2 };
     let (rest, os_rest) = (&args[from..], &os_args[from..]);
-    if direct {
+    if direct || script_probe {
         return Some(match Command::new(&rustc).args(os_rest).status() {
             Ok(s) => s.code().unwrap_or(1),
             Err(e) => { eprintln!("relax run: native compiler probe: {}: {}", rustc_name, e); 1 }
@@ -2327,6 +2363,38 @@ fn the_native_library_links_with_the_programs_c_compiler_linker() {
     assert!(!before.is_empty() && linker_stamp(tool.to_str().unwrap()) != before, "a changed linker file changes its stamp");
     assert!(linker_stamp(dir.join("missing").to_str().unwrap()).is_empty(), "a linker with no file has an empty stamp");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(test)]
+#[test]
+fn wrapped_build_script_probes_are_distinguished_from_cargo_compiles() {
+    let build = std::path::Path::new("/tmp/native-build");
+    let triple = "x86_64-unknown-linux-gnu";
+    let target_out = "/tmp/native-build/x86_64-unknown-linux-gnu/release/build/proc-macro2-abc/out";
+    let host_out = "/tmp/native-build/release/build/proc-macro2-abc/out";
+    let wrapped = vec!["/bin/relax".into(), "--cfg=procmacro2_build_probe".into(), "--target".into(), triple.into()];
+    let direct = vec!["--version".into()];
+
+    // Target build script invoking `$RUSTC_WRAPPER $RUSTC ...` -> recognized as target probe with `$RUSTC` stripped.
+    assert_eq!(
+        target_rustc_probe_args_with(&wrapped, true, Some("/bin/relax"), true, Some(target_out), Some(build), Some(triple)),
+        Some(&wrapped[1..])
+    );
+    // Target build script invoking `$RUSTC --version` directly -> recognized with args intact.
+    assert_eq!(
+        target_rustc_probe_args_with(&direct, true, Some("/bin/relax"), true, Some(target_out), Some(build), Some(triple)),
+        Some(direct.as_slice())
+    );
+    // Host build script invoking `$RUSTC_WRAPPER $RUSTC ...` -> NOT a target probe (handled by real rustc in wrapper).
+    assert_eq!(
+        target_rustc_probe_args_with(&wrapped, true, Some("/bin/relax"), true, Some(host_out), Some(build), Some(triple)),
+        None
+    );
+    // Cargo itself invoking `<wrapper> <RUSTC> ...` (not inside a build script) -> NOT a target probe.
+    assert_eq!(
+        target_rustc_probe_args_with(&wrapped, true, Some("/bin/relax"), false, Some(target_out), Some(build), Some(triple)),
+        None
+    );
 }
 
 /// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
