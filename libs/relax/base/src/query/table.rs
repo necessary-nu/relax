@@ -2,20 +2,24 @@ use super::{next_id, DepNodeIndex, Fingerprint, QueryEngine, QueryError, QueryId
 use crate::fxhash::{FxHasher, HashMap};
 use crate::CachePadded;
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 const SHARDS: usize = 32;
+/// Sentinel stored in `Slot::node` while `engine.intern` runs outside the shard write lock
+/// (`DepGraph` reserves `u32::MAX` as `NONE`, so no valid `DepNodeIndex` ever equals it).
+const NODE_PENDING: u32 = u32::MAX;
 
 /// Values dropped by `retire` and recomputed by a later `get` (a green node whose value was retired).
-pub static RETIRED_VALUES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub static RECOMPUTED_VALUES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static RETIRED_VALUES: AtomicU64 = AtomicU64::new(0);
+pub static RECOMPUTED_VALUES: AtomicU64 = AtomicU64::new(0);
 
 struct Slot<K, V> {
     key: K,
     value: Option<V>,
-    verified_at: u64,
-    // This index also addresses the engine's in-progress job slot.
-    node: DepNodeIndex,
+    verified_at: AtomicU64,
+    // This index also addresses the engine's in-progress job slot (`NODE_PENDING` while interning).
+    node: AtomicU32,
 }
 
 struct Shard<K, V> {
@@ -80,7 +84,11 @@ impl<K: Hash + Eq + Clone, V: Clone> QueryTable<K, V> {
         for shard in self.shards() {
             let shard = shard.read().unwrap_or_else(|e| e.into_inner());
             for slot in &shard.slots {
-                if let Some(value) = &slot.value { f(&slot.key, value, slot.node); }
+                if let Some(value) = &slot.value {
+                    let node = slot.node.load(Ordering::Acquire);
+                    debug_assert_ne!(node, NODE_PENDING);
+                    f(&slot.key, value, DepNodeIndex(node));
+                }
             }
         }
     }
@@ -110,7 +118,7 @@ impl<K: Hash + Eq + Clone, V: Clone> QueryTable<K, V> {
     pub fn peek(&self, engine: &QueryEngine, key: &K) -> Option<V> {
         let shard = self.shards()[Self::shard(key)].read().unwrap_or_else(|e| e.into_inner());
         let slot = &shard.slots[*shard.keys.get(key)? as usize];
-        if slot.verified_at != engine.revision() { return None; }
+        if slot.verified_at.load(Ordering::Acquire) != engine.revision() { return None; }
         slot.value.clone()
     }
 
@@ -118,6 +126,9 @@ impl<K: Hash + Eq + Clone, V: Clone> QueryTable<K, V> {
         let shard_index = Self::shard(key);
         let shard = self.shards()[shard_index].read().unwrap_or_else(|e| e.into_inner());
         let &slot = shard.keys.get(key)?;
+        if shard.slots[slot as usize].node.load(Ordering::Acquire) == NODE_PENDING {
+            return None;
+        }
         Some(QueryId { kind: self.kind, key: slot * SHARDS as u32 + shard_index as u32 })
     }
 
@@ -129,6 +140,7 @@ impl<K: Hash + Eq + Clone, V: Clone> QueryTable<K, V> {
         force: &dyn Fn(QueryId) -> Result<(), QueryError>,
     ) -> Result<V, QueryError> {
         self.bind(engine)?;
+        let rev = engine.revision();
         let shard_index = Self::shard(&key);
         let shard_lock = &self.shards()[shard_index];
         let found = {
@@ -136,52 +148,79 @@ impl<K: Hash + Eq + Clone, V: Clone> QueryTable<K, V> {
             match shard.keys.get(&key) {
                 Some(&slot_index) => {
                     let slot = &shard.slots[slot_index as usize];
-                    if slot.verified_at == engine.revision() {
+                    let node = slot.node.load(Ordering::Acquire);
+                    if node != NODE_PENDING && slot.verified_at.load(Ordering::Acquire) == rev {
                         if let Some(value) = slot.value.as_ref() {
                             let value = value.clone();
-                            engine.read_index(slot.node);
+                            drop(shard);
+                            engine.read_index(DepNodeIndex(node));
                             return Ok(value);
                         }
                     }
-                    Some((slot_index, slot.node))
+                    Some((slot_index, node))
                 }
                 None => None,
             }
         };
         let (slot_index, node) = match found {
-            Some(found) => found,
-            None => {
+            Some((slot_index, node)) if node != NODE_PENDING => (slot_index, DepNodeIndex(node)),
+            other => {
                 let fingerprint = (self.key_fingerprint)(&key);
-                let mut shard = shard_lock.write().unwrap_or_else(|e| e.into_inner());
-                match shard.keys.get(&key) {
-                    Some(&index) => (index, shard.slots[index as usize].node),
+                let (slot_index, node) = match other {
+                    Some((slot_index, _)) => (slot_index, NODE_PENDING),
                     None => {
-                        let index = u32::try_from(shard.slots.len()).expect("query key limit");
-                        let key_index =
-                            index.checked_mul(SHARDS as u32).and_then(|v| v.checked_add(shard_index as u32)).expect("query key limit");
-                        let node = engine.intern(QueryId { kind: self.kind, key: key_index }, fingerprint, false)?;
-                        shard.slots.push(Slot { key: key.clone(), value: None, verified_at: 0, node });
-                        shard.keys.insert(key.clone(), index);
-                        (index, node)
+                        let mut shard = shard_lock.write().unwrap_or_else(|e| e.into_inner());
+                        match shard.keys.get(&key) {
+                            Some(&index) => (index, shard.slots[index as usize].node.load(Ordering::Acquire)),
+                            None => {
+                                let index = u32::try_from(shard.slots.len()).expect("query key limit");
+                                let _ = index.checked_mul(SHARDS as u32).and_then(|v| v.checked_add(shard_index as u32)).expect("query key limit");
+                                shard.slots.push(Slot {
+                                    key: key.clone(),
+                                    value: None,
+                                    verified_at: AtomicU64::new(0),
+                                    node: AtomicU32::new(NODE_PENDING),
+                                });
+                                shard.keys.insert(key.clone(), index);
+                                (index, NODE_PENDING)
+                            }
+                        }
                     }
-                }
+                };
+                // Intern outside the shard write lock so slow global graph contention never
+                // blocks concurrent shard reads; `DepGraph::intern` is idempotent per QueryId.
+                let node = if node != NODE_PENDING {
+                    DepNodeIndex(node)
+                } else {
+                    let key_index = slot_index * SHARDS as u32 + shard_index as u32;
+                    let node = engine.intern(QueryId { kind: self.kind, key: key_index }, fingerprint, false)?;
+                    let shard = shard_lock.read().unwrap_or_else(|e| e.into_inner());
+                    shard.slots[slot_index as usize].node.store(node.0, Ordering::Release);
+                    node
+                };
+                (slot_index, node)
             }
         };
+        let mut computed: Option<V> = None;
         engine.with_task(
             node,
             &mut || {
                 let value = compute(key.clone())?;
                 let fingerprint = (self.value_fingerprint)(&value);
+                computed = Some(value.clone());
                 shard_lock.write().unwrap_or_else(|e| e.into_inner()).slots[slot_index as usize].value = Some(value);
                 Ok(fingerprint)
             },
             force,
         )?;
         let value = {
-            let mut shard = shard_lock.write().unwrap_or_else(|e| e.into_inner());
-            let slot = &mut shard.slots[slot_index as usize];
-            slot.verified_at = engine.revision();
-            slot.value.clone()
+            let shard = shard_lock.read().unwrap_or_else(|e| e.into_inner());
+            let slot = &shard.slots[slot_index as usize];
+            slot.verified_at.store(rev, Ordering::Release);
+            match computed {
+                Some(value) => Some(value),
+                None => slot.value.clone(),
+            }
         };
         // A retired value (`retire`) on a green node: the node's fingerprint stands, the value is
         // derived again from the same provider (its reads join the caller's, a superset).
@@ -189,7 +228,7 @@ impl<K: Hash + Eq + Clone, V: Clone> QueryTable<K, V> {
             Some(value) => value,
             None => {
                 let value = compute(key.clone())?;
-                RECOMPUTED_VALUES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                RECOMPUTED_VALUES.fetch_add(1, Ordering::Relaxed);
                 shard_lock.write().unwrap_or_else(|e| e.into_inner()).slots[slot_index as usize].value = Some(value.clone());
                 value
             }

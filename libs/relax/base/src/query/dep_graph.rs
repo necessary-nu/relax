@@ -199,9 +199,13 @@ pub(super) struct AnonIndex {
 #[inline]
 pub(super) fn anon_fingerprint(key_revision: u64, reads: &[u32]) -> (Fingerprint, u64) {
     let mut h = Sip128::new();
-    h.write(&key_revision.to_le_bytes());
-    for read in reads {
-        h.write(&read.to_le_bytes());
+    h.u64(key_revision);
+    let mut pairs = reads.chunks_exact(2);
+    for pair in &mut pairs {
+        h.u64((pair[0] as u64) | ((pair[1] as u64) << 32));
+    }
+    if let Some(&last) = pairs.remainder().first() {
+        h.u32(last);
     }
     let key = Fingerprint(h.finish128());
     (key, hash(&key))

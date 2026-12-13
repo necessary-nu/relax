@@ -8,8 +8,8 @@
 pub struct Sip128 {
     v: [u64; 4],
     tail: u64,
-    ntail: usize,
     len: u64,
+    ntail: u8,
     c: u8,
     d: u8,
 }
@@ -41,9 +41,11 @@ const K1: u64 = 0x0031_762d_656c_6261;
 /// same hash as `write` of their native-endian bytes, which is what the trait's defaults pass
 /// (so only on little-endian targets, where those are `put`'s order).
 impl std::hash::Hasher for Sip128 {
+    #[inline]
     fn write(&mut self, b: &[u8]) {
         Sip128::write(self, b);
     }
+    #[inline]
     fn finish(&self) -> u64 {
         self.finish128() as u64
     }
@@ -81,26 +83,39 @@ impl std::hash::Hasher for Sip128 {
 }
 
 impl Default for Sip128 {
+    #[inline]
     fn default() -> Self {
         Sip128::new()
     }
 }
 
 impl Sip128 {
+    #[inline]
     pub fn new() -> Sip128 {
         Sip128::new_with_rounds(K0, K1, 1, 3)
     }
 
+    #[inline]
     pub fn new_with_rounds(k0: u64, k1: u64, c: u8, d: u8) -> Sip128 {
         let v = [k0 ^ 0x736f_6d65_7073_6575, k1 ^ 0x646f_7261_6e64_6f6d ^ 0xee, k0 ^ 0x6c79_6765_6e65_7261, k1 ^ 0x7465_6462_7974_6573];
-        Sip128 { v, tail: 0, ntail: 0, len: 0, c, d }
+        Sip128 { v, tail: 0, len: 0, ntail: 0, c, d }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn c_rounds_slow(&mut self) {
+        for _ in 0..self.c {
+            round(&mut self.v);
+        }
     }
 
     #[inline(always)]
     fn word(&mut self, m: u64) {
         self.v[3] ^= m;
-        for _ in 0..self.c {
+        if self.c == 1 {
             round(&mut self.v);
+        } else {
+            self.c_rounds_slow();
         }
         self.v[0] ^= m;
     }
@@ -109,27 +124,30 @@ impl Sip128 {
     #[inline(always)]
     fn put(&mut self, x: u64, n: usize) {
         self.len = self.len.wrapping_add(n as u64);
-        let t = self.ntail;
+        let t = self.ntail as usize;
         self.tail |= x << (8 * t);
         if t + n < 8 {
-            self.ntail = t + n;
+            self.ntail = (t + n) as u8;
             return;
         }
         let m = self.tail;
         self.word(m);
         self.tail = if t == 0 { 0 } else { x >> (8 * (8 - t)) };
-        self.ntail = t + n - 8;
+        self.ntail = (t + n - 8) as u8;
     }
 
+    #[inline]
     pub fn write(&mut self, mut b: &[u8]) {
         self.len = self.len.wrapping_add(b.len() as u64);
         if self.ntail > 0 {
-            while self.ntail < 8 && !b.is_empty() {
-                self.tail |= (b[0] as u64) << (8 * self.ntail);
-                self.ntail += 1;
+            let mut t = self.ntail as usize;
+            while t < 8 && !b.is_empty() {
+                self.tail |= (b[0] as u64) << (8 * t);
+                t += 1;
                 b = &b[1..];
             }
-            if self.ntail < 8 {
+            if t < 8 {
+                self.ntail = t as u8;
                 return;
             }
             let m = self.tail;
@@ -138,35 +156,52 @@ impl Sip128 {
             self.ntail = 0;
         }
         let mut chunks = b.chunks_exact(8);
-        for ch in &mut chunks {
-            self.word(u64::from_le_bytes([ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7]]));
+        if self.c == 1 {
+            for ch in &mut chunks {
+                let m = u64::from_le_bytes(ch.try_into().unwrap());
+                self.v[3] ^= m;
+                round(&mut self.v);
+                self.v[0] ^= m;
+            }
+        } else {
+            for ch in &mut chunks {
+                self.word(u64::from_le_bytes(ch.try_into().unwrap()));
+            }
         }
-        for (i, x) in chunks.remainder().iter().enumerate() {
+        let rem = chunks.remainder();
+        for (i, x) in rem.iter().enumerate() {
             self.tail |= (*x as u64) << (8 * i);
         }
-        self.ntail = chunks.remainder().len();
+        self.ntail = rem.len() as u8;
     }
 
+    #[inline]
     pub fn u8(&mut self, x: u8) {
         self.put(x as u64, 1);
     }
+    #[inline]
     pub fn u32(&mut self, x: u32) {
         self.put(x as u64, 4);
     }
+    #[inline]
     pub fn u64(&mut self, x: u64) {
         self.put(x, 8);
     }
+    #[inline]
     pub fn u128(&mut self, x: u128) {
         self.put(x as u64, 8);
         self.put((x >> 64) as u64, 8);
     }
     /// Length-prefixed, so consecutive strings never run together.
+    #[inline]
     pub fn str(&mut self, s: &str) {
         self.u64(s.len() as u64);
         self.write(s.as_bytes());
     }
 
-    pub fn finish128(&self) -> u128 {
+    #[cold]
+    #[inline(never)]
+    fn finish128_slow(&self) -> u128 {
         let mut v = self.v;
         let b = (self.len << 56) | self.tail;
         v[3] ^= b;
@@ -186,8 +221,33 @@ impl Sip128 {
         let hi = v[0] ^ v[1] ^ v[2] ^ v[3];
         (hi as u128) << 64 | lo as u128
     }
+
+    #[inline]
+    pub fn finish128(&self) -> u128 {
+        if self.c == 1 && self.d == 3 {
+            let mut v = self.v;
+            let b = (self.len << 56) | self.tail;
+            v[3] ^= b;
+            round(&mut v);
+            v[0] ^= b;
+            v[2] ^= 0xee;
+            round(&mut v);
+            round(&mut v);
+            round(&mut v);
+            let lo = v[0] ^ v[1] ^ v[2] ^ v[3];
+            v[1] ^= 0xdd;
+            round(&mut v);
+            round(&mut v);
+            round(&mut v);
+            let hi = v[0] ^ v[1] ^ v[2] ^ v[3];
+            (hi as u128) << 64 | lo as u128
+        } else {
+            self.finish128_slow()
+        }
+    }
 }
 
+#[inline]
 pub fn hash_bytes(b: &[u8]) -> u128 {
     let mut h = Sip128::new();
     h.write(b);
