@@ -285,7 +285,16 @@ impl Cache {
                 let Some(payload) = self.image_payload(*k, pend) else { continue };
                 // which payload of the key the image's code is (a stored one's checksum is the
                 // index's, which image_payload checked it against)
-                let sum = if pend.contains_key(k) { crate::store::stored_sum(KIND_CODE, &payload) } else { let Some(s) = self.entry_sum(*k) else { continue }; s };
+                let sum = if pend.contains_key(k) {
+                    if self.mode != Mode::ReadOnly {
+                        crate::store::stored_sum_for(*k, KIND_CODE, &payload)
+                    } else {
+                        crate::store::stored_sum(KIND_CODE, &payload)
+                    }
+                } else {
+                    let Some(s) = self.entry_sum(*k) else { continue };
+                    s
+                };
                 let Some(bytes) = self.slot_bytes_known(*id) else { continue };
                 let mut cr: Vec<u32> = crates.clone();
                 // (a twin call kept counts the first failing clause: crate::jit::twin_kept_summary)

@@ -43,6 +43,7 @@
 //! opened with std's default sharing (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE on
 //! Windows), so a reader never blocks those deletes.
 
+use crate::fxhash::{HashMap as FxHashMap, HashSet as FxHashSet};
 use crate::pack::{Bytes, NewEntry};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -133,6 +134,27 @@ fn decompress(stored: &[u8]) -> Option<Vec<u8>> {
     relax_base::lz4::decompress_framed(stored, u32::MAX as usize)
 }
 
+/// Reads the leading uncompressed `u32` directly from an LZ4-framed payload's initial literal run
+/// when that run holds at least 4 bytes, avoiding a separate 4-byte prefix decode.
+fn lz4_leading_u32(stored: &[u8]) -> Option<usize> {
+    let (raw_len, block) = stored.split_first_chunk::<4>()?;
+    let total_len = u32::from_le_bytes(*raw_len) as usize;
+    if total_len == u32::MAX as usize || total_len < 4 { return None; }
+    let (&token, mut rest) = block.split_first()?;
+    let mut lit = (token >> 4) as usize;
+    if lit == 15 {
+        loop {
+            let (&extra, tail) = rest.split_first()?;
+            rest = tail;
+            lit = lit.checked_add(extra as usize)?;
+            if extra != 255 { break; }
+        }
+    }
+    if lit < 4 || lit > total_len || lit > rest.len() { return None; }
+    let head = rest.first_chunk::<4>()?;
+    Some(u32::from_le_bytes(*head) as usize)
+}
+
 fn payload(kind: u32, stored: &[u8]) -> Option<(u32, Payload<'_>)> {
     if kind & KIND_LZ4 == 0 {
         Some((kind, Payload::Mapped(stored)))
@@ -178,12 +200,26 @@ impl Sum64 {
         self.tail[..b.len()].copy_from_slice(b);
         self.used = b.len();
     }
-    fn finish(mut self) -> u64 {
+    fn finish_state(mut self) -> ([u64; 4], u64) {
         self.tail[self.used..].fill(0);
         self.block(&self.tail.clone());
-        let mut x = self.len.wrapping_mul(P);
-        for h in self.h { x = (x ^ h).wrapping_mul(P).rotate_left(31); }
+        (self.h, self.len)
+    }
+    fn finish(self) -> u64 {
+        let (h, len) = self.finish_state();
+        let mut x = len.wrapping_mul(P);
+        for h in h { x = (x ^ h).wrapping_mul(P).rotate_left(31); }
         x ^ (x >> 29)
+    }
+    fn finish128(self) -> (u64, u64) {
+        let (h, len) = self.finish_state();
+        let mut x = len.wrapping_mul(P);
+        for v in h { x = (x ^ v).wrapping_mul(P).rotate_left(31); }
+        let s0 = x ^ (x >> 29);
+        let mut y = len.wrapping_mul(Q) ^ P;
+        for v in h.into_iter().rev() { y = (y ^ v).wrapping_mul(Q).rotate_left(37); }
+        let s1 = y ^ (y >> 31);
+        (s0, s1)
     }
 }
 
@@ -192,6 +228,13 @@ pub fn sum64(b: &[u8]) -> u64 {
     let mut sum = Sum64::new();
     sum.update(b);
     sum.finish()
+}
+
+/// `(sum64(b), secondary_sum)` computed in one pass over `b`.
+fn sum128(b: &[u8]) -> (u64, u64) {
+    let mut sum = Sum64::new();
+    sum.update(b);
+    sum.finish128()
 }
 
 /// Each of the four words depends only on the same word of the preceding block.
@@ -269,9 +312,60 @@ pub const COMPRESS_MIN_BYTES: usize = 128;
 
 fn smaller_frame(raw: &[u8]) -> Option<Vec<u8>> {
     if raw.len() < COMPRESS_MIN_BYTES { return None; }
+    #[cfg(test)]
+    tests::COMPRESSIONS.with(|n| n.set(n.get() + 1));
     let frame = relax_base::lz4::compress_framed(raw);
     (frame.len() as u64 * 10 < raw.len() as u64 * 9).then_some(frame)
 }
+
+const MAX_PREPARED_BYTES: usize = 32 << 20;
+const PREPARED_ENTRY_OVERHEAD: usize = 64;
+
+enum PreparedPayload {
+    Raw,
+    Compressed { frame: Vec<u8>, frame_sum: u64 },
+}
+
+enum PreparedMatch {
+    Raw { raw_sum: u64 },
+    Compressed { frame: Vec<u8>, frame_sum: u64 },
+}
+
+struct PreparedFrame {
+    seq: u64,
+    raw_len: usize,
+    raw_sum: u64,
+    raw_sum2: u64,
+    payload: PreparedPayload,
+}
+
+impl PreparedFrame {
+    fn mem_bytes(&self) -> usize {
+        PREPARED_ENTRY_OVERHEAD + match &self.payload {
+            PreparedPayload::Raw => 0,
+            PreparedPayload::Compressed { frame, .. } => frame.capacity(),
+        }
+    }
+    fn stored_sum(&self) -> u64 {
+        match &self.payload {
+            PreparedPayload::Raw => self.raw_sum,
+            PreparedPayload::Compressed { frame_sum, .. } => *frame_sum,
+        }
+    }
+}
+
+#[derive(Default)]
+struct PreparedCache {
+    map: FxHashMap<(u128, u32), PreparedFrame>,
+    order: std::collections::VecDeque<(u64, (u128, u32))>,
+    bytes: usize,
+    next_seq: u64,
+}
+
+/// Pre-encoded frames produced by `stored_sum_for` (startup image build) and consumed once by
+/// `write_entry` so pending compressible payloads are LZ4-compressed once instead of twice.
+static PREPARED_FRAMES: relax_session::sync::Mutex<Option<PreparedCache>> = relax_session::sync::Mutex::new(None);
+static PREPARED_FRAMES_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Checksum a cache entry as it will be stored, including the frame when compression wins.
 pub(crate) fn stored_sum(kind: u32, raw: &[u8]) -> u64 {
@@ -281,10 +375,112 @@ pub(crate) fn stored_sum(kind: u32, raw: &[u8]) -> u64 {
     sum64(raw)
 }
 
+/// Like `stored_sum`, caching the compression outcome keyed by `(key, kind)` and verified
+/// against `(raw.len(), sum128(raw))` so the subsequent `write_entry` reuses it without
+/// compressing the same payload a second time.
+pub(crate) fn stored_sum_for(key: u128, kind: u32, raw: &[u8]) -> u64 {
+    if !crate::cache::compressible_kind(kind) || raw.len() < COMPRESS_MIN_BYTES {
+        return sum64(raw);
+    }
+    let (raw_sum, raw_sum2) = sum128(raw);
+    if PREPARED_FRAMES_COUNT.load(Ordering::Relaxed) != 0 {
+        let g = PREPARED_FRAMES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = g.as_ref().and_then(|c| c.map.get(&(key, kind))) {
+            if entry.raw_len == raw.len() && entry.raw_sum == raw_sum && entry.raw_sum2 == raw_sum2 {
+                return entry.stored_sum();
+            }
+        }
+    }
+    // Allocate any cached frame on the kept heap so it can outlive a compiler generation
+    // until the spill writer consumes it.
+    let payload = match crate::zone_alloc::kept_with(|| smaller_frame(raw)) {
+        Some(frame) => {
+            let frame_sum = sum64(&frame);
+            PreparedPayload::Compressed { frame, frame_sum }
+        }
+        None => PreparedPayload::Raw,
+    };
+    let out_sum = match &payload {
+        PreparedPayload::Raw => raw_sum,
+        PreparedPayload::Compressed { frame_sum, .. } => *frame_sum,
+    };
+    let entry = PreparedFrame { seq: 0, raw_len: raw.len(), raw_sum, raw_sum2, payload };
+    let need = entry.mem_bytes();
+    if need <= MAX_PREPARED_BYTES {
+        let mut evicted = Vec::new();
+        {
+            let _k = crate::zone_alloc::kept();
+            let mut g = PREPARED_FRAMES.lock().unwrap_or_else(|e| e.into_inner());
+            let cache = g.get_or_insert_with(Default::default);
+            if let Some(old) = cache.map.remove(&(key, kind)) {
+                cache.bytes = cache.bytes.saturating_sub(old.mem_bytes());
+                evicted.push(old);
+            }
+            while cache.bytes + need > MAX_PREPARED_BYTES {
+                let Some((seq, oldest_k)) = cache.order.pop_front() else { break };
+                if cache.map.get(&oldest_k).is_some_and(|e| e.seq == seq) {
+                    if let Some(old) = cache.map.remove(&oldest_k) {
+                        cache.bytes = cache.bytes.saturating_sub(old.mem_bytes());
+                        evicted.push(old);
+                    }
+                }
+            }
+            if cache.order.len() > cache.map.len().saturating_mul(2).max(1024) {
+                cache.order.retain(|(seq, k)| cache.map.get(k).is_some_and(|e| e.seq == *seq));
+            }
+            if cache.bytes + need <= MAX_PREPARED_BYTES {
+                cache.next_seq = cache.next_seq.wrapping_add(1);
+                let seq = cache.next_seq;
+                let mut entry = entry;
+                entry.seq = seq;
+                cache.bytes += need;
+                cache.map.insert((key, kind), entry);
+                cache.order.push_back((seq, (key, kind)));
+            }
+            PREPARED_FRAMES_COUNT.store(cache.map.len(), Ordering::Relaxed);
+        }
+        drop(evicted);
+    }
+    out_sum
+}
+
+fn take_prepared(key: u128, kind: u32, raw: &[u8]) -> Option<PreparedMatch> {
+    if raw.len() < COMPRESS_MIN_BYTES || PREPARED_FRAMES_COUNT.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    {
+        let g = PREPARED_FRAMES.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = g.as_ref()?.map.get(&(key, kind))?;
+        if entry.raw_len != raw.len() {
+            return None;
+        }
+    }
+    let (raw_sum, raw_sum2) = sum128(raw);
+    let mut g = PREPARED_FRAMES.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = g.as_mut()?;
+    let matches = cache.map.get(&(key, kind)).is_some_and(|e| {
+        e.raw_len == raw.len() && e.raw_sum == raw_sum && e.raw_sum2 == raw_sum2
+    });
+    if !matches {
+        return None;
+    }
+    let entry = cache.map.remove(&(key, kind))?;
+    cache.bytes = cache.bytes.saturating_sub(entry.mem_bytes());
+    if cache.map.is_empty() {
+        cache.order.clear();
+        cache.bytes = 0;
+    }
+    PREPARED_FRAMES_COUNT.store(cache.map.len(), Ordering::Relaxed);
+    drop(g);
+    Some(match entry.payload {
+        PreparedPayload::Raw => PreparedMatch::Raw { raw_sum },
+        PreparedPayload::Compressed { frame, frame_sum } => PreparedMatch::Compressed { frame, frame_sum },
+    })
+}
+
 fn write_entry(out: &mut dyn Write, off: &mut u64, e: &impl Entry) -> std::io::Result<Ix> {
     let at = align8(*off);
     out.write_all(&[0; 7][..(at - *off) as usize])?;
-    let mut w = PayloadWriter { out, sum: Sum64::new() };
     let mut kind = e.kind();
     if kind & KIND_LZ4 != 0 {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "reserved store kind bit"));
@@ -294,15 +490,35 @@ fn write_entry(out: &mut dyn Write, off: &mut u64, e: &impl Entry) -> std::io::R
         if raw.len() > u32::MAX as usize {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "store payload exceeds u32"));
         }
+        if let Some(prepared) = take_prepared(e.key(), kind, &raw) {
+            let (len, sum) = match prepared {
+                PreparedMatch::Compressed { frame, frame_sum } => {
+                    kind |= KIND_LZ4;
+                    out.write_all(&frame)?;
+                    (frame.len() as u32, frame_sum)
+                }
+                PreparedMatch::Raw { raw_sum } => {
+                    out.write_all(&raw)?;
+                    (raw.len() as u32, raw_sum)
+                }
+            };
+            *off = at + len as u64;
+            return Ok(Ix { key: e.key(), kind, off: at, len, sum });
+        }
+        let mut w = PayloadWriter { out, sum: Sum64::new() };
         if let Some(frame) = smaller_frame(&raw) {
             kind |= KIND_LZ4;
             w.write_all(&frame)?;
         } else {
             w.write_all(&raw)?;
         }
-    } else {
-        e.write_payload(&mut w)?;
+        let len = w.sum.len as u32;
+        let sum = w.sum.finish();
+        *off = at + len as u64;
+        return Ok(Ix { key: e.key(), kind, off: at, len, sum });
     }
+    let mut w = PayloadWriter { out, sum: Sum64::new() };
+    e.write_payload(&mut w)?;
     let len = w.sum.len as u32;
     let sum = w.sum.finish();
     *off = at + len as u64;
@@ -566,7 +782,7 @@ fn epoch(dir: &Path) -> u64 {
 }
 
 /// The epochs this process found, by folder.
-static EPOCHS: relax_session::sync::Mutex<Option<std::collections::HashMap<PathBuf, u64>>> = relax_session::sync::Mutex::new(None);
+static EPOCHS: relax_session::sync::Mutex<Option<FxHashMap<PathBuf, u64>>> = relax_session::sync::Mutex::new(None);
 
 /// The reads of the system an epoch took (the boot once a process, the mount once a folder).
 static EPOCH_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -826,6 +1042,8 @@ pub(crate) unsafe fn reset_statics() {
     relax_session::reset_static(&EPOCHS, relax_session::sync::Mutex::new(None));
     relax_session::reset_static(&CHECKS, Checks::new());
     relax_session::reset_static(&ACTIVE_RUNS, relax_session::sync::Mutex::new(None));
+    relax_session::reset_static(&PREPARED_FRAMES, relax_session::sync::Mutex::new(None));
+    PREPARED_FRAMES_COUNT.store(0, Ordering::Relaxed);
 }
 
 fn encode_index(ix: &[Ix]) -> std::borrow::Cow<'_, [u8]> {
@@ -866,7 +1084,7 @@ fn decode_index(b: &[u8]) -> Vec<Ix> {
 /// Store files this process opened or wrote (generation 0 paths). Prune never evicts them, nor
 /// any of their generations (cache.rs prune_root): evicting a store the run just restored from
 /// made every dependent re-parse on the next run.
-static LIVE: relax_session::sync::Mutex<Option<std::collections::HashSet<PathBuf>>> = relax_session::sync::Mutex::new(None);
+static LIVE: relax_session::sync::Mutex<Option<FxHashSet<PathBuf>>> = relax_session::sync::Mutex::new(None);
 
 /// Records the store `base` as used by this run, in this process and in its pass's record
 /// (note_in_pass: no running pass's store is evicted). The first time, an opened store's file also
@@ -915,11 +1133,10 @@ pub fn stamp_used(path: &Path) {
 
 /// Keeps the replay's stores in use by this process and its pass without opening each file.
 pub fn note_used_batch<P: AsRef<Path>>(paths: &[P]) {
-    use std::collections::HashMap;
     if paths.is_empty() { return; }
     let _k = crate::zone_alloc::kept();
     let bases: Vec<_> = paths.iter().map(|p| base_path(p.as_ref())).collect();
-    let mut dir_ok = HashMap::new();
+    let mut dir_ok = FxHashMap::default();
     for dir in bases.iter().filter_map(|p| p.parent()) {
         dir_ok.entry(dir).or_insert_with(|| {
             let exists = dir.is_dir();
@@ -927,7 +1144,7 @@ pub fn note_used_batch<P: AsRef<Path>>(paths: &[P]) {
             exists
         });
     }
-    let mut by_dir: HashMap<&Path, Vec<String>> = HashMap::new();
+    let mut by_dir: FxHashMap<&Path, Vec<String>> = FxHashMap::default();
     {
         let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
         let set = live.get_or_insert_with(Default::default);
@@ -952,7 +1169,7 @@ pub fn stamp_used_throttled<P: AsRef<Path>>(paths: &[P], marker: &Path, interval
         .and_then(|t| now.duration_since(t).ok()).is_some_and(|age| age < interval);
     if fresh { return false; }
     let me = this_build();
-    let bases: std::collections::HashSet<_> = paths.iter().map(|p| base_path(p.as_ref())).collect();
+    let bases: FxHashSet<_> = paths.iter().map(|p| base_path(p.as_ref())).collect();
     for base in bases {
         let Some(file) = current_existing(&base) else { continue };
         if build_of(&file) == Some(me) {
@@ -970,13 +1187,13 @@ pub fn touch_stamp_marker(marker: &Path) {
 }
 
 /// Active `RunStore` writers currently alive in this process (protected from self-reclamation).
-static ACTIVE_RUNS: relax_session::sync::Mutex<Option<std::collections::HashSet<PathBuf>>> = relax_session::sync::Mutex::new(None);
+static ACTIVE_RUNS: relax_session::sync::Mutex<Option<FxHashSet<PathBuf>>> = relax_session::sync::Mutex::new(None);
 
 /// The generation files this process has open, each with how many of its `Store`s map it (a
 /// stale generation it still reads is not deleted). A store's drop takes its count off, so a
 /// generation a rewrite replaced goes once its last reader is dropped (cache.rs
 /// retire_replaced_unused); a run store's own file stays counted for the process.
-static OPEN_FILES: relax_session::sync::Mutex<Option<std::collections::HashMap<PathBuf, usize>>> = relax_session::sync::Mutex::new(None);
+static OPEN_FILES: relax_session::sync::Mutex<Option<FxHashMap<PathBuf, usize>>> = relax_session::sync::Mutex::new(None);
 
 /// The generation files this process has open.
 pub fn open_files() -> std::collections::HashSet<PathBuf> {
@@ -985,7 +1202,7 @@ pub fn open_files() -> std::collections::HashSet<PathBuf> {
 
 /// The store files this process opened or wrote (generation 0 paths).
 pub fn live() -> std::collections::HashSet<PathBuf> {
-    LIVE.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
+    LIVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|s| s.iter().cloned().collect()).unwrap_or_default()
 }
 
 /// `name` split into its generation 0 name and its generation: `x.rcs.3` -> (`x.rcs`, 3); a
@@ -1018,12 +1235,12 @@ pub fn base_path(p: &Path) -> PathBuf {
 }
 
 /// Highest generation per store, and whether each listed folder has taken its build lock.
-static GENS: relax_session::sync::Mutex<Option<(std::collections::HashMap<PathBuf, u32>, std::collections::HashMap<PathBuf, bool>)>> = relax_session::sync::Mutex::new(None);
+static GENS: relax_session::sync::Mutex<Option<(FxHashMap<PathBuf, u32>, FxHashMap<PathBuf, bool>)>> = relax_session::sync::Mutex::new(None);
 
 /// Lists `dir` into GENS (each store's highest generation present), in place of what was known of
 /// it: a generation deleted since (a cleared cache, a folder removed and made again) is gone from
 /// GENS too, so the store's next write is its lowest free generation, not one above the deleted.
-fn list_gens(dir: &Path, gens: &mut std::collections::HashMap<PathBuf, u32>) -> bool {
+fn list_gens(dir: &Path, gens: &mut FxHashMap<PathBuf, u32>) -> bool {
     gens.retain(|k, _| k.parent() != Some(dir));
     let Ok(rd) = std::fs::read_dir(dir) else { return false };
     for e in rd.flatten() {
@@ -1397,8 +1614,12 @@ impl Store {
             if n < 4 { return None; }
             return stored.get(..n).map(Payload::Mapped);
         }
-        let prefix = relax_base::lz4::decompress_framed_prefix(stored, 4)?;
-        let n = u32::from_le_bytes(prefix.as_slice().try_into().ok()?) as usize;
+        // Fast path: read the leading header-length u32 directly from the first LZ4 literal
+        // run when it has at least 4 bytes, avoiding a second prefix decompression from byte 0.
+        let n = lz4_leading_u32(stored).or_else(|| {
+            let prefix = relax_base::lz4::decompress_framed_prefix(stored, 4)?;
+            Some(u32::from_le_bytes(prefix.as_slice().try_into().ok()?) as usize)
+        })?;
         if n < 4 { return None; }
         relax_base::lz4::decompress_framed_prefix(stored, n).map(Payload::Owned)
     }
@@ -1660,7 +1881,7 @@ fn append_inner<T: Entry>(base: &Path, mut entries: Vec<T>, drop_all: bool, mut 
     entries.sort_by_key(|a| a.key());
     entries.dedup_by(|b, a| a.key() == b.key());
     // removals (KIND_REMOVED): their keys leave the index, nothing is written for them
-    let removed: std::collections::HashSet<u128> = entries.iter().filter(|e| e.kind() == KIND_REMOVED).map(|e| e.key()).collect();
+    let removed: FxHashSet<u128> = entries.iter().filter(|e| e.kind() == KIND_REMOVED).map(|e| e.key()).collect();
     entries.retain(|e| e.kind() != KIND_REMOVED);
     let dir = base.parent().unwrap_or(Path::new("."));
     let mut trace = WriteTrace::new(base);
@@ -1730,7 +1951,7 @@ fn append_inner<T: Entry>(base: &Path, mut entries: Vec<T>, drop_all: bool, mut 
     let Slot { end, tail, .. } = h.slots[k as usize];
     if !removed.is_empty() { old.retain(|e| !removed.contains(&{ e.key })); }
     // the merged index: new entries replace old ones of the same key
-    let new_keys: std::collections::HashSet<u128> = entries.iter().map(|e| e.key()).collect();
+    let new_keys: FxHashSet<u128> = entries.iter().map(|e| e.key()).collect();
     let merged_n = old.iter().filter(|e| !new_keys.contains(&{ e.key })).count() + entries.len();
     if merged_n as u64 > h.cap as u64 {
         trace.how = "rewrite (full)";
@@ -1788,7 +2009,7 @@ pub fn profiling() -> bool {
 /// Writes a fresh store with the live entries of `old` (read from `from`) plus `entries`, to a temp
 /// file, then renames it to the store's next generation (never over an existing file).
 fn rewrite<T: Entry>(base: &Path, dir: &Path, old: Vec<Ix>, from: Option<&std::fs::File>, entries: Vec<T>) -> std::io::Result<()> {
-    let new_keys: std::collections::HashSet<u128> = entries.iter().map(|e| e.key()).collect();
+    let new_keys: FxHashSet<u128> = entries.iter().map(|e| e.key()).collect();
     let old: Vec<_> = old.into_iter().filter(|e| !new_keys.contains(&{ e.key })).collect();
     let n = old.len() + entries.len();
     let cap = (n as u32 + n as u32 / 4).max(MIN_CAP);
@@ -1889,7 +2110,7 @@ struct RunState {
     /// payloads being written (their index slots are reserved)
     in_flight: usize,
     /// the written payloads' mappings, by key
-    mapped: std::collections::HashMap<u128, std::sync::Arc<RunImage>>,
+    mapped: FxHashMap<u128, std::sync::Arc<RunImage>>,
     /// large aligned sliding windows backing mapped payloads (Unix)
     #[cfg(unix)]
     windows: Vec<RunWindow>,
@@ -1900,7 +2121,7 @@ struct RunState {
 // The first publication streams straight to disk as before.
 #[derive(Default)]
 pub(crate) struct RunImages {
-    by_input: relax_session::sync::Mutex<std::collections::HashMap<(u128, usize), ImageBucket>>,
+    by_input: relax_session::sync::Mutex<FxHashMap<(u128, usize), ImageBucket>>,
 }
 type ImageBucket = std::sync::Arc<relax_session::sync::Mutex<Vec<std::sync::Weak<RunImage>>>>;
 
@@ -2473,7 +2694,7 @@ pub fn flight_landed() {
 /// the first store it touches in that folder until it exits (the OS drops the lock with the
 /// process, also on a crash). retire_build takes a build's lock exclusively, so no process of
 /// that build is running while its stores go, and none can start using them meanwhile.
-static HELD: relax_session::sync::Mutex<Option<std::collections::HashMap<PathBuf, std::fs::File>>> = relax_session::sync::Mutex::new(None);
+static HELD: relax_session::sync::Mutex<Option<FxHashMap<PathBuf, std::fs::File>>> = relax_session::sync::Mutex::new(None);
 
 fn live_lock(dir: &Path, build: u64) -> PathBuf {
     dir.join("live").join(format!("{build:016x}"))
@@ -2644,7 +2865,7 @@ pub fn retire_build(dir: &Path, build: u64, retire: impl FnOnce()) -> bool {
 /// appended by each of its processes) and `passes/<pass>.held` is held (a shared lock) by each of
 /// them until it exits (the OS drops the lock with the process, also on a crash). A record whose
 /// lock nobody holds is of a pass that ended: the next prune removes it.
-static PASSES: relax_session::sync::Mutex<Option<std::collections::HashMap<PathBuf, Option<(std::fs::File, std::fs::File)>>>> = relax_session::sync::Mutex::new(None);
+static PASSES: relax_session::sync::Mutex<Option<FxHashMap<PathBuf, Option<(std::fs::File, std::fs::File)>>>> = relax_session::sync::Mutex::new(None);
 
 /// This process's pass: RELAX_CHECK_GROUP (set by a `check -p` command for its children), else
 /// this process's pid.
@@ -2858,7 +3079,7 @@ pub fn prune_to_budget(dir: &Path, max_bytes: u64) -> PruneReport {
     }
 
     let mut files: Vec<Entry> = Vec::new();
-    let mut seen_paths = std::collections::HashSet::new();
+    let mut seen_paths = FxHashSet::default();
     for d in &scan_dirs {
         let Ok(rd) = std::fs::read_dir(d) else { continue };
         for ent in rd.flatten() {
@@ -2887,21 +3108,22 @@ pub fn prune_to_budget(dir: &Path, max_bytes: u64) -> PruneReport {
         return report;
     }
 
-    let with_aliases = |mut paths: std::collections::HashSet<PathBuf>| {
-        let canonical: Vec<_> = paths.iter().filter_map(|p| canonical_store_path(p)).collect();
-        paths.extend(canonical);
-        paths
+    let with_aliases = |paths: FxHashSet<PathBuf>| {
+        let mut out = paths;
+        let canonical: Vec<_> = out.iter().filter_map(|p| canonical_store_path(p)).collect();
+        out.extend(canonical);
+        out
     };
-    let open = with_aliases(open_files());
-    let live_bases = with_aliases(live());
+    let open = with_aliases(open_files().into_iter().collect());
+    let live_bases = with_aliases(live().into_iter().collect());
     let mut runs = ACTIVE_RUNS.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
     let bases: Vec<_> = runs.iter().map(|p| base_path(p)).collect();
     runs.extend(bases);
     let active = with_aliases(runs);
     // Canonicalize each scanned directory once, including when a later pass unlinks gen 0.
-    let dirs: std::collections::HashMap<_, _> = scan_dirs.iter().filter_map(|d|
+    let dirs: FxHashMap<_, _> = scan_dirs.iter().filter_map(|d|
         Some((d.as_path(), std::fs::canonicalize(d).ok()?))).collect();
-    let contains = |paths: &std::collections::HashSet<PathBuf>, p: &Path| {
+    let contains = |paths: &FxHashSet<PathBuf>, p: &Path| {
         paths.contains(p) || p.parent().and_then(|d| dirs.get(d)).zip(p.file_name())
             .is_some_and(|(d, name)| paths.contains(&d.join(name)))
     };
@@ -2909,7 +3131,7 @@ pub fn prune_to_budget(dir: &Path, max_bytes: u64) -> PruneReport {
     let protected = |e: &Entry| pinned(e) || contains(&live_bases, &e.base);
 
     // Pass 1: a live base alone does not pin its superseded generations.
-    let mut newest: std::collections::HashMap<PathBuf, u32> = std::collections::HashMap::new();
+    let mut newest: FxHashMap<PathBuf, u32> = FxHashMap::default();
     for e in &files {
         let slot = newest.entry(e.base.clone()).or_insert(0);
         *slot = (*slot).max(e.gen_num);
@@ -3030,6 +3252,7 @@ mod tests {
         /// The payload reads this thread made (payload_matches, Store::verify_at)
         pub(super) static PAYLOAD_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
         pub(super) static DECOMPRESSIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        pub(super) static COMPRESSIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
 
     /// The epoch every store of this process is taken to be of (`set_epoch`; 0: the real one).
@@ -4160,6 +4383,124 @@ mod tests {
         assert_eq!(s1, &p1[..]);
         assert_eq!(s2, &p2[..]);
         drop(run);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn stored_sum_for_reuses_compressed_and_raw_frames_bit_exact() {
+        isolated_test!(stored_sum_for_reuses_compressed_and_raw_frames_bit_exact);
+        let d = tmpdir("prepared-frames");
+        let p_direct = d.join("direct-0000000000000001.rcs");
+        let p_cached = d.join("cached-0000000000000002.rcs");
+        let p_mismatch = d.join("mismatch-0000000000000003.rcs");
+
+        // 1. Compressible (>= 128B, saves >10%)
+        let compressible: Vec<u8> = (0..1024usize).map(|i| if i % 16 < 12 { 0x5Au8 } else { (i & 0xFF) as u8 }).collect();
+        // 2. Incompressible (>= 128B, LZ4 does not win)
+        let incompressible: Vec<u8> = (0u8..=255).collect();
+        // 3. Below COMPRESS_MIN_BYTES
+        let tiny: Vec<u8> = vec![0x33; 64];
+
+        let entries = || vec![
+            NewEntry { key: 0x101, kind: crate::cache::KIND_CODE, payload: compressible.clone() },
+            NewEntry { key: 0x102, kind: crate::cache::KIND_CODE, payload: incompressible.clone() },
+            NewEntry { key: 0x103, kind: crate::cache::KIND_CODE, payload: tiny.clone() },
+        ];
+
+        // Baseline: direct append without pre-computation.
+        COMPRESSIONS.with(|c| c.set(0));
+        append(&p_direct, entries(), false).unwrap();
+        assert_eq!(COMPRESSIONS.with(|c| c.get()), 2, "only the two >= COMPRESS_MIN_BYTES entries attempt LZ4");
+
+        // Precompute sums via stored_sum_for (including a repeat call as on image build restart),
+        // then append: each >= COMPRESS_MIN_BYTES entry must compress only ONCE total.
+        COMPRESSIONS.with(|c| c.set(0));
+        let e = entries();
+        let sums1: Vec<u64> = e.iter().map(|en| stored_sum_for(en.key, en.kind, &en.payload)).collect();
+        let sums2: Vec<u64> = e.iter().map(|en| stored_sum_for(en.key, en.kind, &en.payload)).collect();
+        assert_eq!(sums1, sums2);
+        assert_eq!(COMPRESSIONS.with(|c| c.get()), 2, "repeat stored_sum_for must hit cache");
+        assert_eq!(PREPARED_FRAMES_COUNT.load(Ordering::Relaxed), 2);
+
+        append(&p_cached, e, false).unwrap();
+        assert_eq!(COMPRESSIONS.with(|c| c.get()), 2, "write_entry must reuse prepared frames without re-compressing");
+        assert_eq!(PREPARED_FRAMES_COUNT.load(Ordering::Relaxed), 0, "append must drain prepared frames");
+
+        // Verify bit-identical index entries and stored payloads.
+        let st_direct = Store::open(&p_direct).unwrap();
+        let st_cached = Store::open(&p_cached).unwrap();
+        assert_eq!(st_direct.index.len(), st_cached.index.len());
+        for i in 0..st_direct.index.len() {
+            let a = st_direct.index[i];
+            let b = st_cached.index[i];
+            assert_eq!((a.key, a.kind, a.len, a.sum), (b.key, b.kind, b.len, b.sum));
+            assert_eq!(sums1[i], { b.sum });
+            assert_eq!(st_direct.get_unchecked_at(i, a.key), st_cached.get_unchecked_at(i, b.key));
+        }
+
+        // Mismatch safety: if another payload (same length or different length) is written under
+        // the same key, write_entry must detect the digest mismatch and compress the actual payload.
+        let mut alt_same_len = compressible.clone();
+        alt_same_len[512] ^= 0xFF;
+        let expected_orig_sum = stored_sum_for(0x201, crate::cache::KIND_CODE, &compressible);
+        COMPRESSIONS.with(|c| c.set(0));
+        append(&p_mismatch, vec![NewEntry { key: 0x201, kind: crate::cache::KIND_CODE, payload: alt_same_len.clone() }], false).unwrap();
+        assert_eq!(COMPRESSIONS.with(|c| c.get()), 1, "mismatched payload must re-compress");
+        assert_eq!(PREPARED_FRAMES_COUNT.load(Ordering::Relaxed), 1, "unrelated prepared entry stays cached");
+        let st_mis = Store::open(&p_mismatch).unwrap();
+        assert_eq!(st_mis.get_payload_checked(0x201).unwrap().1.as_ref(), &alt_same_len);
+        assert_eq!({ st_mis.index[0].sum }, stored_sum(crate::cache::KIND_CODE, &alt_same_len));
+
+        // Now write the original payload: it still hits the cached prepared frame with 0 compressions.
+        COMPRESSIONS.with(|c| c.set(0));
+        append(&p_mismatch, vec![NewEntry { key: 0x201, kind: crate::cache::KIND_CODE, payload: compressible.clone() }], true).unwrap();
+        assert_eq!(COMPRESSIONS.with(|c| c.get()), 0, "matching payload reuses cached frame");
+        assert_eq!(PREPARED_FRAMES_COUNT.load(Ordering::Relaxed), 0);
+        let st_orig = Store::open(&p_mismatch).unwrap();
+        assert_eq!({ st_orig.index[0].sum }, expected_orig_sum);
+        assert_eq!(st_orig.get_payload_checked(0x201).unwrap().1.as_ref(), &compressible);
+
+        drop((st_direct, st_cached, st_mis, st_orig));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn header_bytes_handles_direct_extended_and_short_literal_lz4() {
+        let d = tmpdir("header-bytes");
+        let p = d.join("core-0000000000000099.rcs");
+
+        // 1. Typical header (4 <= lit < 15): fast path reads length directly.
+        let body_typical = [23u32.to_le_bytes().as_slice(), &[0x51; 512]].concat();
+        // 2. Extended literal run (lit >= 15): 24 unique bytes followed by repetitive tail.
+        let mut body_ext = Vec::with_capacity(512);
+        body_ext.extend_from_slice(&28u32.to_le_bytes());
+        body_ext.extend((1u8..=24).map(|x| x.wrapping_mul(37)));
+        body_ext.extend(std::iter::repeat_n(0xAAu8, 512));
+        // 3. Short literal run (lit < 4): [20, 0, 0, 0, 0, 0, ...] can match at offset 1.
+        let body_zeros = [20u32.to_le_bytes().as_slice(), &[0u8; 512]].concat();
+        // 4. Invalid header length (< 4) and out-of-bounds header length (> payload len).
+        let body_too_small = [3u32.to_le_bytes().as_slice(), &[0x42; 512]].concat();
+        let body_too_large = [9999u32.to_le_bytes().as_slice(), &[0x42; 512]].concat();
+
+        assert_eq!(lz4_leading_u32(&relax_base::lz4::compress_framed(&body_typical)), Some(23));
+        assert_eq!(lz4_leading_u32(&relax_base::lz4::compress_framed(&body_ext)), Some(28));
+
+        append(&p, vec![
+            NewEntry { key: 1, kind: crate::cache::KIND_LEDGER, payload: body_typical.clone() },
+            NewEntry { key: 2, kind: crate::cache::KIND_LEDGER, payload: body_ext.clone() },
+            NewEntry { key: 3, kind: crate::cache::KIND_LEDGER, payload: body_zeros.clone() },
+            NewEntry { key: 4, kind: crate::cache::KIND_LEDGER, payload: body_too_small },
+            NewEntry { key: 5, kind: crate::cache::KIND_LEDGER, payload: body_too_large },
+        ], false).unwrap();
+
+        let st = Store::open(&p).unwrap();
+        assert_eq!(st.sized_header(1, crate::cache::KIND_LEDGER).unwrap().as_ref(), &body_typical[..23]);
+        assert_eq!(st.sized_header(2, crate::cache::KIND_LEDGER).unwrap().as_ref(), &body_ext[..28]);
+        assert_eq!(st.sized_header(3, crate::cache::KIND_LEDGER).unwrap().as_ref(), &body_zeros[..20]);
+        assert!(st.sized_header(4, crate::cache::KIND_LEDGER).is_none());
+        assert!(st.sized_header(5, crate::cache::KIND_LEDGER).is_none());
+
+        drop(st);
         std::fs::remove_dir_all(d).unwrap();
     }
 }
