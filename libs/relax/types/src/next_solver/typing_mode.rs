@@ -8,10 +8,11 @@ use crate::types::{TyId, TyKind};
 pub enum RerunCondition {
     Never,
     Always,
-    OpaqueInStorage(Vec<DefId>),
+    OpaqueInStorage(Box<Vec<DefId>>),
     AnyOpaqueHasInferAsHidden,
-    OpaqueInStorageOrAnyOpaqueHasInferAsHidden(Vec<DefId>),
+    OpaqueInStorageOrAnyOpaqueHasInferAsHidden(Box<Vec<DefId>>),
 }
+const _: () = assert!(std::mem::size_of::<RerunCondition>() <= 16);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RerunDecision { Yes, No, EagerlyPropagateToParent }
 
@@ -38,11 +39,11 @@ impl AccessedOpaques {
             (AnyOpaqueHasInferAsHidden, AnyOpaqueHasInferAsHidden) => AnyOpaqueHasInferAsHidden,
             (OpaqueInStorage(a), AnyOpaqueHasInferAsHidden) | (AnyOpaqueHasInferAsHidden, OpaqueInStorage(a)) => OpaqueInStorageOrAnyOpaqueHasInferAsHidden(a),
             (OpaqueInStorageOrAnyOpaqueHasInferAsHidden(a), AnyOpaqueHasInferAsHidden) | (AnyOpaqueHasInferAsHidden, OpaqueInStorageOrAnyOpaqueHasInferAsHidden(a)) => OpaqueInStorage(a),
-            (OpaqueInStorage(mut a), OpaqueInStorage(b)) => { for d in b { if !a.contains(&d) { a.push(d); } } OpaqueInStorage(a) }
+            (OpaqueInStorage(mut a), OpaqueInStorage(b)) => { for d in *b { if !a.contains(&d) { a.push(d); } } OpaqueInStorage(a) }
             (OpaqueInStorageOrAnyOpaqueHasInferAsHidden(mut a), OpaqueInStorageOrAnyOpaqueHasInferAsHidden(b)) |
             (OpaqueInStorageOrAnyOpaqueHasInferAsHidden(mut a), OpaqueInStorage(b)) |
             (OpaqueInStorage(mut a), OpaqueInStorageOrAnyOpaqueHasInferAsHidden(b)) => {
-                for d in b { if !a.contains(&d) { a.push(d); } } OpaqueInStorageOrAnyOpaqueHasInferAsHidden(a)
+                for d in *b { if !a.contains(&d) { a.push(d); } } OpaqueInStorageOrAnyOpaqueHasInferAsHidden(a)
             }
         };
         self.should_bail()
@@ -103,9 +104,9 @@ mod tests {
         let mode = TypingMode::Typeck { defining_opaque_types_and_generators: tcx.intern_defining_opaques(vec![owner]) };
         let infcx = InferCtxt::new(&tcx, mode, Default::default());
         let parent = vec![(OpaqueTypeKey { def_id: DefId(2), args: crate::types::List::EMPTY }, infcx.next_ty_var())];
-        assert_eq!(should_rerun_after_erased_canonicalization(&tcx, &RerunCondition::OpaqueInStorage(vec![owner]), mode, &[]), RerunDecision::Yes);
-        assert_eq!(should_rerun_after_erased_canonicalization(&tcx, &RerunCondition::OpaqueInStorage(vec![DefId(2)]), mode, &parent), RerunDecision::Yes);
-        assert_eq!(should_rerun_after_erased_canonicalization(&tcx, &RerunCondition::OpaqueInStorage(vec![DefId(3)]), mode, &parent), RerunDecision::No);
+        assert_eq!(should_rerun_after_erased_canonicalization(&tcx, &RerunCondition::OpaqueInStorage(Box::new(vec![owner])), mode, &[]), RerunDecision::Yes);
+        assert_eq!(should_rerun_after_erased_canonicalization(&tcx, &RerunCondition::OpaqueInStorage(Box::new(vec![DefId(2)])), mode, &parent), RerunDecision::Yes);
+        assert_eq!(should_rerun_after_erased_canonicalization(&tcx, &RerunCondition::OpaqueInStorage(Box::new(vec![DefId(3)])), mode, &parent), RerunDecision::No);
         assert_eq!(should_rerun_after_erased_canonicalization(&tcx, &RerunCondition::AnyOpaqueHasInferAsHidden, mode, &parent), RerunDecision::Yes);
         assert_eq!(should_rerun_after_erased_canonicalization(&tcx, &RerunCondition::AnyOpaqueHasInferAsHidden, TypingMode::PostAnalysis, &parent), RerunDecision::No);
         assert_eq!(should_rerun_after_erased_canonicalization(&tcx, &RerunCondition::Always, TypingMode::ErasedNotCoherence, &[]), RerunDecision::EagerlyPropagateToParent);

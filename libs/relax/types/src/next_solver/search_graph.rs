@@ -22,6 +22,7 @@ pub(crate) struct SolverCache {
     results: InternTable<(QueryResult, AccessedOpaques)>,
     global_cache: Box<[CachePadded<relax_session::sync::Mutex<graph::GlobalCache>>]>,
 }
+const _: () = assert!(std::mem::size_of::<(QueryResult, AccessedOpaques)>() <= 128);
 /// hash -> arena index of an interned value: the value lives once, in its arena; a lookup
 /// compares against the arena entry (rustc's interner shape). The types' open-addressing index
 /// (slot: the hash's high half over the id + 1), read without a lock: a sharded RwLock map's
@@ -55,12 +56,13 @@ impl IdIndex {
     }
 }
 const INTERN_SHARDS: usize = 64;
+const INTERN_CHUNK: usize = 256;
 const LOCAL_BITS: u32 = 26;
 const SHARD_CAP: usize = 1 << 20;
 const GLOBAL_SHARDS: usize = 64;
 
 struct InternShard<T> {
-    items: crate::conc::AppendVec<T>,
+    items: crate::conc::AppendVec<T, INTERN_CHUNK>,
     ids: IdIndex,
     lock: relax_session::sync::Mutex<()>,
 }
@@ -100,7 +102,7 @@ impl<T: Eq + std::hash::Hash> InternTable<T> {
     fn len(&self) -> usize { self.0.iter().map(|s| s.items.len()).sum() }
     fn iter(&self) -> impl Iterator<Item = &T> { self.0.iter().flat_map(|s| s.items.iter()) }
     fn chunk_bytes(&self) -> usize {
-        self.0.iter().map(|s| s.items.len().div_ceil(4096) * 4096 * std::mem::size_of::<T>()).sum()
+        self.0.iter().map(|s| s.items.chunk_bytes()).sum()
     }
     fn index_stats(&self) -> (usize, usize) {
         self.0.iter().map(|s| s.ids.mem_stats()).fold((0, 0), |(n, b), (m, c)| (n + m, b + c))
@@ -132,7 +134,7 @@ impl SolverCache {
         out.push((format!("solver inputs AppendVec ({}; CanonicalQueryInput {} B; chunks {} B)", n, size_of::<CanonicalQueryInput>(), chunks), chunks as u64));
         let (m, b) = self.inputs.index_stats();
         out.push((format!("solver input_ids map ({})", m), b as u64));
-        let res_deep = |r: &(QueryResult, AccessedOpaques)| inspect::query_result_bytes(&r.0) + match &r.1.rerun { typing_mode::RerunCondition::OpaqueInStorage(v) | typing_mode::RerunCondition::OpaqueInStorageOrAnyOpaqueHasInferAsHidden(v) => v.capacity() * 4, _ => 0 };
+        let res_deep = |r: &(QueryResult, AccessedOpaques)| inspect::query_result_bytes(&r.0) + match &r.1.rerun { typing_mode::RerunCondition::OpaqueInStorage(v) | typing_mode::RerunCondition::OpaqueInStorageOrAnyOpaqueHasInferAsHidden(v) => size_of::<Vec<DefId>>() + v.capacity() * size_of::<DefId>(), _ => 0 };
         let n = self.results.len();
         let chunks = self.results.chunk_bytes();
         let deep: usize = self.results.iter().map(|r| res_deep(r)).sum();

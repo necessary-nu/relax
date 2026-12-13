@@ -773,11 +773,14 @@ impl<V> Drop for SlotKeys<V> {
     }
 }
 
+/// Default chunk size for `AppendVec`.
+pub const AV_CHUNK: usize = 1 << 12;
+
 /// An append-only vector whose entries never move: `push` takes `&self` (one short lock), reads
 /// of published entries need no lock; `IndexMut` / `iter_mut` need `&mut self` (the jit's slot
 /// table: entries are created by lowering on any thread, their build state is changed under the
 /// unit lock).
-pub struct AppendVec<T> {
+pub struct AppendVec<T, const CHUNK: usize = AV_CHUNK> {
     chunks: Box<[std::sync::atomic::AtomicPtr<T>]>,
     len: std::sync::atomic::AtomicUsize,
     grow: relax_session::sync::Mutex<()>,
@@ -836,13 +839,14 @@ impl WorkerPhase {
     }
 }
 
-const AV_BITS: u32 = 12;
-const AV_CHUNK: usize = 1 << AV_BITS;
+unsafe impl<T: Send, const CHUNK: usize> Send for AppendVec<T, CHUNK> {}
+unsafe impl<T: Send + Sync, const CHUNK: usize> Sync for AppendVec<T, CHUNK> {}
 
-unsafe impl<T: Send> Send for AppendVec<T> {}
-unsafe impl<T: Send + Sync> Sync for AppendVec<T> {}
+impl<T, const CHUNK: usize> AppendVec<T, CHUNK> {
+    const CHECK_CHUNK: () = assert!(CHUNK > 0 && CHUNK.is_power_of_two(), "AppendVec CHUNK must be a power of two");
+    const BITS: u32 = CHUNK.trailing_zeros();
+    const MASK: usize = CHUNK - 1;
 
-impl<T> AppendVec<T> {
     /// Room for `cap` entries (rounded up to whole chunks).
     pub fn with_capacity(cap: usize) -> Self {
         Self::build(cap, AppendHeap::Current)
@@ -861,8 +865,9 @@ impl<T> AppendVec<T> {
     }
 
     fn build(cap: usize, heap: AppendHeap) -> Self {
+        let () = Self::CHECK_CHUNK;
         let _k = heap.enter();
-        let n = (cap + AV_CHUNK - 1) / AV_CHUNK;
+        let n = cap.div_ceil(CHUNK);
         // zeroed pages (null pointers) straight from the allocator: a table for every u32 index stays virtual until chunks are used
         AppendVec { chunks: unsafe { Box::<[std::sync::atomic::AtomicPtr<T>]>::new_zeroed_slice(n).assume_init() }, len: Default::default(), grow: Default::default(), heap }
     }
@@ -872,19 +877,25 @@ impl<T> AppendVec<T> {
         self.len.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Backing chunk bytes covering the currently published entries.
+    #[inline]
+    pub fn chunk_bytes(&self) -> usize {
+        self.len().div_ceil(CHUNK) * CHUNK * std::mem::size_of::<T>()
+    }
+
     /// Makes room for entries up to index `upto` (allocating their chunks now); `fresh(ptr,
     /// bytes)` sees each chunk allocated here (a caller about to fill many: prefault it).
     pub fn reserve(&self, upto: usize, fresh: impl Fn(*mut u8, usize)) {
         use std::sync::atomic::Ordering;
         let _g = self.grow.lock().unwrap_or_else(|e| e.into_inner());
         let _k = self.heap.enter();
-        let last = upto.saturating_sub(1) >> AV_BITS;
-        for ci in (self.len.load(Ordering::Relaxed) >> AV_BITS)..=last.min(self.chunks.len().saturating_sub(1)) {
+        let last = upto.saturating_sub(1) >> Self::BITS;
+        for ci in (self.len.load(Ordering::Relaxed) >> Self::BITS)..=last.min(self.chunks.len().saturating_sub(1)) {
             if self.chunks[ci].load(Ordering::Relaxed).is_null() {
-                let mut v: Vec<std::mem::MaybeUninit<T>> = Vec::with_capacity(AV_CHUNK);
-                unsafe { v.set_len(AV_CHUNK) };
+                let mut v: Vec<std::mem::MaybeUninit<T>> = Vec::with_capacity(CHUNK);
+                unsafe { v.set_len(CHUNK) };
                 let c = Box::into_raw(v.into_boxed_slice()) as *mut T;
-                fresh(c as *mut u8, AV_CHUNK * std::mem::size_of::<T>());
+                fresh(c as *mut u8, CHUNK * std::mem::size_of::<T>());
                 self.chunks[ci].store(c, Ordering::Release);
             }
         }
@@ -895,17 +906,17 @@ impl<T> AppendVec<T> {
         use std::sync::atomic::Ordering;
         let _g = self.grow.lock().unwrap_or_else(|e| e.into_inner());
         let i = self.len.load(Ordering::Relaxed);
-        let ci = i >> AV_BITS;
+        let ci = i >> Self::BITS;
         assert!(ci < self.chunks.len(), "AppendVec full");
         let mut c = self.chunks[ci].load(Ordering::Relaxed);
         if c.is_null() {
             let _k = self.heap.enter();
-            let mut v: Vec<std::mem::MaybeUninit<T>> = Vec::with_capacity(AV_CHUNK);
-            unsafe { v.set_len(AV_CHUNK) };
+            let mut v: Vec<std::mem::MaybeUninit<T>> = Vec::with_capacity(CHUNK);
+            unsafe { v.set_len(CHUNK) };
             c = Box::into_raw(v.into_boxed_slice()) as *mut T;
             self.chunks[ci].store(c, Ordering::Release);
         }
-        unsafe { c.add(i & (AV_CHUNK - 1)).write(v) };
+        unsafe { c.add(i & Self::MASK).write(v) };
         self.len.store(i + 1, Ordering::Release);
         i
     }
@@ -926,13 +937,13 @@ impl<T> AppendVec<T> {
             return first;
         }
         let last = first + n - 1;
-        assert!((last >> AV_BITS) < self.chunks.len(), "AppendVec full");
+        assert!((last >> Self::BITS) < self.chunks.len(), "AppendVec full");
         {
             let _k = self.heap.enter();
-            for ci in (first >> AV_BITS)..=(last >> AV_BITS) {
+            for ci in (first >> Self::BITS)..=(last >> Self::BITS) {
                 if self.chunks[ci].load(Ordering::Relaxed).is_null() {
-                    let mut v: Vec<std::mem::MaybeUninit<T>> = Vec::with_capacity(AV_CHUNK);
-                    unsafe { v.set_len(AV_CHUNK) };
+                    let mut v: Vec<std::mem::MaybeUninit<T>> = Vec::with_capacity(CHUNK);
+                    unsafe { v.set_len(CHUNK) };
                     self.chunks[ci].store(Box::into_raw(v.into_boxed_slice()) as *mut T, Ordering::Release);
                 }
             }
@@ -942,17 +953,17 @@ impl<T> AppendVec<T> {
         let init = &init;
         let write = move |from: usize, to: usize| {
             for i in from..to {
-                let c = chunks[i >> AV_BITS].load(Ordering::Relaxed);
+                let c = chunks[i >> Self::BITS].load(Ordering::Relaxed);
                 // Disjoint indices past len: no reader or other writer touches them.
-                unsafe { c.add(i & (AV_CHUNK - 1)).write(init(i)) };
+                unsafe { c.add(i & Self::MASK).write(init(i)) };
             }
         };
-        let workers = if phase.is_some() && n >= AV_CHUNK * 2 { workers.max(1) } else { 1 };
+        let workers = if phase.is_some() && n >= CHUNK * 2 { workers.max(1) } else { 1 };
         if workers == 1 {
             write(first, first + n);
         } else {
             // Spans of whole chunks, so no two workers write one chunk's lines.
-            let span = n.div_ceil(workers).next_multiple_of(AV_CHUNK);
+            let span = n.div_ceil(workers).next_multiple_of(CHUNK);
             let (write, heap) = (&write, self.heap);
             std::thread::scope(|scope| {
                 let mut from = first;
@@ -975,8 +986,8 @@ impl<T> AppendVec<T> {
     fn ptr(&self, i: usize) -> *mut T {
         let len = self.len();
         assert!(i < len, "AppendVec index {} out of bounds (len {})", i, len);
-        let c = self.chunks[i >> AV_BITS].load(std::sync::atomic::Ordering::Acquire);
-        unsafe { c.add(i & (AV_CHUNK - 1)) }
+        let c = self.chunks[i >> Self::BITS].load(std::sync::atomic::Ordering::Acquire);
+        unsafe { c.add(i & Self::MASK) }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &T> + '_ {
@@ -999,7 +1010,7 @@ impl<T> AppendVec<T> {
     }
 }
 
-impl<T> std::ops::Index<usize> for AppendVec<T> {
+impl<T, const CHUNK: usize> std::ops::Index<usize> for AppendVec<T, CHUNK> {
     type Output = T;
     #[inline]
     fn index(&self, i: usize) -> &T {
@@ -1007,14 +1018,14 @@ impl<T> std::ops::Index<usize> for AppendVec<T> {
     }
 }
 
-impl<T> std::ops::IndexMut<usize> for AppendVec<T> {
+impl<T, const CHUNK: usize> std::ops::IndexMut<usize> for AppendVec<T, CHUNK> {
     #[inline]
     fn index_mut(&mut self, i: usize) -> &mut T {
         unsafe { &mut *self.ptr(i) }
     }
 }
 
-impl<T> Drop for AppendVec<T> {
+impl<T, const CHUNK: usize> Drop for AppendVec<T, CHUNK> {
     fn drop(&mut self) {
         let n = *self.len.get_mut();
         for (ci, c) in self.chunks.iter_mut().enumerate() {
@@ -1022,12 +1033,12 @@ impl<T> Drop for AppendVec<T> {
             if p.is_null() {
                 continue;
             }
-            let live = n.saturating_sub(ci * AV_CHUNK).min(AV_CHUNK);
+            let live = n.saturating_sub(ci * CHUNK).min(CHUNK);
             unsafe {
                 for i in 0..live {
                     std::ptr::drop_in_place(p.add(i));
                 }
-                std::mem::drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(p as *mut std::mem::MaybeUninit<T>, AV_CHUNK)));
+                std::mem::drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(p as *mut std::mem::MaybeUninit<T>, CHUNK)));
             }
         }
     }
@@ -1188,6 +1199,26 @@ mod tests {
         }
         assert!(keys.get(&20_480).is_none(), "a leaf past the reservation");
         assert_eq!(keys.mem_stats(|_, _| 0).0, 20_000);
+    }
+
+    #[test]
+    fn append_vec_custom_chunk_size() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let v = AppendVec::<Counted, 256>::with_capacity(4096);
+        assert_eq!(v.chunk_bytes(), 0);
+        let reserved_bytes = AtomicUsize::new(0);
+        v.reserve(300, |_, bytes| { reserved_bytes.fetch_add(bytes, Ordering::Relaxed); });
+        assert_eq!(reserved_bytes.load(Ordering::Relaxed), 512 * std::mem::size_of::<Counted>());
+        assert_eq!(v.push(Counted { key: 0, drops: drops.clone() }), 0);
+        assert_eq!(v.chunk_bytes(), 256 * std::mem::size_of::<Counted>());
+        assert_eq!(v.extend_par(600, 4, |i| Counted { key: i as u32, drops: drops.clone() }), 1);
+        assert_eq!(v.len(), 601);
+        assert_eq!(v.chunk_bytes(), 768 * std::mem::size_of::<Counted>());
+        for i in 0..601 {
+            assert_eq!(v[i].key, i as u32);
+        }
+        drop(v);
+        assert_eq!(drops.load(Ordering::Relaxed), 601);
     }
 
     #[test]
