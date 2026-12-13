@@ -588,13 +588,26 @@ pub fn join_path(base: &str, p: &str) -> String {
 /// otherwise. Lookups fall back to the process environment like rustc.
 static CRATE_ENV: relax_session::sync::Mutex<Vec<(String, Vec<(String, String)>)>> = relax_session::sync::Mutex::new(Vec::new());
 
-pub fn set_crate_env(name: &str, env: Vec<(String, String)>) {
+/// Per crate in the proc-macro world (`pmhost::build_world_once`): kept separate from `CRATE_ENV`
+/// so concurrent program loads (streaming build scripts or dual target/host crates with distinct
+/// `OUT_DIR`s) never overwrite the macro world's compile-time environment.
+static WORLD_CRATE_ENV: relax_session::sync::Mutex<Vec<(String, Vec<(String, String)>)>> = relax_session::sync::Mutex::new(Vec::new());
+
+fn put_crate_env(table: &relax_session::sync::Mutex<Vec<(String, Vec<(String, String)>)>>, name: &str, env: Vec<(String, String)>) {
     // the table lives for the run: grown in the kept phase
     let _k = crate::zone_alloc::kept();
     let env: Vec<(String, String)> = env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    let mut t = CRATE_ENV.lock().unwrap();
+    let mut t = table.lock().unwrap();
     t.retain(|e| e.0 != name);
     t.push((name.to_string(), env));
+}
+
+pub fn set_crate_env(name: &str, env: Vec<(String, String)>) {
+    put_crate_env(&CRATE_ENV, name, env);
+}
+
+pub fn set_world_crate_env(name: &str, env: Vec<(String, String)>) {
+    put_crate_env(&WORLD_CRATE_ENV, name, env);
 }
 
 /// cargo's `[env]` configuration as it applies to the run (resolve::cargo_env): every crate's
@@ -714,10 +727,8 @@ pub fn program_process_before() -> (Vec<(String, Option<std::ffi::OsString>)>, O
     (p.env.clone(), p.dir.clone())
 }
 
-/// The value `makepad run` registered for the crate (cargo's per-crate vars, build-script
-/// rustc-env), without the process-environment fallback.
-pub fn crate_env_registered(krate: &str, key: &str) -> Option<String> {
-    let t = CRATE_ENV.lock().unwrap();
+fn lookup_crate_env(table: &relax_session::sync::Mutex<Vec<(String, Vec<(String, String)>)>>, krate: &str, key: &str) -> Option<String> {
+    let t = table.lock().unwrap();
     for (n, e) in t.iter() {
         if n == krate {
             for (k, v) in e {
@@ -730,6 +741,16 @@ pub fn crate_env_registered(krate: &str, key: &str) -> Option<String> {
     None
 }
 
+/// The value `makepad run` registered for the crate (cargo's per-crate vars, build-script
+/// rustc-env), without the process-environment fallback.
+pub fn crate_env_registered(krate: &str, key: &str) -> Option<String> {
+    if crate::macro_reg::world_builder() {
+        lookup_crate_env(&WORLD_CRATE_ENV, krate, key).or_else(|| lookup_crate_env(&CRATE_ENV, krate, key))
+    } else {
+        lookup_crate_env(&CRATE_ENV, krate, key).or_else(|| lookup_crate_env(&WORLD_CRATE_ENV, krate, key))
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn a_package_crate_never_keeps_a_sysroot_name() {
@@ -739,6 +760,25 @@ fn a_package_crate_never_keeps_a_sysroot_name() {
         assert_eq!(base_crate_name(&own), name);
     }
     assert_eq!(own_crate_name("alloc_menu".to_string()), "alloc_menu");
+}
+
+#[cfg(test)]
+#[test]
+fn world_crate_env_is_isolated_from_target_crate_env() {
+    let name = "__test_world_env_crate";
+    set_crate_env(name, vec![("OUT_DIR".into(), "/target/out".into())]);
+    set_world_crate_env(name, vec![("OUT_DIR".into(), "/host/out".into())]);
+    assert_eq!(crate_env_registered(name, "OUT_DIR").as_deref(), Some("/target/out"));
+    crate::macro_reg::set_world_builder(true);
+    let host_val = crate_env_registered(name, "OUT_DIR");
+    crate::macro_reg::set_world_builder(false);
+    assert_eq!(host_val.as_deref(), Some("/host/out"));
+
+    // A proc-macro crate whose target table has no OUT_DIR still finds its world OUT_DIR.
+    let pm = "__test_world_only_pm";
+    set_crate_env(pm, vec![("CARGO_PKG_NAME".into(), pm.into())]);
+    set_world_crate_env(pm, vec![("OUT_DIR".into(), "/pm/out".into())]);
+    assert_eq!(crate_env_registered(pm, "OUT_DIR").as_deref(), Some("/pm/out"));
 }
 
 /// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
@@ -754,6 +794,7 @@ pub(crate) unsafe fn reset_statics() {
     }
     if let Some(dir) = dir { let _ = std::env::set_current_dir(dir); }
     reset(&CRATE_ENV, relax_session::sync::Mutex::new(Vec::new()));
+    reset(&WORLD_CRATE_ENV, relax_session::sync::Mutex::new(Vec::new()));
     reset(&CONFIG_ENV, relax_session::sync::Mutex::new(Vec::new()));
     reset(&PROGRAM_PROCESS, Mutex::new(ProgramProcess { env: Vec::new(), dir: None }));
 }

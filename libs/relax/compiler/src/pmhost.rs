@@ -720,7 +720,7 @@ fn build_world_once(sess: &std::sync::Arc<crate::Session>, units: &[crate::macro
             for c in &u.cfgs {
                 cs.set.push(c.replace('"', ""));
             }
-            crate::crates::set_crate_env(&u.name, u.env.clone());
+            crate::crates::set_world_crate_env(&u.name, u.env.clone());
             struct AllowBoot(bool);
             impl Drop for AllowBoot {
                 fn drop(&mut self) {

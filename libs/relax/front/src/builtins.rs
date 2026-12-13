@@ -3065,12 +3065,12 @@ fn strip_elems(trees: Vec<TokenTree>, cfg: Option<&CfgSet>, variants: bool) -> V
 
 // ---------------------------------------------------------------- prescan
 
-/// A function-like proc macro run by the JIT host (not built in): called at item
-/// position, it may define `macro_rules!` (generic: nothing tells which ones do), so the crate's
-/// macro prescan runs it and keeps what it defines -- as rustc, where a proc macro's output
-/// macro_rules are visible to the items after it.
-pub fn prescan_hosted(name: &str) -> bool {
-    lookup(name) == Builtin::None && crate::macro_reg::bang_index(name).is_some()
+/// A function-like proc macro run by the JIT host (not built in) that `krate` can reach: called at
+/// item position, it may define `macro_rules!` (generic: nothing tells which ones do), so the
+/// crate's macro prescan runs it and keeps what it defines -- as rustc, where a proc macro's
+/// output macro_rules are visible to the items after it.
+pub fn prescan_hosted(krate: &str, name: &str) -> bool {
+    lookup(name) == Builtin::None && crate::macro_reg::bang_index_for(krate, name).is_some()
 }
 
 /// Macro definitions a hosted item macro creates (makepad's `script_err_gen!(name)` defines
@@ -3078,9 +3078,12 @@ pub fn prescan_hosted(name: &str) -> bool {
 pub fn prescan_defs(cfg: &CfgSet, name: &str, arg_src: &[u8], krate: &str) -> Vec<crate::macros::MacroDef> {
     let sess = &cfg.session;
     let v = Vec::new();
-    if !prescan_hosted(name) {
+    if lookup(name) != Builtin::None {
         return v;
     }
+    let Some(i) = crate::macro_reg::bang_index_for(krate, name) else {
+        return v;
+    };
     let mut toks = Vec::new();
     if crate::lexer::lex(arg_src, 2021, &mut toks).is_err() {
         return v;
@@ -3090,10 +3093,7 @@ pub fn prescan_defs(cfg: &CfgSet, name: &str, arg_src: &[u8], krate: &str) -> Ve
         Some(s) => s,
         None => return v,
     };
-    let r = match crate::macro_reg::bang_index_for(krate, name).or_else(|| crate::macro_reg::bang_index(name)) {
-        Some(i) => crate::macro_reg::run_bang_in(sess, krate, i, input, Span::DUMMY),
-        None => return v,
-    };
+    let r = crate::macro_reg::run_bang_in(sess, krate, i, input, Span::DUMMY);
     let text = match r.map(|ts| render(&ts)) {
         Ok(t) => t,
         Err(_) => return v,

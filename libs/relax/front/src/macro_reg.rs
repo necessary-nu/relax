@@ -153,6 +153,21 @@ pub fn hosted_reachable(krates: &[&str]) -> bool {
     })
 }
 
+/// Whether `krate`'s target dependency closure reaches any proc-macro unit in the registered
+/// graph (including one whose cfg-gated macros are only discovered after its build script).
+pub fn proc_macro_reachable(krate: &str) -> bool {
+    REG.with(|r| {
+        let mut b = r.borrow_mut();
+        let Some(reg) = b.as_mut() else { return false };
+        let proc_macros: Vec<usize> = reg.units.iter().enumerate().filter(|(_, u)| u.proc_macro).map(|(i, _)| i).collect();
+        if proc_macros.is_empty() {
+            return false;
+        }
+        let rc = reach(reg, krate, false);
+        proc_macros.into_iter().any(|u| rc.get(u).copied().unwrap_or(false))
+    })
+}
+
 /// Resolves proc-macro `name` of `kind` as crate `krate` sees it:
 /// Tier 1: direct proc-macro dependency of `krate`
 /// Tier 2: 1-hop library wrapper dependency of `krate` (`krate -> wrapper -> proc_macro`)

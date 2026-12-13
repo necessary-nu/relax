@@ -2071,7 +2071,9 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         // every crate's cfg set and env!() environment, then all of them scanned and parsed ahead
         // (preload.rs) while the loop below collects them in order
         for (ci, c) in g.crates.iter().enumerate() {
-            crate::crates::set_crate_env(&c.name, g.env[ci].clone());
+            if !(streaming && pending_script_crates[ci]) {
+                crate::crates::set_crate_env(&c.name, g.env[ci].clone());
+            }
         }
         prog.std_simd = crate::std_simd_wanted(g.crates.iter().map(|c| c.src_path.as_str()));
         // the program's checks are its root crate's (its profile's, above): std is compiled for them

@@ -247,6 +247,11 @@ impl PoolFailure {
 struct PoolState {
     cfg_pending: Vec<bool>,
     cfg_prefix: usize,
+    /// Streaming build scripts: false until the macro closure's build scripts have finished and
+    /// their outputs are registered (`macro_closure_done`). Crates that reach a proc-macro unit
+    /// wait for this before scanning (`prescan_defs`) or parsing, so no early scan builds the
+    /// proc-macro world with missing host cfgs or `OUT_DIR`.
+    macro_ready: bool,
     stopped: bool,
     planning: bool,
     /// Work the pool's threads owned ended in a panic (the plan, a scan, a parse): what it would
@@ -290,6 +295,7 @@ struct PoolState {
 
 pub struct Pool {
     cfgs: Arc<CfgSlots>,
+    macro_wait: Vec<bool>,
     pub demand_plan: Option<Arc<DemandPlan>>,
     /// A collected prefix can reuse a completed plan for the entire graph.
     plan_offset: usize,
@@ -342,10 +348,17 @@ impl Pool {
         }
     }
 
-    /// The demand outline may resolve hosted macros. Its final selection waits
-    /// for the registered host outputs as well as every target crate's cfg.
+    /// The demand outline and any crate that reaches a proc-macro unit may resolve hosted macros.
+    /// Wait for the registered host outputs as well as every target crate's cfg.
     pub fn macro_closure_done(&self, result: Result<(), String>) {
-        match result { Ok(()) => self.cfgs.arrived(), Err(e) => self.fail_external(&e) }
+        match result {
+            Ok(()) => {
+                self.st.lock().unwrap().macro_ready = true;
+                self.cfgs.arrived();
+                self.cv.notify_all();
+            }
+            Err(e) => self.fail_external(&e),
+        }
     }
 
     fn enqueue_root(st: &mut PoolState, ci: usize, c: &PreCrate) {
@@ -433,7 +446,7 @@ impl Pool {
                 return Err(why.load_error(format!("the load of crate {} cannot complete", self.crates[ci as usize].name)));
             }
             // the loader thread helps with scans (never with a parse: those must not wait on it)
-            if let Some(key) = Self::next_scan(&st, Some(ci as usize)) {
+            if let Some(key) = Self::next_scan(&st, &self.macro_wait, Some(ci as usize)) {
                 let key = st.scans.remove(&key).unwrap();
                 drop(st);
                 self.scan(key);
@@ -555,10 +568,10 @@ impl Pool {
         self.cv.notify_all();
     }
 
-    fn next_scan(st: &PoolState, loader: Option<usize>) -> Option<ScanPriority> {
+    fn next_scan(st: &PoolState, macro_wait: &[bool], loader: Option<usize>) -> Option<ScanPriority> {
         st.scans.iter().find(|(_, key)| {
             let ci = &key.0;
-            st.through.map_or(true, |t| *ci <= t as usize) && loader.map_or(true, |t| *ci <= t)
+            (st.macro_ready || !macro_wait[*ci]) && st.through.map_or(true, |t| *ci <= t as usize) && loader.map_or(true, |t| *ci <= t)
         }).map(|(priority, _)| *priority)
     }
 
@@ -832,11 +845,11 @@ impl Pool {
                 let mut st = self.st.lock().unwrap();
                 loop {
                     if st.stopped || st.failed.is_some() { return; }
-                    let scan = Self::next_scan(&st, None);
+                    let scan = Self::next_scan(&st, &self.macro_wait, None);
                     // Syntax, derives and file preparation run on workers. The loader
                     // validates recorded macro lookups in its exact textual environment
                     // before publishing definitions/imports, for both Rust and lowered input.
-                    let eligible = |ci: u32| st.parse_ready.contains(&ci) && st.through.map_or(true, |t| ci <= t);
+                    let eligible = |ci: u32| (st.macro_ready || !self.macro_wait[ci as usize]) && st.parse_ready.contains(&ci) && st.through.map_or(true, |t| ci <= t);
                     let ready = st.priority_crate.filter(|&ci| eligible(ci)).and_then(|ci| {
                         st.jobs.range((ci, std::cmp::Reverse(usize::MAX), 0)..=(ci, std::cmp::Reverse(0), u64::MAX)).next()
                     }).or_else(|| st.jobs.iter().find(|((ci, _, _), _)| eligible(*ci))).map(|(k, _)| *k);
@@ -1719,7 +1732,7 @@ fn scan_tokens(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cf
                         && toks[i + 1].kind == T::Not
                         && matches!(toks[i + 2].kind, T::OpenParen | T::OpenBracket | T::OpenBrace)
                         && dirs.last().map_or(false, |l| l.0 == depth && l.3)
-                        && crate::builtins::prescan_hosted(&String::from_utf8_lossy(text(i))) =>
+                        && crate::builtins::prescan_hosted(krate, &String::from_utf8_lossy(text(i))) =>
                 {
                     // item macros that may define macro_rules!: function-like proc macros of
                     // the JIT host called at item position (run here, their macro_rules! kept;
@@ -1900,9 +1913,11 @@ fn start_with_contexts_plan(sess: &std::sync::Arc<crate::Session>, crates: Vec<P
     }
     let pending_images = if planning { std::mem::replace(&mut restored, (0..n).map(|_| None).collect()) }
         else { (0..n).map(|_| None).collect() };
+    let macro_wait: Vec<bool> = crates.iter().map(|c| streaming && crate::macro_reg::proc_macro_reachable(&c.name)).collect();
     let mut st = PoolState {
         cfg_prefix: pending.iter().position(|&p| p).unwrap_or(n),
         cfg_pending: pending,
+        macro_ready: !streaming,
         stopped: false,
         planning,
         failed: None,
@@ -1939,7 +1954,7 @@ fn start_with_contexts_plan(sess: &std::sync::Arc<crate::Session>, crates: Vec<P
         }
         Pool::enqueue_root(&mut st, ci, c);
     }
-    let pool = Arc::new(Pool { cfgs, demand_plan, plan_offset, contexts, crates, parse: jobs >= 2, previous, sink: std::sync::OnceLock::new(), st: Mutex::new(st), cv: Condvar::new() });
+    let pool = Arc::new(Pool { cfgs, macro_wait, demand_plan, plan_offset, contexts, crates, parse: jobs >= 2, previous, sink: std::sync::OnceLock::new(), st: Mutex::new(st), cv: Condvar::new() });
     if let Some(plan) = &pool.demand_plan {
         let weak = Arc::downgrade(&pool);
         plan.on_early_publish(move || {
@@ -2083,6 +2098,73 @@ mod cold_tests {
             assert!(planner.join().unwrap(), "no plan can publish from partial cfgs");
         });
         for w in workers { w.join().unwrap(); }
+    }
+
+    #[test]
+    fn streaming_preload_waits_for_macro_closure_and_prescan_scopes_bang_macros() {
+        use crate::macro_reg::{Entry, Kind, Reg, UnitInfo, REG};
+        struct RestoreReg(Option<Reg>);
+        impl Drop for RestoreReg {
+            fn drop(&mut self) {
+                REG.with(|r| *r.borrow_mut() = self.0.take());
+            }
+        }
+        let prev = REG.with(|r| r.borrow().clone());
+        let _restore = RestoreReg(prev);
+
+        let dir = std::env::temp_dir().join(format!("relax-stream-macro-wait-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let std_file = dir.join("std.rs");
+        let app_file = dir.join("app.rs");
+        std::fs::write(&std_file, "pub const ARCH: &str = if cfg!(unix) { \"unix\" } else { \"other\" };\n").unwrap();
+        std::fs::write(&app_file, "pub fn main() {}\n").unwrap();
+
+        let unit = |name: &str, proc_macro: bool, deps: Vec<(usize, String)>| UnitInfo {
+            name: name.into(), src_path: String::new(), edition: 2021, features: Vec::new(),
+            deps, proc_macro, harness: false, registry: false, cfgs: Vec::new(), env: Vec::new(),
+        };
+        let mut reg = Reg::default();
+        reg.units = vec![
+            unit("rustversion", true, vec![]),
+            unit("other", false, vec![]),
+            unit("app", false, vec![(0, "rustversion".into())]),
+        ];
+        reg.macros = vec![("cfg".into(), Entry { unit: 0, fname: "cfg".into(), kind: Kind::Bang })];
+        reg.target_deps.insert(2, vec![(0, "rustversion".into())]);
+        REG.with(|r| *r.borrow_mut() = Some(reg));
+
+        assert!(!crate::builtins::prescan_hosted("std", "cfg"), "sysroot std must not resolve rustversion::cfg!");
+        assert!(!crate::builtins::prescan_hosted("other", "cfg"), "unrelated crate must not resolve rustversion::cfg!");
+        assert!(crate::builtins::prescan_hosted("app", "cfg"), "crate depending on rustversion resolves cfg!");
+        assert!(!crate::macro_reg::proc_macro_reachable("std"));
+        assert!(!crate::macro_reg::proc_macro_reachable("other"));
+        assert!(crate::macro_reg::proc_macro_reachable("app"));
+
+        let sess = Arc::new(crate::Session::default());
+        let cfg = CfgSet::host(&sess, &[]);
+        let mk = |name: &str, root: &std::path::Path| PreCrate {
+            name: name.into(), root: root.to_string_lossy().into_owned(), edition: 2021,
+            cfg: cfg.clone(), deps: vec![], image_deps: vec![], image_dep_names: vec![],
+            proc_macro: false, is_bin: false, harness: false,
+        };
+        let crates = vec![mk("std", &std_file), mk("app", &app_file)];
+        let (pool, workers) = start_preload_streaming(&sess, crates, &MacroTable::default(), None, false, Default::default(), vec![false, false]);
+        // `std` reaches no proc macro, so it scans and publishes even before macro_closure_done.
+        let std_ahead = pool.try_take_ahead(0).unwrap();
+        assert_eq!(std_ahead.name, "std");
+        // `app` reaches `rustversion`, so it must not scan until macro_closure_done signals.
+        {
+            let st = pool.st.lock().unwrap();
+            assert!(!st.macro_ready);
+            assert_eq!(st.scan_left[1], 1, "app must stay unscanned until macro_closure_done");
+        }
+        pool.macro_closure_done(Ok(()));
+        let app_ahead = pool.try_take_ahead(1).unwrap();
+        assert_eq!(app_ahead.name, "app");
+        pool.stop();
+        for w in workers { w.join().unwrap(); }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
