@@ -6,8 +6,11 @@
 //! that the macro needs a host.
 
 use crate::crates::CrateUnit;
+use crate::fxhash::HashMap as FxHashMap;
 use crate::pm::{Span, TokenStream};
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 /// Runs proc macros (an embedder's macro host).
 pub trait MacroRunner: Send + Sync {
@@ -112,22 +115,179 @@ impl Reg {
     }
 }
 
-/// The units in the dependency closure of the unit(s) named `krate` on one side, themselves
-/// included. A name no unit has (core, alloc, std, proc_macro: never cargo units) reaches nothing.
-fn reach<'a>(reg: &'a mut Reg, krate: &str, host: bool) -> &'a [bool] {
-    let key = (krate.to_string(), host);
-    if !reg.reach.contains_key(&key) {
-        let mut seen = vec![false; reg.units.len()];
-        let mut stack: Vec<usize> = (0..reg.units.len()).filter(|&i| reg.units[i].name == krate).collect();
-        while let Some(i) = stack.pop() {
-            if std::mem::replace(&mut seen[i], true) {
-                continue;
-            }
-            stack.extend(reg.caller_deps(i, host).iter().map(|d| d.0));
+/// Precomputed read-only indexes over a registered `Reg`, published as an immutable `Arc`
+/// whenever the registry changes so parallel parse workers read without locking or allocating.
+struct CrateReach {
+    units: Vec<usize>,
+    target_reach: Vec<bool>,
+    host_reach: Vec<bool>,
+    target_reaches_proc_macro: bool,
+}
+
+struct IndexedReg {
+    reg: Reg,
+    derives_by_name: FxHashMap<String, Vec<Entry>>,
+    bangs_by_name: FxHashMap<String, Vec<(usize, Entry)>>,
+    attrs_by_name: FxHashMap<String, Vec<Entry>>,
+    bang_by_entry: FxHashMap<(usize, String), usize>,
+    helpers_by_attr: FxHashMap<String, Vec<String>>,
+    derive_helpers_by_entry: FxHashMap<(usize, String), Vec<String>>,
+    crates: FxHashMap<String, CrateReach>,
+    all_macro_names: Vec<String>,
+    exported_by_krate: FxHashMap<String, Vec<(String, Entry)>>,
+}
+
+impl IndexedReg {
+    fn build(reg: Reg) -> Self {
+        let mut derives_by_name: FxHashMap<String, Vec<Entry>> = FxHashMap::default();
+        for (name, e) in &reg.derives {
+            derives_by_name.entry(name.clone()).or_default().push(e.clone());
         }
-        reg.reach.insert(key.clone(), seen);
+        let mut bangs_by_name: FxHashMap<String, Vec<(usize, Entry)>> = FxHashMap::default();
+        let mut attrs_by_name: FxHashMap<String, Vec<Entry>> = FxHashMap::default();
+        let mut bang_by_entry: FxHashMap<(usize, String), usize> = FxHashMap::default();
+        for (idx, (name, e)) in reg.macros.iter().enumerate() {
+            match e.kind {
+                Kind::Bang => {
+                    bangs_by_name.entry(name.clone()).or_default().push((idx, e.clone()));
+                    bang_by_entry.entry((e.unit, e.fname.clone())).or_insert(idx);
+                }
+                Kind::Attr => {
+                    attrs_by_name.entry(name.clone()).or_default().push(e.clone());
+                }
+                Kind::Derive => {}
+            }
+        }
+        let mut helpers_by_attr: FxHashMap<String, Vec<String>> = FxHashMap::default();
+        let mut helpers_by_unit_name: FxHashMap<(usize, &str), Vec<String>> = FxHashMap::default();
+        for (unit, d, hs) in &reg.helpers {
+            helpers_by_unit_name.entry((*unit, d.as_str())).or_default().extend(hs.iter().cloned());
+            for h in hs {
+                let ds = helpers_by_attr.entry(h.clone()).or_default();
+                if !ds.contains(d) {
+                    ds.push(d.clone());
+                }
+            }
+        }
+        let mut derive_helpers_by_entry: FxHashMap<(usize, String), Vec<String>> = FxHashMap::default();
+        for (name, e) in &reg.derives {
+            derive_helpers_by_entry.entry((e.unit, e.fname.clone())).or_insert_with(|| {
+                helpers_by_unit_name.get(&(e.unit, name.as_str())).cloned().unwrap_or_default()
+            });
+        }
+        let mut all_macro_names: Vec<String> = reg.derives.iter().chain(&reg.macros).map(|(n, _)| n.clone()).collect();
+        all_macro_names.sort_unstable();
+        all_macro_names.dedup();
+        let mut exported_by_krate: FxHashMap<String, Vec<(String, Entry)>> = FxHashMap::default();
+        for (n, e) in reg.derives.iter().chain(&reg.macros) {
+            if let Some(u) = reg.units.get(e.unit) {
+                exported_by_krate.entry(u.name.clone()).or_default().push((n.clone(), e.clone()));
+            }
+        }
+        let n = reg.units.len();
+        let mut units_by_name: FxHashMap<String, Vec<usize>> = FxHashMap::default();
+        for (i, u) in reg.units.iter().enumerate() {
+            units_by_name.entry(u.name.clone()).or_default().push(i);
+        }
+        let compute_reach = |seeds: &[usize], host: bool| -> Vec<bool> {
+            let mut seen = vec![false; n];
+            let mut stack: Vec<usize> = seeds.to_vec();
+            while let Some(i) = stack.pop() {
+                if i >= n || std::mem::replace(&mut seen[i], true) {
+                    continue;
+                }
+                stack.extend(reg.caller_deps(i, host).iter().map(|d| d.0));
+            }
+            seen
+        };
+        let mut crates: FxHashMap<String, CrateReach> = FxHashMap::with_capacity_and_hasher(units_by_name.len(), Default::default());
+        for (name, units) in units_by_name {
+            let target_reach = compute_reach(&units, false);
+            let host_reach = compute_reach(&units, true);
+            let target_reaches_proc_macro = reg.units.iter().enumerate().any(|(i, u)| u.proc_macro && target_reach[i]);
+            crates.insert(name, CrateReach { units, target_reach, host_reach, target_reaches_proc_macro });
+        }
+        Self {
+            reg,
+            derives_by_name,
+            bangs_by_name,
+            attrs_by_name,
+            bang_by_entry,
+            helpers_by_attr,
+            derive_helpers_by_entry,
+            crates,
+            all_macro_names,
+            exported_by_krate,
+        }
     }
-    &reg.reach[&key]
+
+    fn reach(&self, krate: &str, host: bool) -> &[bool] {
+        self.crates.get(krate).map_or(&[], |c| if host { &c.host_reach } else { &c.target_reach })
+    }
+
+    /// Resolves proc-macro `name` of `kind` as crate `krate` sees it:
+    /// Tier 1: direct proc-macro dependency of `krate`
+    /// Tier 2: 1-hop library wrapper dependency of `krate` (`krate -> wrapper -> proc_macro`)
+    /// Tier 3: transitive dependency closure of `krate`
+    /// A crate the macro world builds (`world_builder`) is the host side of its package and sees the
+    /// macros of its host dependencies, those the proc macro's features turn on.
+    fn resolve_entry(&self, krate: &str, name: &str, kind: Kind) -> Option<Entry> {
+        let host = world_builder();
+        match kind {
+            Kind::Derive => self.resolve_from_slice(krate, kind, host, self.derives_by_name.get(name)?.as_slice()).cloned(),
+            Kind::Attr => self.resolve_from_slice(krate, kind, host, self.attrs_by_name.get(name)?.as_slice()).cloned(),
+            Kind::Bang => {
+                let hits = self.bangs_by_name.get(name)?;
+                self.resolve_bang_hit(krate, host, hits).map(|(_, e)| e.clone())
+            }
+        }
+    }
+
+    fn resolve_from_slice<'a>(&self, krate: &str, kind: Kind, host: bool, hits: &'a [Entry]) -> Option<&'a Entry> {
+        if hits.is_empty() {
+            return None;
+        }
+        let Some(cr) = (!krate.is_empty()).then(|| self.crates.get(krate)).flatten() else {
+            // Only callers without a crate context use the global registry. A
+            // sysroot crate absent from this graph has no proc-macro dependencies.
+            return if krate.is_empty() && kind != Kind::Attr { hits.first() } else { None };
+        };
+        let rc = if host { &cr.host_reach } else { &cr.target_reach };
+        if hits.len() == 1 {
+            let e = &hits[0];
+            return rc.get(e.unit).copied().unwrap_or(false).then_some(e);
+        }
+        let u_idxs = &cr.units;
+        if let Some(e) = hits.iter().find(|e| u_idxs.contains(&e.unit) || u_idxs.iter().any(|&u| self.reg.caller_deps(u, host).iter().any(|&(d, _)| d == e.unit))) {
+            return Some(e);
+        }
+        if let Some(e) = hits.iter().find(|e| u_idxs.iter().any(|&u| self.reg.caller_deps(u, host).iter().any(|&(d, _)| self.reg.caller_deps(d, host).iter().any(|&(dd, _)| dd == e.unit)))) {
+            return Some(e);
+        }
+        hits.iter().find(|e| rc.get(e.unit).copied().unwrap_or(false))
+    }
+
+    fn resolve_bang_hit<'a>(&self, krate: &str, host: bool, hits: &'a [(usize, Entry)]) -> Option<&'a (usize, Entry)> {
+        if hits.is_empty() {
+            return None;
+        }
+        let Some(cr) = (!krate.is_empty()).then(|| self.crates.get(krate)).flatten() else {
+            return if krate.is_empty() { hits.first() } else { None };
+        };
+        let rc = if host { &cr.host_reach } else { &cr.target_reach };
+        if hits.len() == 1 {
+            let h = &hits[0];
+            return rc.get(h.1.unit).copied().unwrap_or(false).then_some(h);
+        }
+        let u_idxs = &cr.units;
+        if let Some(h) = hits.iter().find(|(_, e)| u_idxs.contains(&e.unit) || u_idxs.iter().any(|&u| self.reg.caller_deps(u, host).iter().any(|&(d, _)| d == e.unit))) {
+            return Some(h);
+        }
+        if let Some(h) = hits.iter().find(|(_, e)| u_idxs.iter().any(|&u| self.reg.caller_deps(u, host).iter().any(|&(d, _)| self.reg.caller_deps(d, host).iter().any(|&(dd, _)| dd == e.unit)))) {
+            return Some(h);
+        }
+        hits.iter().find(|(_, e)| rc.get(e.unit).copied().unwrap_or(false))
+    }
 }
 
 /// Can a macro lookup from one of `krates` land on a hosted entry (one the runner has no
@@ -136,71 +296,26 @@ fn reach<'a>(reg: &'a mut Reg, krate: &str, host: bool) -> &'a [bool] {
 /// graph only, so it is the same answer whether the load parsed those crates or restored them
 /// (relax issue 223: a live session that restored its crates ran none of their hosted macros).
 pub fn hosted_reachable(krates: &[&str]) -> bool {
-    // (the entries are asked outside REG's lock: the runner's answer reads a graph of its own)
-    let entries = REG.with(|r| r.borrow().as_ref().map(|reg| reg.derives.iter().chain(&reg.macros).map(|(_, e)| e.clone()).collect::<Vec<_>>()).unwrap_or_default());
+    // (the entries are asked outside any lock: the runner's answer reads a graph of its own)
+    let Some(snap) = snapshot() else { return false };
     let runner = RUNNER.get();
-    let hosted: Vec<usize> = entries.iter().filter(|e| !runner.is_some_and(|x| x.native(e))).map(|e| e.unit).collect();
+    let hosted: Vec<usize> = snap.reg.derives.iter().chain(&snap.reg.macros)
+        .filter(|(_, e)| !runner.is_some_and(|x| x.native(e)))
+        .map(|(_, e)| e.unit)
+        .collect();
     if hosted.is_empty() {
         return false;
     }
-    REG.with(|r| {
-        let mut b = r.borrow_mut();
-        let Some(reg) = b.as_mut() else { return false };
-        krates.iter().any(|k| {
-            let rc = reach(reg, k, false);
-            hosted.iter().any(|&u| rc.get(u).copied().unwrap_or(false))
-        })
+    krates.iter().any(|k| {
+        let rc = snap.reach(k, false);
+        hosted.iter().any(|&u| rc.get(u).copied().unwrap_or(false))
     })
 }
 
 /// Whether `krate`'s target dependency closure reaches any proc-macro unit in the registered
 /// graph (including one whose cfg-gated macros are only discovered after its build script).
 pub fn proc_macro_reachable(krate: &str) -> bool {
-    REG.with(|r| {
-        let mut b = r.borrow_mut();
-        let Some(reg) = b.as_mut() else { return false };
-        let proc_macros: Vec<usize> = reg.units.iter().enumerate().filter(|(_, u)| u.proc_macro).map(|(i, _)| i).collect();
-        if proc_macros.is_empty() {
-            return false;
-        }
-        let rc = reach(reg, krate, false);
-        proc_macros.into_iter().any(|u| rc.get(u).copied().unwrap_or(false))
-    })
-}
-
-/// Resolves proc-macro `name` of `kind` as crate `krate` sees it:
-/// Tier 1: direct proc-macro dependency of `krate`
-/// Tier 2: 1-hop library wrapper dependency of `krate` (`krate -> wrapper -> proc_macro`)
-/// Tier 3: transitive dependency closure of `krate`
-/// A crate the macro world builds (`world_builder`) is the host side of its package and sees the
-/// macros of its host dependencies, those the proc macro's features turn on.
-fn resolve_entry(reg: &mut Reg, krate: &str, name: &str, kind: Kind) -> Option<Entry> {
-    let host = world_builder();
-    let hits: Vec<Entry> = match kind {
-        Kind::Derive => reg.derives.iter().filter(|(n, _)| n == name).map(|x| x.1.clone()).collect(),
-        _ => reg.macros.iter().filter(|(n, e)| n == name && e.kind == kind).map(|x| x.1.clone()).collect(),
-    };
-    if hits.is_empty() {
-        return None;
-    }
-    let u_idxs: Vec<usize> = if krate.is_empty() {
-        Vec::new()
-    } else {
-        (0..reg.units.len()).filter(|&i| reg.units[i].name == krate).collect()
-    };
-    if u_idxs.is_empty() {
-        // Only callers without a crate context use the global registry. A
-        // sysroot crate absent from this graph has no proc-macro dependencies.
-        return if krate.is_empty() && kind != Kind::Attr { hits.into_iter().next() } else { None };
-    }
-    if let Some(e) = hits.iter().find(|e| u_idxs.contains(&e.unit) || u_idxs.iter().any(|&u| reg.caller_deps(u, host).iter().any(|&(d, _)| d == e.unit))) {
-        return Some(e.clone());
-    }
-    if let Some(e) = hits.iter().find(|e| u_idxs.iter().any(|&u| reg.caller_deps(u, host).iter().any(|&(d, _)| reg.caller_deps(d, host).iter().any(|&(dd, _)| dd == e.unit)))) {
-        return Some(e.clone());
-    }
-    let rc = reach(reg, krate, host);
-    hits.into_iter().find(|e| rc[e.unit])
+    with_reg(|r| r.crates.get(krate).is_some_and(|c| c.target_reaches_proc_macro)).unwrap_or(false)
 }
 
 /// Attribute macro `name` as crate `krate` sees it: an entry of a proc-macro crate in `krate`'s
@@ -210,44 +325,30 @@ fn resolve_entry(reg: &mut Reg, krate: &str, name: &str, kind: Kind) -> Option<E
 /// `instability` crate, which exports an attribute macro of that name.
 pub(crate) fn attr_entry_for(krate: &str, name: &str) -> Option<Entry> {
     if in_world() { return None; }
-    REG.with(|r| {
-        let mut b = r.borrow_mut();
-        resolve_entry(b.as_mut()?, krate, name, Kind::Attr)
-    })
+    with_reg(|r| r.resolve_entry(krate, name, Kind::Attr)).flatten()
 }
 
 /// The names of the registered proc macros (derives, function-like and attribute macros), each
 /// once: what any module can export in the macro namespace besides its `macro_rules!`.
 pub(crate) fn proc_macro_names() -> Vec<String> {
     if in_world() { return Vec::new(); }
-    REG.with(|r| {
-        let r = r.borrow();
-        let Some(r) = r.as_ref() else { return Vec::new() };
-        let mut names: Vec<String> = r.derives.iter().chain(&r.macros).map(|(n, _)| n.clone()).collect();
-        names.sort_unstable();
-        names.dedup();
-        names
-    })
+    with_reg(|r| r.all_macro_names.clone()).unwrap_or_default()
 }
 
 /// Every proc macro this crate itself exports, in the order `exported_proc_macro` searches them.
 pub(crate) fn exported_proc_macros(krate: &str) -> Vec<(String, Entry)> {
     if in_world() { return Vec::new(); }
-    REG.with(|r| {
-        let r = r.borrow();
-        let Some(r) = r.as_ref() else { return Vec::new() };
-        r.derives.iter().chain(&r.macros).filter(|(_, e)| r.units[e.unit].name == krate).cloned().collect()
-    })
+    with_reg(|r| r.exported_by_krate.get(krate).cloned().unwrap_or_default()).unwrap_or_default()
 }
 
 /// A proc macro exported by this crate itself, rather than by a dependency.
 pub(crate) fn exported_proc_macro(krate: &str, name: &str, kind: Kind) -> Option<Entry> {
     if in_world() { return None; }
-    REG.with(|r| {
-        let r = r.borrow();
-        let r = r.as_ref()?;
-        r.derives.iter().chain(&r.macros).find(|(n, e)| n == name && e.kind == kind && r.units[e.unit].name == krate).map(|(_, e)| e.clone())
-    })
+    with_reg(|r| {
+        r.exported_by_krate.get(krate)?.iter()
+            .find(|(n, e)| n == name && e.kind == kind)
+            .map(|(_, e)| e.clone())
+    }).flatten()
 }
 
 /// Boot cost of the host (for the measurements in builtins-lane.md).
@@ -502,10 +603,9 @@ pub fn call_krate_env(key: &str) -> Option<String> {
     }
     // the crate's cargo variables, then cargo's `[env]` configuration (rustc, which runs the
     // macro, has both); the caller falls back to the process environment
-    let own = REG.with(|r| {
-        let b = r.borrow();
-        let reg = b.as_ref()?;
-        let u = reg.units.iter().find(|u| u.name == krate)?;
+    let own = with_reg(|r| {
+        let idx = *r.crates.get(&krate)?.units.first()?;
+        let u = &r.reg.units[idx];
         if let Some((_, v)) = u.env.iter().find(|(k, _)| k == key) {
             return Some(v.clone());
         }
@@ -523,7 +623,7 @@ pub fn call_krate_env(key: &str) -> Option<String> {
             "CARGO_PKG_NAME" => Some(crate::crates::base_crate_name(&krate).replace('_', "-")),
             _ => None,
         }
-    });
+    }).flatten();
     own.or_else(|| {
         // cargo's `[env]`: a checkout's configuration, in no key; noted as the crate's late input
         // (present or absent: another checkout may set it), checked by its stores' ledgers
@@ -542,7 +642,112 @@ impl<T> Shared<T> {
     }
 }
 
-pub static REG: Shared<Reg> = Shared(relax_session::sync::Mutex::new(RefCell::new(None)));
+/// Monotonic generation across process lifetime (never reset even across `reset_statics`,
+/// so thread-local snapshot caches always invalidate when `REG` is replaced or reset).
+static NEXT_REG_GEN: AtomicU64 = AtomicU64::new(1);
+
+crate::memo_local! {
+    static TLS_REG: RefCell<(u64, Option<Arc<IndexedReg>>)>;
+}
+
+/// Access handle passed to `REG.with(...)` closures; preserves `borrow()` / `borrow_mut()`
+/// compatibility while automatically republishing the immutable `Arc<IndexedReg>` on mutation.
+pub struct RegCell<'a> {
+    cell: &'a RefCell<Option<Reg>>,
+    dirty: Cell<bool>,
+}
+
+impl<'a> RegCell<'a> {
+    pub fn borrow(&self) -> std::cell::Ref<'_, Option<Reg>> {
+        self.cell.borrow()
+    }
+    pub fn borrow_mut(&self) -> std::cell::RefMut<'_, Option<Reg>> {
+        self.dirty.set(true);
+        self.cell.borrow_mut()
+    }
+}
+
+pub struct SharedReg {
+    state: relax_session::sync::Mutex<RefCell<Option<Reg>>>,
+    snap: RwLock<Option<Arc<IndexedReg>>>,
+    gen: AtomicU64,
+}
+
+impl SharedReg {
+    const fn new() -> Self {
+        Self {
+            state: relax_session::sync::Mutex::new(RefCell::new(None)),
+            snap: RwLock::new(None),
+            gen: AtomicU64::new(1),
+        }
+    }
+    fn fresh() -> Self {
+        let g = NEXT_REG_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+        Self {
+            state: relax_session::sync::Mutex::new(RefCell::new(None)),
+            snap: RwLock::new(None),
+            gen: AtomicU64::new(g),
+        }
+    }
+    fn publish_locked(&self, reg: Option<&Reg>) {
+        let next = reg.cloned().map(|r| Arc::new(IndexedReg::build(r)));
+        let mut w = self.snap.write().unwrap_or_else(|e| e.into_inner());
+        *w = next;
+        let g = NEXT_REG_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+        self.gen.store(g, Ordering::Release);
+    }
+    pub fn with<R>(&self, f: impl FnOnce(&RegCell<'_>) -> R) -> R {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let rc = RegCell { cell: &guard, dirty: Cell::new(false) };
+        let r = f(&rc);
+        if rc.dirty.get() {
+            self.publish_locked(guard.borrow().as_ref());
+        }
+        r
+    }
+}
+
+pub static REG: SharedReg = SharedReg::new();
+
+#[inline]
+fn with_reg<R>(f: impl FnOnce(&IndexedReg) -> R) -> Option<R> {
+    let g = REG.gen.load(Ordering::Acquire);
+    TLS_REG.with(|cell| {
+        {
+            let b = cell.borrow();
+            if b.0 == g {
+                return b.1.as_deref().map(f);
+            }
+        }
+        let (new_g, s) = {
+            let guard = REG.snap.read().unwrap_or_else(|e| e.into_inner());
+            (REG.gen.load(Ordering::Acquire), guard.clone())
+        };
+        let mut b = cell.borrow_mut();
+        *b = (new_g, s);
+        b.1.as_deref().map(f)
+    })
+}
+
+#[inline]
+fn snapshot() -> Option<Arc<IndexedReg>> {
+    let g = REG.gen.load(Ordering::Acquire);
+    TLS_REG.with(|cell| {
+        {
+            let b = cell.borrow();
+            if b.0 == g {
+                return b.1.clone();
+            }
+        }
+        let (new_g, s) = {
+            let guard = REG.snap.read().unwrap_or_else(|e| e.into_inner());
+            (REG.gen.load(Ordering::Acquire), guard.clone())
+        };
+        let mut b = cell.borrow_mut();
+        *b = (new_g, s.clone());
+        s
+    })
+}
 
 /// Registrations run one at a time, from their clone of REG to their write. A domain started into
 /// a running program registers its graph on its own load thread (the HAL host starts one per
@@ -578,8 +783,8 @@ fn register_step(step: RegisterStep) {
 /// A registry and registration lock of a test's own (the process's REG is replaced by any other
 /// test's load at any time).
 #[cfg(test)]
-fn test_registry() -> (Shared<Reg>, relax_session::sync::Mutex<()>) {
-    (Shared(relax_session::sync::Mutex::new(RefCell::new(None))), relax_session::sync::Mutex::new(()))
+fn test_registry() -> (SharedReg, relax_session::sync::Mutex<()>) {
+    (SharedReg::fresh(), relax_session::sync::Mutex::new(()))
 }
 
 static STATS_CELL: Shared<HostStats> = Shared(relax_session::sync::Mutex::new(RefCell::new(None)));
@@ -622,7 +827,7 @@ pub fn bang_index(name: &str) -> Option<usize> {
     if in_world() {
         return None;
     }
-    REG.with(|r| r.borrow().as_ref().and_then(|r| r.macros.iter().position(|(n, e)| n == name && e.kind == Kind::Bang)))
+    with_reg(|r| r.bangs_by_name.get(name).and_then(|v| v.first().map(|&(i, _)| i))).flatten()
 }
 
 /// Index of the function-like proc macro whose entry point is `entry`.
@@ -630,7 +835,7 @@ pub fn bang_index_of(entry: &Entry) -> Option<usize> {
     if in_world() {
         return None;
     }
-    REG.with(|r| r.borrow().as_ref().and_then(|r| r.macros.iter().position(|(_, e)| e.kind == Kind::Bang && e.unit == entry.unit && e.fname == entry.fname)))
+    with_reg(|r| r.bang_by_entry.get(&(entry.unit, entry.fname.clone())).copied()).flatten()
 }
 
 /// Index of function-like proc macro `name` as crate `krate` sees it (`resolve_entry`).
@@ -638,16 +843,15 @@ pub fn bang_index_for(krate: &str, name: &str) -> Option<usize> {
     if in_world() {
         return None;
     }
-    REG.with(|r| {
-        let mut b = r.borrow_mut();
-        let reg = b.as_mut()?;
-        let e = resolve_entry(reg, krate, name, Kind::Bang)?;
-        reg.macros.iter().position(|(n, ex)| n == name && ex.unit == e.unit && ex.fname == e.fname && ex.kind == Kind::Bang)
-    })
+    let host = world_builder();
+    with_reg(|r| {
+        let hits = r.bangs_by_name.get(name)?;
+        r.resolve_bang_hit(krate, host, hits).map(|&(i, _)| i)
+    }).flatten()
 }
 
 pub fn bang_name(i: usize) -> Option<String> {
-    REG.with(|r| r.borrow().as_ref().and_then(|r| r.macros.get(i).map(|x| x.0.clone())))
+    with_reg(|r| r.reg.macros.get(i).map(|x| x.0.clone())).flatten()
 }
 
 /// Hosted proc macros re-run on every edited input unless their package is a
@@ -669,24 +873,26 @@ fn pure_crate(name: &str) -> bool {
     PURE_CRATES.get().is_some_and(|c| c.contains(&name))
 }
 pub fn reusable_bang(i: usize) -> bool {
-    let entry = REG.with(|r| r.borrow().as_ref().and_then(|r| r.macros.get(i).map(|(_, e)| e.clone())));
+    let entry = with_reg(|r| r.reg.macros.get(i).map(|(_, e)| e.clone())).flatten();
     entry.as_ref().is_some_and(|e| RUNNER.get().is_some_and(|r| r.reusable(e)))
 }
 pub fn reusable_derive(name: &str) -> bool {
-    let (entry, pure) = REG.with(|r| r.borrow().as_ref().and_then(|r| r.derives.iter().find(|(n, _)| n == name)
-        .map(|(_, e)| (Some(e.clone()), pure_crate(&r.units[e.unit].name)))).unwrap_or((None, false)));
+    let (entry, pure) = with_reg(|r| {
+        r.derives_by_name.get(name).and_then(|v| v.first())
+            .map(|e| (Some(e.clone()), pure_crate(&r.reg.units[e.unit].name)))
+    }).flatten().unwrap_or((None, false));
     pure || entry.as_ref().is_some_and(|e| RUNNER.get().is_some_and(|r| r.reusable(e)))
 }
 
 /// Is the resolved attribute a pure token transform (derive rule)?
 pub fn reusable_attr(entry: &Entry) -> bool {
-    let pure = REG.with(|r| r.borrow().as_ref().is_some_and(|r| pure_crate(&r.units[entry.unit].name)));
+    let pure = with_reg(|r| pure_crate(&r.reg.units[entry.unit].name)).unwrap_or(false);
     pure || RUNNER.get().is_some_and(|r| r.reusable(entry))
 }
 
 /// Runs function-like proc macro `i` (bang_index) on `input` in crate `krate`.
 pub fn run_bang_in(sess: &std::sync::Arc<crate::Session>, krate: &str, i: usize, input: TokenStream, call_span: Span) -> Result<TokenStream, String> {
-    let e = REG.with(|r| r.borrow().as_ref().and_then(|r| r.macros.get(i).map(|x| x.1.clone()))).ok_or("unknown proc macro")?;
+    let e = with_reg(|r| r.reg.macros.get(i).map(|x| x.1.clone())).flatten().ok_or("unknown proc macro")?;
     if in_world() {
         return Err("a proc macro used while the macro world itself is being built".to_string());
     }
@@ -729,7 +935,7 @@ fn register(sess: &std::sync::Arc<crate::Session>, units: &[CrateUnit], std_dir:
 
 /// `register`'s update of the registry in `cell`, one registration at a time behind `one` (REG
 /// and REGISTER; a test passes its own).
-fn register_in(cell: &Shared<Reg>, one: &relax_session::sync::Mutex<()>, sess: &std::sync::Arc<crate::Session>, units: &[CrateUnit], std_dir: &str, additive: bool) {
+fn register_in(cell: &SharedReg, one: &relax_session::sync::Mutex<()>, sess: &std::sync::Arc<crate::Session>, units: &[CrateUnit], std_dir: &str, additive: bool) {
     #[cfg(test)]
     register_step(RegisterStep::Locking);
     // a registration that panicked wrote nothing: the registry is as it was
@@ -917,9 +1123,10 @@ fn a_macro_world_crate_resolves_macros_through_its_host_dependencies() {
     // the lookup derive_entry makes, on this registry: REG is the process's, and another test's
     // load replaces it (register_and_strip) whenever it runs, between a swap here and a lookup too
     // (a tests bucket of 11-26: the lookup ran on another test's registry)
-    let program = resolve_entry(&mut reg, "shared", "Rate", Kind::Derive).map(|e| e.unit);
+    let idx = IndexedReg::build(reg);
+    let program = idx.resolve_entry("shared", "Rate", Kind::Derive).map(|e| e.unit);
     set_world_builder(true);
-    let world = resolve_entry(&mut reg, "shared", "Rate", Kind::Derive).map(|e| e.unit);
+    let world = idx.resolve_entry("shared", "Rate", Kind::Derive).map(|e| e.unit);
     set_world_builder(false);
     assert_eq!(program, None, "the program's shared has no derive crate in reach");
     assert_eq!(world, Some(3), "the macro world's shared reaches the derive through its host dependencies");
@@ -1035,9 +1242,8 @@ pub fn macro_closure_reaches(names: &[&str]) -> bool {
 /// The registered graph's proc-macro crates and everything they depend on (the crates a macro
 /// world loads), by name.
 pub fn macro_closure_names() -> Vec<String> {
-    REG.with(|r| {
-        let b = r.borrow();
-        let Some(reg) = b.as_ref() else { return Vec::new() };
+    with_reg(|snap| {
+        let reg = &snap.reg;
         let mut seen = vec![false; reg.units.len()];
         let mut stack: Vec<usize> = (0..reg.units.len()).filter(|&i| reg.units[i].proc_macro).collect();
         let mut out = Vec::new();
@@ -1047,7 +1253,7 @@ pub fn macro_closure_names() -> Vec<String> {
             stack.extend(reg.units[i].deps.iter().map(|(d, _)| *d));
         }
         out
-    })
+    }).unwrap_or_default()
 }
 
 /// The boot driver's load will expand macros (it is not a warm restore of the whole program):
@@ -1117,32 +1323,47 @@ fn strip_host_only(units: &mut [CrateUnit], std_dir: &str) {
 
 /// Is `name` a derive or proc macro of a registered proc-macro crate?
 pub fn has_macro(name: &str) -> bool {
-    REG.with(|r| r.borrow().as_ref().map_or(false, |r| r.derives.iter().chain(r.macros.iter()).any(|(n, _)| n == name)))
+    with_reg(|r| {
+        r.derives_by_name.contains_key(name)
+            || r.bangs_by_name.contains_key(name)
+            || r.attrs_by_name.contains_key(name)
+    }).unwrap_or(false)
+}
+
+/// Whether any proc macro of `kind` is registered in the current graph.
+pub(crate) fn any_kind(kind: Kind) -> bool {
+    with_reg(|r| match kind {
+        Kind::Derive => !r.derives_by_name.is_empty(),
+        Kind::Bang => !r.bangs_by_name.is_empty(),
+        Kind::Attr => !r.attrs_by_name.is_empty(),
+    }).unwrap_or(false)
 }
 
 /// A bare derive shared by different graph entries needs invocation-site
 /// resolution; dependency distance cannot identify the imported macro.
 pub(crate) fn has_derive_collision(name: &str) -> bool {
-    REG.with(|r| r.borrow().as_ref().is_some_and(|r| r.derives.iter().filter(|(n, _)| n == name).take(2).count() > 1))
+    with_reg(|r| r.derives_by_name.get(name).is_some_and(|v| v.len() > 1)).unwrap_or(false)
 }
 
 /// Is `name` an attribute macro of a registered proc-macro crate?
 /// Whether `entry` is one of relax-api-macro's, whose hint attributes Relax reads itself
 /// (item_hints).
 pub(crate) fn relax_api_entry(entry: &Entry) -> bool {
-    REG.with(|r| r.borrow().as_ref().is_some_and(|r| r.units.get(entry.unit).is_some_and(|u| u.name == "relax_api_macro")))
+    with_reg(|r| r.reg.units.get(entry.unit).is_some_and(|u| u.name == "relax_api_macro")).unwrap_or(false)
 }
 
 pub fn has_attr(name: &str) -> bool {
-    REG.with(|r| r.borrow().as_ref().map_or(false, |r| r.macros.iter().any(|(n, e)| n == name && e.kind == Kind::Attr)))
+    with_reg(|r| r.attrs_by_name.contains_key(name)).unwrap_or(false)
 }
 
 /// Outlining may run only source-matched linked implementations. Other hosts
 /// can observe arbitrary external state and retain the conservative fallback.
 pub fn outline_native(name: &str, kind: Kind) -> bool {
-    let entry = REG.with(|r| r.borrow().as_ref().and_then(|r| {
-        r.derives.iter().chain(&r.macros).find(|(n, e)| n == name && e.kind == kind).map(|(_, e)| e.clone())
-    }));
+    let entry = with_reg(|r| match kind {
+        Kind::Derive => r.derives_by_name.get(name).and_then(|v| v.first()).cloned(),
+        Kind::Bang => r.bangs_by_name.get(name).and_then(|v| v.first()).map(|(_, e)| e.clone()),
+        Kind::Attr => r.attrs_by_name.get(name).and_then(|v| v.first()).cloned(),
+    }).flatten();
     entry.as_ref().is_some_and(outline_native_entry)
 }
 
@@ -1154,19 +1375,20 @@ pub(crate) fn outline_native_entry(entry: &Entry) -> bool {
 /// revoke that certification without changing the macro's exported name; demand
 /// records must then be rebuilt using the current expansion policy.
 pub fn outline_identity() -> u128 {
-    let (entries, helpers) = REG.with(|r| r.borrow().as_ref().map(|r| (
-        r.derives.iter().chain(&r.macros).map(|(name, entry)|
-            (name.clone(), entry.clone(), r.units[entry.unit].src_path.clone())).collect::<Vec<_>>(),
-        r.helpers.iter().map(|(unit, name, attrs)| (r.units[*unit].src_path.clone(), name.clone(), attrs.clone())).collect::<Vec<_>>(),
-    )).unwrap_or_default());
+    let snap = snapshot();
     let mut hash = crate::sip::Sip128::new();
-    for (name, entry, source) in entries {
-        hash.str(&name); hash.str(&crate::dirs::anchored(&source)); hash.str(&entry.fname); hash.u8(entry.kind as u8);
-        hash.u8(RUNNER.get().is_some_and(|r| r.native(&entry)) as u8);
-    }
-    for (source, name, attributes) in helpers {
-        hash.str(&crate::dirs::anchored(&source)); hash.str(&name); hash.u32(attributes.len() as u32);
-        for attribute in attributes { hash.str(&attribute); }
+    if let Some(snap) = snap {
+        let r = &snap.reg;
+        for (name, entry) in r.derives.iter().chain(&r.macros) {
+            let source = &r.units[entry.unit].src_path;
+            hash.str(name); hash.str(&crate::dirs::anchored(source)); hash.str(&entry.fname); hash.u8(entry.kind as u8);
+            hash.u8(RUNNER.get().is_some_and(|runner| runner.native(entry)) as u8);
+        }
+        for (unit, name, attributes) in &r.helpers {
+            let source = &r.units[*unit].src_path;
+            hash.str(&crate::dirs::anchored(source)); hash.str(name); hash.u32(attributes.len() as u32);
+            for attribute in attributes { hash.str(attribute); }
+        }
     }
     hash.finish128()
 }
@@ -1175,17 +1397,29 @@ pub fn outline_identity() -> u128 {
 /// The helper attributes of the derive `entry` names (`attributes(..)` of its
 /// `#[proc_macro_derive]`); None when the registry holds no such derive, so its helpers are not known.
 pub(crate) fn derive_helpers(entry: &Entry) -> Option<Vec<String>> {
-    REG.with(|r| {
-        let r = r.borrow();
-        let r = r.as_ref()?;
-        let (name, _) = r.derives.iter().find(|(_, e)| e.unit == entry.unit && e.fname == entry.fname)?;
-        Some(r.helpers.iter().filter(|(unit, n, _)| *unit == entry.unit && n == name).flat_map(|(_, _, hs)| hs.iter().cloned()).collect())
-    })
+    with_reg(|r| r.derive_helpers_by_entry.get(&(entry.unit, entry.fname.clone())).cloned()).flatten()
 }
 
 /// Is `name` a helper attribute of one of `derives` (then `#[name]` is inert there, not a macro)?
 pub fn is_derive_helper(name: &str, derives: &[String]) -> bool {
-    REG.with(|r| r.borrow().as_ref().map_or(false, |r| r.helpers.iter().any(|(_, d, hs)| derives.contains(d) && hs.iter().any(|h| h == name))))
+    if derives.is_empty() {
+        return false;
+    }
+    with_reg(|r| {
+        r.helpers_by_attr.get(name).is_some_and(|ds| ds.iter().any(|d| derives.contains(d)))
+    }).unwrap_or(false)
+}
+
+/// Whether `name` is declared as a helper attribute by any registered derive.
+pub(crate) fn is_any_derive_helper(name: &str) -> bool {
+    with_reg(|r| r.helpers_by_attr.contains_key(name)).unwrap_or(false)
+}
+
+/// Whether `name` is a helper attribute of `derive`.
+pub(crate) fn is_derive_helper_of(name: &str, derive: &str) -> bool {
+    with_reg(|r| {
+        r.helpers_by_attr.get(name).is_some_and(|ds| ds.iter().any(|d| d == derive))
+    }).unwrap_or(false)
 }
 
 /// Runs the resolved attribute macro, with `krate` as the calling crate, on its arguments
@@ -1206,7 +1440,7 @@ pub fn run_attr(sess: &std::sync::Arc<crate::Session>, krate: &str, e: &Entry, a
 
 /// Is `name` a derive of a registered proc-macro crate?
 pub fn has_derive(name: &str) -> bool {
-    REG.with(|r| r.borrow().as_ref().map_or(false, |r| r.derives.iter().any(|(n, _)| n == name)))
+    with_reg(|r| r.derives_by_name.contains_key(name)).unwrap_or(false)
 }
 
 /// Collects the `macro_rules!` definitions of a crate for proc-macro entry discovery: its root
@@ -1505,20 +1739,17 @@ pub fn derive_entry(krate: &str, name: &str) -> Option<Entry> {
     if in_world() {
         return None;
     }
-    REG.with(|r| {
-        let mut b = r.borrow_mut();
-        resolve_entry(b.as_mut()?, krate, name, Kind::Derive)
-    })
+    with_reg(|r| r.resolve_entry(krate, name, Kind::Derive)).flatten()
 }
 
 /// The edition of the crate that defines proc macro `e` (0: not registered).
 pub fn entry_edition(e: &Entry) -> u16 {
-    REG.with(|r| r.borrow().as_ref().and_then(|r| r.units.get(e.unit)).map_or(0, |u| u.edition))
+    with_reg(|r| r.reg.units.get(e.unit).map_or(0, |u| u.edition)).unwrap_or(0)
 }
 
 /// The edition of the crate that defines function-like proc macro `i` (bang_index).
 pub fn bang_edition(i: usize) -> u16 {
-    REG.with(|r| r.borrow().as_ref().and_then(|r| r.units.get(r.macros.get(i)?.1.unit)).map_or(0, |u| u.edition))
+    with_reg(|r| r.reg.units.get(r.reg.macros.get(i)?.1.unit).map(|u| u.edition)).flatten().unwrap_or(0)
 }
 
 pub(crate) fn run_derive_entry(sess: &std::sync::Arc<crate::Session>, krate: &str, name: &str, e: &Entry, item: &TokenStream, call_span: Span) -> Result<TokenStream, String> {
@@ -1538,6 +1769,7 @@ pub(crate) fn run_derive_entry(sess: &std::sync::Arc<crate::Session>, krate: &st
 pub(crate) unsafe fn reset_statics() {
     use relax_session::reset_static as reset;
     reset(&DERIVE_FAILED, relax_session::sync::Mutex::new(None));
-    reset(&REG, Shared(relax_session::sync::Mutex::new(RefCell::new(None))));
+    reset(&REG, SharedReg::fresh());
+    TLS_REG.with(|c| *c.borrow_mut() = (0, None));
     reset(&STATS_CELL, Shared(relax_session::sync::Mutex::new(RefCell::new(None))));
 }
