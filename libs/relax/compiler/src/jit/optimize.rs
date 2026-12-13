@@ -702,6 +702,8 @@ pub(super) struct Flat<'a> {
     pub(super) flat: HashMap<u32, Option<std::rc::Rc<(relax_backend::rir::Func, Vec<u32>)>>>,
     /// this build's answers with the slots each read
     pub(super) answers: HashMap<(u32, u32), (Option<bool>, Vec<u32>)>,
+    /// local memo of `stamp_of` per slot for this build's immutable `bodies`
+    pub(super) stamps: crate::fxhash::HashMap<u32, u128>,
 }
 
 impl Flat<'_> {
@@ -782,10 +784,14 @@ impl Flat<'_> {
     /// still the one it read.
     pub(super) fn ask(&mut self, c: u32, k: u32, reads: &mut Vec<u32>) -> Option<bool> {
         let epoch = PATCH_EPOCH.load(Ordering::SeqCst);
-        let bodies = self.bodies;
-        let stamp = |x: u32| bodies.get(&x).map_or(0, |b| stamp_of(x, b));
         let kept = FLAT_NOCAP.lock().unwrap_or_else(|e| e.into_inner()).get(&(c, k)).map(|a| (a.epoch, a.reads.clone(), a.answer));
-        if let Some((_, read, answer)) = kept.filter(|a| a.0 == epoch && a.1.iter().all(|&(x, s)| stamp(x) == s)) {
+        if let Some((_, read, answer)) = kept.filter(|a| {
+            a.0 == epoch && a.1.iter().all(|&(x, s)| {
+                let bodies = self.bodies;
+                let got = *self.stamps.entry(x).or_insert_with(|| bodies.get(&x).map_or(0, |b| stamp_of(x, b)));
+                got == s
+            })
+        }) {
             FLAT_STATS[2].fetch_add(1, Ordering::Relaxed);
             reads.extend(read.iter().map(|x| x.0));
             return answer;
@@ -794,7 +800,12 @@ impl Flat<'_> {
         let answer = self.answer(c, k, FLAT_DEPTH, &mut read);
         read.sort_unstable();
         read.dedup();
-        let stamped: Vec<(u32, u128)> = read.iter().map(|&x| (x, stamp(x))).collect();
+        let bodies = self.bodies;
+        let stamps = &mut self.stamps;
+        let stamped: Vec<(u32, u128)> = read.iter().map(|&x| {
+            let s = *stamps.entry(x).or_insert_with(|| bodies.get(&x).map_or(0, |b| stamp_of(x, b)));
+            (x, s)
+        }).collect();
         reads.extend_from_slice(&read);
         crate::zone_alloc::kept_with(|| {
             FLAT_NOCAP.lock().unwrap_or_else(|e| e.into_inner()).insert((c, k), FlatAnswer { epoch, reads: stamped.clone(), answer });
@@ -806,7 +817,7 @@ impl Flat<'_> {
 /// The facts `flat_nocapture` finds for `asks` over `bodies`, and the slots they were read from.
 /// The bytes such a call touches are not claimed (`Extent` None: anywhere).
 pub(super) fn flat_nocapture(options: &crate::options::Options, ro: Option<relax_backend::passes::RoReader>, hosts: [u32; 4], bodies: &FlatBodies, asks: &[(u32, u32)]) -> (Vec<(relax_backend::rir::Callee, u32, bool, relax_backend::rir::Extent)>, Vec<u32>) {
-    let mut flat = Flat { options, ro, hosts, bodies, flat: HashMap::new(), answers: HashMap::new() };
+    let mut flat = Flat { options, ro, hosts, bodies, flat: HashMap::new(), answers: HashMap::new(), stamps: Default::default() };
     let (mut facts, mut reads) = (Vec::new(), Vec::new());
     for &(c, k) in asks {
         FLAT_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -2560,9 +2571,9 @@ pub(super) struct InlineBodies<'a> {
     pub(super) nounwind: &'a dyn Fn(u32) -> bool,
     /// snapshot slot -> (its component in the call graph outside cold blocks, it calls a snapshot body)
     pub(super) node: crate::fxhash::HashMap<u32, (usize, bool)>,
-    /// the snapshot's body and attributes per slot, read without recording (the comparisons of
-    /// shared preparations)
-    pub(super) snap_of: crate::fxhash::HashMap<u32, (&'a std::sync::Arc<relax_backend::rir::Func>, u8)>,
+    /// the snapshot's body, attributes, and locally memoized stamp (0 = uncached) per slot, read
+    /// without recording (the comparisons of shared preparations)
+    pub(super) snap_of: crate::fxhash::HashMap<u32, (&'a std::sync::Arc<relax_backend::rir::Func>, u8, std::cell::Cell<u128>)>,
     /// the preparations made or taken so far (None: none for that slot)
     pub(super) index: std::cell::RefCell<crate::fxhash::HashMap<u32, Option<std::sync::Arc<Prepared>>>>,
     /// the root has PGO counts: a cross-crate callee is prepared up to what `XCratePolicy` takes
@@ -2662,23 +2673,125 @@ pub(super) fn body_stamp(f: &relax_backend::rir::Func) -> u128 {
     h.finish128().max(1)
 }
 
-pub(super) type StampMemo = HashMap<u32, [Option<(std::sync::Weak<relax_backend::rir::Func>, u128)>; 2]>;
+type StampSlot = [Option<(std::sync::Weak<relax_backend::rir::Func>, u128)>; 2];
+
+pub(super) const BODY_STAMPS_SHARDS: usize = 64;
+
+#[repr(align(64))]
+struct StampShard(std::sync::RwLock<Option<crate::fxhash::HashMap<u32, StampSlot>>>);
+
+impl StampShard {
+    const fn new() -> Self {
+        Self(std::sync::RwLock::new(None))
+    }
+}
+
+/// 64-way sharded body-stamp cache keyed by slot id, using `FxHashMap` + `RwLock` so parallel
+/// O3 `PREP_SHARED` probes never serialize on a single global mutex.
+pub(super) struct BodyStampsCache {
+    shards: [StampShard; BODY_STAMPS_SHARDS],
+}
+
+impl BodyStampsCache {
+    pub(super) const fn new() -> Self {
+        Self { shards: [const { StampShard::new() }; BODY_STAMPS_SHARDS] }
+    }
+
+    #[inline]
+    fn shard_idx(slot: u32) -> usize {
+        (slot as usize) & (BODY_STAMPS_SHARDS - 1)
+    }
+
+    fn get(&self, slot: u32, at: *const relax_backend::rir::Func) -> Option<u128> {
+        let g = self.shards[Self::shard_idx(slot)].0.read().unwrap_or_else(|e| e.into_inner());
+        let e = g.as_ref()?.get(&slot)?;
+        e.iter().flatten().find(|x| x.0.as_ptr() == at).map(|&(_, s)| s)
+    }
+
+    fn insert(&self, slot: u32, a: &std::sync::Arc<relax_backend::rir::Func>, s: u128) {
+        let at = std::sync::Arc::as_ptr(a);
+        let evicted = crate::zone_alloc::kept_with(|| {
+            let mut g = self.shards[Self::shard_idx(slot)].0.write().unwrap_or_else(|e| e.into_inner());
+            let m = g.get_or_insert_with(Default::default);
+            let e = m.entry(slot).or_default();
+            if e.iter().flatten().any(|x| x.0.as_ptr() == at) {
+                return None;
+            }
+            let prev = e[1].take();
+            e[1] = e[0].take();
+            e[0] = Some((std::sync::Arc::downgrade(a), s));
+            prev
+        });
+        drop(evicted);
+    }
+
+    fn prune_dead(&self) {
+        for shard in &self.shards {
+            let mut dead = Vec::new();
+            let mut g = shard.0.write().unwrap_or_else(|e| e.into_inner());
+            let Some(m) = g.as_mut() else { continue };
+            m.retain(|_, slots| {
+                for s in slots.iter_mut() {
+                    if s.as_ref().is_some_and(|(w, _)| w.strong_count() == 0) {
+                        dead.push(s.take());
+                    }
+                }
+                slots[0].is_some() || slots[1].is_some()
+            });
+            if m.is_empty() {
+                *g = None;
+            } else if m.capacity() > 2 * m.len() + 32 {
+                crate::zone_alloc::kept_with(|| m.shrink_to_fit());
+            }
+            drop(g);
+            drop(dead);
+        }
+    }
+
+    pub(super) fn clear(&self) -> bool {
+        let mut had_any = false;
+        let maps = self.shards.each_ref().map(|shard| {
+            let mut g = shard.0.write().unwrap_or_else(|e| e.into_inner());
+            let map = g.take();
+            had_any |= map.as_ref().is_some_and(|m| !m.is_empty());
+            map
+        });
+        drop(maps);
+        had_any
+    }
+
+    #[cfg(test)]
+    pub(super) fn lock(&self) -> Result<BodyStampsTestView<'_>, ()> {
+        Ok(BodyStampsTestView(self))
+    }
+}
+
+#[cfg(test)]
+pub(super) struct BodyStampsTestView<'a>(&'a BodyStampsCache);
+
+#[cfg(test)]
+impl BodyStampsTestView<'_> {
+    pub(super) fn contains_key(&self, slot: &u32) -> bool {
+        let g = self.0.shards[BodyStampsCache::shard_idx(*slot)].0.read().unwrap_or_else(|e| e.into_inner());
+        g.as_ref().is_some_and(|m| m.contains_key(slot))
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.shards.iter().all(|shard| {
+            let g = shard.0.read().unwrap_or_else(|e| e.into_inner());
+            g.as_ref().is_none_or(|m| m.is_empty())
+        })
+    }
+}
 
 /// `body_stamp` of slot `slot`'s body `a`, hashed once per body.
 pub(super) fn stamp_of(slot: u32, a: &std::sync::Arc<relax_backend::rir::Func>) -> u128 {
     let at = std::sync::Arc::as_ptr(a);
-    if let Some(e) = BODY_STAMPS.lock().unwrap_or_else(|e| e.into_inner()).get(&slot) {
-        if let Some((_, s)) = e.iter().flatten().find(|x| x.0.as_ptr() == at) {
-            return *s;
-        }
+    if let Some(s) = BODY_STAMPS.get(slot, at) {
+        return s;
     }
     let s = body_stamp(a);
-    crate::zone_alloc::kept_with(|| {
-        let mut m = BODY_STAMPS.lock().unwrap_or_else(|e| e.into_inner());
-        let e = m.entry(slot).or_default();
-        e[1] = e[0].take();
-        e[0] = Some((std::sync::Arc::downgrade(a), s));
-    });
+    BODY_STAMPS.insert(slot, a, s);
     s
 }
 
@@ -2748,18 +2861,7 @@ pub(super) fn prep_shared_entry_bytes(
 
 /// Prunes dead `Weak` entries in `BODY_STAMPS` so dropped RIR `ArcInner` control blocks can be freed.
 pub(super) fn prune_dead_body_stamps() {
-    let mut m = BODY_STAMPS.lock().unwrap_or_else(|e| e.into_inner());
-    m.retain(|_, slots| {
-        for s in slots.iter_mut() {
-            if s.as_ref().is_some_and(|(w, _)| w.strong_count() == 0) {
-                *s = None;
-            }
-        }
-        slots[0].is_some() || slots[1].is_some()
-    });
-    if m.capacity() > 2 * m.len() + 256 {
-        m.shrink_to_fit();
-    }
+    BODY_STAMPS.prune_dead();
 }
 
 pub(super) const PREP_SHARED_SHARDS: usize = 64;
@@ -3101,10 +3203,9 @@ pub(crate) fn evict_idle_compile_memos() -> u64 {
         let freed = crate::run::COUNTED_COPIES_BYTES.swap(0, Ordering::Relaxed);
         (std::mem::take(&mut *g), freed)
     };
-    let stamps = std::mem::take(&mut *BODY_STAMPS.lock().unwrap_or_else(|e| e.into_inner()));
+    let had_other = BODY_STAMPS.clear();
     let memo = std::mem::take(&mut *bmemo::MEMO.lock().unwrap_or_else(|e| e.into_inner()));
-    let had_other = !stamps.is_empty();
-    drop((counted, stamps, memo));
+    drop((counted, memo));
     let total = freed_prep.saturating_add(freed_counted);
     if total == 0 && had_other { 1 } else { total }
 }
@@ -3118,10 +3219,10 @@ pub(crate) fn drop_compile_memos() {
         crate::run::COUNTED_COPIES_BYTES.store(0, Ordering::Relaxed);
         std::mem::take(&mut *g)
     };
-    let stamps = std::mem::take(&mut *BODY_STAMPS.lock().unwrap_or_else(|e| e.into_inner()));
+    let _ = BODY_STAMPS.clear();
     let flat = std::mem::take(&mut *FLAT_NOCAP.lock().unwrap_or_else(|e| e.into_inner()));
     let memo = std::mem::take(&mut *bmemo::MEMO.lock().unwrap_or_else(|e| e.into_inner()));
-    drop((counted, stamps, flat, memo));
+    drop((counted, flat, memo));
 }
 
 /// Strongly connected components of a graph (Tarjan, iterative): callees first.
@@ -3171,7 +3272,7 @@ impl<'a> InlineBodies<'a> {
         let mut at = crate::fxhash::HashMap::default();
         let mut snap_of = crate::fxhash::HashMap::default();
         for (c, body, attrs) in snap {
-            snap_of.entry(*c).or_insert((body, *attrs));
+            snap_of.entry(*c).or_insert_with(|| (body, *attrs, std::cell::Cell::new(0)));
             if *c != root && !at.contains_key(c) {
                 at.insert(*c, ids.len());
                 ids.push(*c);
@@ -3234,7 +3335,16 @@ impl<'a> InlineBodies<'a> {
 
     /// (stamp, attributes) of slot `x`'s snapshot body; (0, 0) when the snapshot has none.
     pub(super) fn read_of(&self, x: u32) -> (u128, u8) {
-        self.snap_of.get(&x).map_or((0, 0), |&(a, attrs)| (stamp_of(x, a), attrs))
+        let Some(&(a, attrs, ref cell)) = self.snap_of.get(&x) else { return (0, 0) };
+        let s = match cell.get() {
+            0 => {
+                let s = stamp_of(x, a);
+                cell.set(s);
+                s
+            }
+            s => s,
+        };
+        (s, attrs)
     }
 
     fn env_for(&self, attrs: u8) -> PrepEnv {
@@ -3252,14 +3362,30 @@ impl<'a> InlineBodies<'a> {
             return Some(PrepMiss::Body);
         }
         for &(x, stamp, attrs) in &e.bodies {
-            let now = self.read_of(x);
-            if (now.0 == 0) != (stamp == 0) {
+            let Some(&(a, now_attrs, ref cell)) = self.snap_of.get(&x) else {
+                if stamp != 0 {
+                    return Some(PrepMiss::Presence);
+                }
+                if attrs != 0 {
+                    return Some(PrepMiss::Attrs);
+                }
+                continue;
+            };
+            if stamp == 0 {
                 return Some(PrepMiss::Presence);
             }
-            if now.1 != attrs {
+            if now_attrs != attrs {
                 return Some(PrepMiss::Attrs);
             }
-            if now.0 != stamp {
+            let now_stamp = match cell.get() {
+                0 => {
+                    let s = stamp_of(x, a);
+                    cell.set(s);
+                    s
+                }
+                s => s,
+            };
+            if now_stamp != stamp {
                 return Some(PrepMiss::Body);
             }
         }
@@ -3329,8 +3455,10 @@ impl<'a> InlineBodies<'a> {
         }
         let verify = self.t1.shared_prep && shared.is_some() && prep_verify();
         if let Some(e) = shared.as_ref().filter(|_| !verify) {
-            let epoch = crate::run::PREP_SHARED_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
-            e.touched.store(epoch, Ordering::Relaxed);
+            let epoch = crate::run::PREP_SHARED_EPOCH.load(Ordering::Relaxed);
+            if e.touched.load(Ordering::Relaxed) < epoch {
+                e.touched.store(epoch, Ordering::Relaxed);
+            }
             TIER1_PREP[3].fetch_add(1, Ordering::Relaxed);
             return e.body.clone();
         }

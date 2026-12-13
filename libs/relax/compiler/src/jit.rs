@@ -712,6 +712,10 @@ pub struct Unit {
     /// where every slot's thunk, stub, table word and tier record are (segments, reserved as ids reach them)
     pub slots: Box<relax_backend::rir::SlotTable>,
     pub(crate) lazy_entry: u64,
+    /// Next slot id whose lazy stub and thunk have not been pre-filled yet (guarded by `fn_create`).
+    slot_code_filled: AtomicU64,
+    /// Byte length of `x64::stub(id, lazy_entry)` for all `id >= 1`.
+    slot_stub_len: u32,
     pub enter: u64,
     pub leave: u64,
     /// Code before this stays executable when the run ends (`end_code`): `enter` and `leave`, how a
@@ -2355,8 +2359,8 @@ fn tier1_optimize(options: &crate::options::Options, func: &mut relax_backend::r
 
 /// The stamps of the last two bodies seen per slot (its body and its counted copy), by address:
 /// the `Weak` keeps the address from naming another body, and a body with a `Weak` is never
-/// changed in place.
-static BODY_STAMPS: std::sync::LazyLock<relax_session::sync::Mutex<StampMemo>> = std::sync::LazyLock::new(|| relax_session::sync::Mutex::new(HashMap::new()));
+/// changed in place. 64-way sharded to match `PREP_SHARED`.
+static BODY_STAMPS: BodyStampsCache = BodyStampsCache::new();
 
 /// Each snapshot callee's last counted copy: (the body it was made from, the body with the
 /// profile's counts on its blocks).
@@ -4070,7 +4074,7 @@ pub(crate) unsafe fn reset_statics() {
     reset(&RELOADING, std::sync::atomic::AtomicU32::new(0));
     reset(&OWNER_LOWERS, [const { [const { AtomicU64::new(0) }; 2] }; 5]);
     reset(&PREP_SHARED, PrepSharedCache::new());
-    reset(&BODY_STAMPS, std::sync::LazyLock::new(|| relax_session::sync::Mutex::new(HashMap::new())));
+    reset(&BODY_STAMPS, BodyStampsCache::new());
     reset(&FLAT_NOCAP, std::sync::LazyLock::new(|| relax_session::sync::Mutex::new(HashMap::new())));
     reset(&FLAT_STATS, [const { AtomicU64::new(0) }; 4]);
     reset(&DEVIRT_STATS, [const { AtomicU64::new(0) }; 5]);

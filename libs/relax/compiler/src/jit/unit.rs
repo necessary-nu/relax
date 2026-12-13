@@ -42,6 +42,10 @@ impl FnEntry {
     }
 }
 
+/// Cold slots pre-filled per chunk (`512 * 32 B = 16 KiB` = 1 Apple Silicon page; divides every
+/// `SlotTable` segment evenly).
+const SLOT_CODE_CHUNK: u64 = 512;
+
 fn fill_slot_code(buf: &mut [u8], first: u32, stride: usize, workers: usize, emit: impl Fn(u32, &mut [u8]) + Sync) {
     let fill = |first: u32, part: &mut [u8]| {
         for (i, dest) in part.chunks_exact_mut(stride).enumerate() { emit(first + i as u32, dest); }
@@ -456,6 +460,8 @@ impl Unit {
             exec_size,
             slots,
             lazy_entry: 0,
+            slot_code_filled: AtomicU64::new(0),
+            slot_stub_len: 0,
             enter: 0,
             leave: 0,
             glue_end: 0,
@@ -550,6 +556,7 @@ impl Unit {
             u.glue_end = (u.code_next.load(Ordering::Relaxed) + page - 1) & !(page - 1);
             u.code_next.store(u.glue_end, Ordering::Relaxed);
         }
+        u.slot_stub_len = x64::stub(1, u.lazy_entry).len() as u32;
         let ps = panic_tramp(rt_panic_site as *const () as usize as u64);
         let pb = panic_tramp(rt_panic_bounds as *const () as usize as u64);
         let pi = panic_tramp(rt_panic_impl as *const () as usize as u64);
@@ -1893,23 +1900,32 @@ impl Unit {
     /// fn_id's new slot `id` for `key` (the caller holds fn_create).
     pub(super) fn fn_create_locked(&self, key: &FnKey, name: String) -> u32 {
         let id = self.fns.len() as u32;
-        self.ensure_slots(id, 1);
+        let stub_len = if id == 0 { x64::stub(0, self.lazy_entry).len() as u32 } else { self.slot_stub_len };
+        if self.prog.session.options.no_codegen {
+            self.ensure_slots(id, 1);
+        } else {
+            let filled = self.slot_code_filled.load(Ordering::Relaxed);
+            if (id as u64) >= filled {
+                // Pre-fill lazy stubs and thunks in `SLOT_CODE_CHUNK`-slot chunks (clamped to the
+                // current segment end so we never reserve the next segment early).
+                let (seg, _) = relax_backend::rir::SlotTable::locate(id);
+                let seg_end = relax_backend::rir::SlotTable::seg_first(seg) + relax_backend::rir::SlotTable::seg_slots(seg) as u64;
+                let target = ((id as u64 / SLOT_CODE_CHUNK) + 1).saturating_mul(SLOT_CODE_CHUNK).min(seg_end);
+                let start = filled.max(id as u64);
+                let count = (target - start) as usize;
+                self.ensure_slots(start as u32, count);
+                unsafe { self.fill_slot_code_range(start as u32, count, false); }
+                self.slot_code_filled.store(target, Ordering::Relaxed);
+            }
+        }
         let map_key = crate::zone_alloc::kept_clone(key);
         let file = self.key_file(key);
         let stub_addr = self.slots.stub(id);
-        let stub = x64::stub(id, self.lazy_entry);
-        let slot_addr = self.slots.table(id);
         unsafe {
-            // (no-codegen: the precompiled pools already hold slot `id`'s thunk and stub)
-            if !self.prog.session.options.no_codegen {
-                let thunk = x64::thunk(slot_addr);
-                os::mem::write_code(stub_addr, &stub);
-                os::mem::write_code(self.slots.thunk(id), &thunk);
-            }
             self.init_slot_target(id, stub_addr);
         }
         self.slot_named(id, key);
-        self.fns.push(Self::new_entry(key, &name, file, stub_addr, stub.len() as u32));
+        self.fns.push(Self::new_entry(key, &name, file, stub_addr, stub_len));
         if main_compile_log() { slot_note(&SLOT_BORN, id, |t| *t = wall_ns()); }
         if let Some(index) = self.reload_slots.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             index.insert(key, id);
@@ -2117,6 +2133,54 @@ impl Unit {
         }
     }
 
+    /// Writes and icache-flushes lazy stubs and thunks for `first..first + n` (`!no_codegen`).
+    /// The caller holds `fn_create` and has already called `ensure_slots` for this range.
+    unsafe fn fill_slot_code_range(&self, first: u32, n: usize, parallel: bool) {
+        if n == 0 {
+            return;
+        }
+        let lazy = self.lazy_entry;
+        // A segment's slots are contiguous. Each worker writes whole stubs or
+        // thunks and joins before fill_code invalidates the instruction cache.
+        let end = first as usize + n;
+        let mut id = first as usize;
+        while id < end {
+            let (seg, ix) = relax_backend::rir::SlotTable::locate(id as u32);
+            let run = (relax_backend::rir::SlotTable::seg_slots(seg) - ix).min(end - id);
+            let id0 = id as u32;
+            let slots = &self.slots;
+            let workers = if parallel && run >= 1024 { crate::cache::image_workers() } else { 1 };
+            // each worker writes and flushes its own span of the stubs and thunks: the
+            // instruction cache flush (and the code pages' first touch) of a large run is
+            // most of the time, and it parallelises with the writes
+            let span = |lo: u32, n: usize| {
+                os::mem::fill_code(slots.stub(lo), n * STUB_SIZE, |buf| {
+                    fill_slot_code(buf, lo, STUB_SIZE, 1, |id, dest| {
+                        let stub = x64::stub(id, lazy);
+                        dest[..stub.len()].copy_from_slice(&stub);
+                    });
+                });
+                os::mem::fill_code(slots.thunk(lo), n * THUNK_SIZE, |buf| {
+                    fill_slot_code(buf, lo, THUNK_SIZE, 1, |id, dest| {
+                        dest.copy_from_slice(&x64::thunk(slots.table(id)));
+                    });
+                });
+            };
+            if workers == 1 {
+                span(id0, run);
+            } else {
+                let per = run.div_ceil(workers);
+                std::thread::scope(|scope| {
+                    for lo in (0..run).step_by(per) {
+                        let span = &span;
+                        scope.spawn(move || span(id0 + lo as u32, per.min(run - lo)));
+                    }
+                });
+            }
+            id += run;
+        }
+    }
+
     /// `n` new slots in one go, ids `first..first + n` (the startup image's, cache/image.rs):
     /// lazy stubs, no identity yet (GLUE_UNNAMED until `name_slot`, for good when the key does not decode). Returns `first`.
     #[cfg(test)]
@@ -2136,47 +2200,16 @@ impl Unit {
         self.ensure_slots(first, n);
         let t1 = crate::jit::wall_ns();
         let lazy = self.lazy_entry;
-        let stub_len = x64::stub(first, lazy).len();
-        if !self.prog.session.options.no_codegen { unsafe {
-            // A segment's slots are contiguous. Each worker writes whole stubs or
-            // thunks and joins before fill_code invalidates the instruction cache.
-            let mut id = first as usize;
-            while id < first as usize + n {
-                let (seg, ix) = relax_backend::rir::SlotTable::locate(id as u32);
-                let run = (relax_backend::rir::SlotTable::seg_slots(seg) - ix).min(first as usize + n - id);
-                let id0 = id as u32;
-                let slots = &self.slots;
-                let workers = if run >= 1024 { crate::cache::image_workers() } else { 1 };
-                // each worker writes and flushes its own span of the stubs and thunks: the
-                // instruction cache flush (and the code pages' first touch) of a large run is
-                // most of the time, and it parallelises with the writes
-                let span = |lo: u32, n: usize| {
-                    os::mem::fill_code(slots.stub(lo), n * STUB_SIZE, |buf| {
-                        fill_slot_code(buf, lo, STUB_SIZE, 1, |id, dest| {
-                            let stub = x64::stub(id, lazy);
-                            dest[..stub.len()].copy_from_slice(&stub);
-                        });
-                    });
-                    os::mem::fill_code(slots.thunk(lo), n * THUNK_SIZE, |buf| {
-                        fill_slot_code(buf, lo, THUNK_SIZE, 1, |id, dest| {
-                            dest.copy_from_slice(&x64::thunk(slots.table(id)));
-                        });
-                    });
-                };
-                if workers == 1 {
-                    span(id0, run);
-                } else {
-                    let per = run.div_ceil(workers);
-                    std::thread::scope(|scope| {
-                        for lo in (0..run).step_by(per) {
-                            let span = &span;
-                            scope.spawn(move || span(id0 + lo as u32, per.min(run - lo)));
-                        }
-                    });
-                }
-                id += run;
+        let stub_len = if first == 0 { x64::stub(0, lazy).len() } else { self.slot_stub_len as usize };
+        if !self.prog.session.options.no_codegen {
+            let end = first as u64 + n as u64;
+            let filled = self.slot_code_filled.load(Ordering::Relaxed);
+            if end > filled {
+                let start = filled.max(first as u64);
+                unsafe { self.fill_slot_code_range(start as u32, (end - start) as usize, true); }
+                self.slot_code_filled.store(end, Ordering::Relaxed);
             }
-        } }
+        }
         let t2 = crate::jit::wall_ns();
         let _slots = crate::zone_alloc::slots();
         // Contiguous runs of slots: (first id, end id, table, stub). When every run's table is

@@ -762,6 +762,9 @@ mod imp {
     /// Writes machine code: a copy through the RW alias, then the icache flush for the RX range.
     #[track_caller]
     pub unsafe fn write_code(addr: u64, b: &[u8]) {
+        if b.is_empty() {
+            return;
+        }
         std::ptr::copy_nonoverlapping(b.as_ptr(), writable(addr, b.len()) as *mut u8, b.len());
         flush_icache(addr, b.len());
     }
@@ -770,6 +773,10 @@ mod imp {
     /// the RW alias; what they hold before is unspecified), as `write_code` would.
     #[track_caller]
     pub unsafe fn fill_code(addr: u64, len: usize, fill: impl FnOnce(&mut [u8])) {
+        if len == 0 {
+            fill(&mut []);
+            return;
+        }
         fill(std::slice::from_raw_parts_mut(writable(addr, len) as *mut u8, len));
         flush_icache(addr, len);
     }
@@ -982,13 +989,15 @@ mod imp {
     }
 
     /// The RW view of code address `addr`, if it is code memory.
+    #[inline]
     fn code_rw_of(addr: u64) -> Option<u64> {
         let n = CODE_REGIONS_N.load(Ordering::Acquire);
         for r in &CODE_REGIONS[..n] {
             let size = r[1].load(Ordering::Acquire);
             let base = r[0].load(Ordering::Relaxed);
-            if addr >= base && addr - base < size {
-                return Some(addr - base + r[2].load(Ordering::Relaxed));
+            let off = addr.wrapping_sub(base);
+            if off < size {
+                return Some(off + r[2].load(Ordering::Relaxed));
             }
         }
         None
@@ -1007,6 +1016,9 @@ mod imp {
         if super::no_codegen() {
             super::refuse_code("write_code", addr, b.len());
         }
+        if b.is_empty() {
+            return;
+        }
         let w = match code_rw_of(addr) {
             Some(w) => w,
             None => panic!("write_code: {:#x} is not code memory", addr),
@@ -1022,6 +1034,10 @@ mod imp {
     pub unsafe fn fill_code(addr: u64, len: usize, fill: impl FnOnce(&mut [u8])) {
         if super::no_codegen() {
             super::refuse_code("fill_code", addr, len);
+        }
+        if len == 0 {
+            fill(&mut []);
+            return;
         }
         let w = match code_rw_of(addr) {
             Some(w) => w,
