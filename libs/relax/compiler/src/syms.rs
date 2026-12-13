@@ -20,7 +20,7 @@ use relax_backend::rir::{Mem, Sym, SymClass};
 use crate::types::{TyId, TyKind};
 use crate::fxhash::HashMap;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use relax_session::sync::Mutex;
 
@@ -88,21 +88,26 @@ pub enum DataKind {
     Relocs(Vec<(u32, Sym)>),
 }
 
+struct ObjPtrs {
+    ptrs: Box<[(u32, Option<Sym>)]>,
+    opaque: bool,
+}
+
 pub struct DataObj {
     pub start: u64,
     pub len: u64,
     pub align: u64,
     pub kind: DataKind,
     pub sym: u32,
-    /// stable identity (const path + args, vtable types, location); None: by content
-    pub name: Option<String>,
     /// writable at run time (promoted values in statics): a pointer target, never folded
     pub mutable: bool,
+    /// whether this object's stable name starts with `VTABLE_NAME`
+    is_vtable: AtomicBool,
+    /// incremented whenever `set_data_kind` overwrites `kind` (0 = `self.kind` is active)
+    kind_gen: AtomicU64,
     /// pointer words (offset -> target, None = a pointer whose target is unknown, or a word
-    /// that cannot be classified), computed on the first fold that reads the object
-    ptrs: Option<std::sync::Arc<Vec<(u32, Option<Sym>)>>>,
-    /// the type walk could not classify the object (union, unknown ADT): nothing folds
-    opaque: bool,
+    /// that cannot be classified) + opaque flag, published lock-free and owned by `DataIndex::ptrs_arena`
+    ptrs: AtomicPtr<ObjPtrs>,
 }
 
 pub const SYM_CAP: usize = 1 << 22;
@@ -118,6 +123,8 @@ pub struct Syms {
     /// kind per id (append-only: read without a lock)
     kinds: crate::conc::AppendVec<SymKind>,
     inner: Mutex<SymsInner>,
+    /// data objects (append-only: read without a lock by `ro_read` / `obj_info` / `obj_ptrs`)
+    objs: crate::conc::AppendVec<DataObj>,
     data: Mutex<DataIndex>,
     /// Published length of the vtable index for the real-time walk.
     vtable_count: AtomicUsize,
@@ -176,10 +183,15 @@ struct SymsInner {
 
 #[derive(Default)]
 struct DataIndex {
-    objs: Vec<DataObj>,
     by_start: Vec<(u64, u32)>,
     /// the objects named as vtables (`vtable:<type>:<dyn type>`), in registration order
     vtables: Vec<u32>,
+    /// stable identity (const path + args, vtable types, location) per named object index
+    names: HashMap<u32, String>,
+    /// updated `DataKind` for objects whose kind was overwritten via `set_data_kind`
+    kind_overrides: HashMap<u32, DataKind>,
+    /// owning storage for `ObjPtrs` published lock-free into `DataObj::ptrs`
+    ptrs_arena: Vec<Box<ObjPtrs>>,
     /// the largest end (`start + len`) of every object inserted: no address above it is in one
     max_end: u64,
 }
@@ -247,7 +259,12 @@ pub fn vtable_name_keys(name: &str) -> impl Iterator<Item = &str> {
 impl Syms {
     /// `made`: SYM_CAP zeroed bytes, the made cells (made_cell)
     pub fn new(vals: u64, dom0: u64, made: u64) -> Syms {
-        Syms { dom0, vals, classes: crate::jit::alloc_rw(SYM_CAP), made, kinds: crate::conc::AppendVec::new_kept(SYM_CAP), inner: Mutex::new(SymsInner::default()), data: Mutex::new(DataIndex::default()), vtable_count: AtomicUsize::new(0), thunk_count: AtomicUsize::new(0), rw_blocks: Mutex::new(Vec::new()), rw_starts: Mutex::new(BTreeMap::new()), rw_syms: Mutex::new(BTreeMap::new()), static_spans: Mutex::new(BTreeMap::new()), const_copies: Mutex::new(HashMap::default()), initial_data: Mutex::new(HashMap::default()), initial_meta: Mutex::new(HashMap::default()), foreign_defs: Mutex::new(HashMap::default()), rt_by_addr: OnceLock::new(), foreign_by_addr: Mutex::new(ForeignIndex::default()) }
+        Syms { dom0, vals, classes: crate::jit::alloc_rw(SYM_CAP), made, kinds: crate::conc::AppendVec::new_kept(SYM_CAP), inner: Mutex::new(SymsInner::default()), objs: crate::conc::AppendVec::new_kept(SYM_CAP), data: Mutex::new(DataIndex::default()), vtable_count: AtomicUsize::new(0), thunk_count: AtomicUsize::new(0), rw_blocks: Mutex::new(Vec::new()), rw_starts: Mutex::new(BTreeMap::new()), rw_syms: Mutex::new(BTreeMap::new()), static_spans: Mutex::new(BTreeMap::new()), const_copies: Mutex::new(HashMap::default()), initial_data: Mutex::new(HashMap::default()), initial_meta: Mutex::new(HashMap::default()), foreign_defs: Mutex::new(HashMap::default()), rt_by_addr: OnceLock::new(), foreign_by_addr: Mutex::new(ForeignIndex::default()) }
+    }
+
+    #[inline]
+    fn obj_ref(&self, idx: u32) -> Option<&DataObj> {
+        ((idx as usize) < self.objs.len()).then(|| &self.objs[idx as usize])
     }
 
     pub(crate) fn insert_static_span(&self, start: u64, def: DefId, size: u64) {
@@ -480,9 +497,15 @@ impl Syms {
         let mut d = self.data.lock().unwrap_or_else(|e| e.into_inner());
         let _k = crate::zone_alloc::kept();
         let kind = kind.clone();
-        let idx = d.objs.len() as u32;
+        let idx = self.objs.len() as u32;
         let s = self.intern(SymKind::Data(idx), start);
-        d.objs.push(DataObj { start, len, align, kind, sym: s.id, name: None, mutable, ptrs: None, opaque: false });
+        let pushed = self.objs.push(DataObj {
+            start, len, align, kind, sym: s.id, mutable,
+            is_vtable: AtomicBool::new(false),
+            kind_gen: AtomicU64::new(0),
+            ptrs: AtomicPtr::new(std::ptr::null_mut()),
+        });
+        debug_assert_eq!(pushed as u32, idx);
         d.insert_start(start, len, idx);
         s
     }
@@ -527,31 +550,42 @@ impl Syms {
     fn add_data_batch_relocs(&self, objs: Vec<(u64, u64, u64, Option<String>)>, relocs: impl FnOnce(&[Sym]) -> Vec<Vec<(u32, Sym)>>, mut notify_vtable: impl FnMut(u64, &str)) -> Vec<Sym> {
         let mut d = self.data.lock().unwrap_or_else(|e| e.into_inner());
         let _k = crate::zone_alloc::kept();
-        d.objs.reserve(objs.len());
-        let first = d.objs.len() as u32;
+        let first = self.objs.len() as u32;
+        self.objs.reserve(first as usize + objs.len(), |_, _| {});
         let syms: Vec<Sym> = objs.iter().enumerate().map(|(i, o)| self.intern(SymKind::Data(first + i as u32), o.0)).collect();
         let relocs = relocs(&syms);
         debug_assert_eq!(relocs.len(), objs.len());
         d.by_start.reserve(objs.len());
         let mut rt_vtables = Vec::new();
         for ((i, (start, len, align, name)), r) in objs.into_iter().enumerate().zip(relocs) {
+            let idx = first + i as u32;
             let kind = DataKind::Relocs(r);
-            if let Some(n) = name.as_deref().filter(|n| n.starts_with(VTABLE_NAME)) {
-                d.vtables.push(first + i as u32);
-                rt_vtables.push((start, n.to_owned()));
+            let is_vt = name.as_deref().is_some_and(|n| n.starts_with(VTABLE_NAME));
+            if is_vt {
+                d.vtables.push(idx);
+                rt_vtables.push((start, name.as_deref().unwrap().to_owned()));
             }
-            d.objs.push(DataObj { start, len, align, kind, sym: syms[i].id, name, mutable: false, ptrs: None, opaque: false });
-            d.insert_start(start, len, first + i as u32);
+            if let Some(name) = name {
+                d.names.insert(idx, name);
+            }
+            let pushed = self.objs.push(DataObj {
+                start, len, align, kind, sym: syms[i].id, mutable: false,
+                is_vtable: AtomicBool::new(is_vt),
+                kind_gen: AtomicU64::new(0),
+                ptrs: AtomicPtr::new(std::ptr::null_mut()),
+            });
+            debug_assert_eq!(pushed as u32, idx);
+            d.insert_start(start, len, idx);
         }
         if !rt_vtables.is_empty() { self.vtable_count.store(d.vtables.len(), Ordering::Release); }
         // a placed object that is no vtable and points at one (a constant holding a `&dyn`): the
         // trait object exists, though no code made it this run (made_cell)
-        let is_vt = |i: usize| d.objs.get(i).and_then(|o| o.name.as_deref()).is_some_and(|n| n.starts_with(VTABLE_NAME));
-        for i in first as usize..d.objs.len() {
+        let is_vt = |i: usize| self.obj_ref(i as u32).is_some_and(|o| o.is_vtable.load(Ordering::Relaxed));
+        for i in first as usize..self.objs.len() {
             if is_vt(i) {
                 continue;
             }
-            if let DataKind::Relocs(r) = &d.objs[i].kind {
+            if let DataKind::Relocs(r) = &self.objs[i].kind {
                 for (_, t) in r {
                     if t.off == 0 && matches!(self.kind_ref(t.id), Some(SymKind::Data(k)) if is_vt(*k as usize)) {
                         self.set_made(*t);
@@ -587,20 +621,22 @@ impl Syms {
         }
         let d = self.data.lock().unwrap_or_else(|e| e.into_inner());
         let (start, i) = d.floor(addr)?;
-        let o = &d.objs[i as usize];
+        let o = &self.objs[i as usize];
         (addr < start + o.len.max(1)).then(|| (o.start, o.len, o.align, o.mutable))
     }
 
     /// What the data object starting at `start` holds (`Bytes` when unknown).
     pub(crate) fn kind_at(&self, start: u64) -> DataKind {
         let d = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        d.get_start(start).map(|i| d.objs[i as usize].kind.clone()).unwrap_or(DataKind::Bytes)
+        d.get_start(start).map(|i| {
+            d.kind_overrides.get(&i).unwrap_or(&self.objs[i as usize].kind).clone()
+        }).unwrap_or(DataKind::Bytes)
     }
 
     /// The symbol of the data object starting exactly at `start`.
     pub fn data_at(&self, start: u64) -> Option<Sym> {
         let d = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        d.get_start(start).map(|i| Sym::new(d.objs[i as usize].sym))
+        d.get_start(start).map(|i| Sym::new(self.objs[i as usize].sym))
     }
 
     /// Sets what a registered object holds (its bytes are written after `Unit::data`).
@@ -609,10 +645,10 @@ impl Syms {
         let kind = kind.clone();
         let mut d = self.data.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(i) = d.get_start(start) {
-            let o = &mut d.objs[i as usize];
-            o.kind = kind;
-            o.ptrs = None;
-            o.opaque = false;
+            let o = &self.objs[i as usize];
+            d.kind_overrides.insert(i, kind);
+            o.kind_gen.fetch_add(1, Ordering::AcqRel);
+            o.ptrs.store(std::ptr::null_mut(), Ordering::Release);
         }
     }
 
@@ -624,11 +660,15 @@ impl Syms {
         {
             let mut d = self.data.lock().unwrap_or_else(|e| e.into_inner());
             let Some(i) = d.get_start(start) else { return };
-            if vtable && !d.objs[i as usize].name.as_deref().is_some_and(|n| n.starts_with(VTABLE_NAME)) {
-                d.vtables.push(i);
-                self.vtable_count.store(d.vtables.len(), Ordering::Release);
+            if vtable {
+                if !self.objs[i as usize].is_vtable.swap(true, Ordering::AcqRel) {
+                    d.vtables.push(i);
+                    self.vtable_count.store(d.vtables.len(), Ordering::Release);
+                }
+            } else {
+                self.objs[i as usize].is_vtable.store(false, Ordering::Release);
             }
-            d.objs[i as usize].name = Some(if vtable { name.clone() } else { std::mem::take(&mut name) });
+            d.names.insert(i, if vtable { name.clone() } else { std::mem::take(&mut name) });
         }
         // (the data lock released: the real-time reach's lock goes first)
         if vtable {
@@ -644,7 +684,7 @@ impl Syms {
 
     pub fn vtable_starts(&self) -> crate::fxhash::HashSet<u64> {
         let d = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        d.vtables.iter().map(|&i| d.objs[i as usize].start).collect()
+        d.vtables.iter().map(|&i| self.objs[i as usize].start).collect()
     }
 
     pub fn vtable_count(&self) -> usize {
@@ -654,8 +694,10 @@ impl Syms {
     /// Vtables registered since the last scan, in registration order, and the next cursor.
     pub fn vtables_from(&self, cursor: usize) -> (Vec<(u64, String)>, usize) {
         let d = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        let objs = d.vtables[cursor..].iter().map(|&i| &d.objs[i as usize]);
-        (objs.filter_map(|o| Some((o.start, o.name.clone()?))).collect(), d.vtables.len())
+        let list = d.vtables[cursor..].iter().filter_map(|&i| {
+            Some((self.objs[i as usize].start, d.names.get(&i)?.clone()))
+        }).collect();
+        (list, d.vtables.len())
     }
 
     /// The vtables of this run (see vtable_objs) whose dyn type `of(start, dyn type)` takes, by its
@@ -663,8 +705,9 @@ impl Syms {
     pub fn vtables_of(&self, mut of: impl FnMut(u64, &str) -> bool) -> Vec<(u64, String)> {
         let d = self.data.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
-        for o in d.vtables.iter().filter_map(|&i| d.objs.get(i as usize)) {
-            if let Some((_, dy)) = o.name.as_deref().and_then(vtable_name_parts) {
+        for &i in &d.vtables {
+            let Some(o) = self.obj_ref(i) else { continue };
+            if let Some((_, dy)) = d.names.get(&i).map(String::as_str).and_then(vtable_name_parts) {
                 if of(o.start, dy) {
                     out.push((o.start, dy.to_string()));
                 }
@@ -675,14 +718,13 @@ impl Syms {
 
     /// Whether a code reference names a vtable object.
     pub fn is_vtable_obj(&self, idx: u32) -> bool {
-        let d = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        d.objs.get(idx as usize).is_some_and(|o| o.name.as_deref().is_some_and(|n| n.starts_with(VTABLE_NAME)))
+        self.obj_ref(idx).is_some_and(|o| o.is_vtable.load(Ordering::Acquire))
     }
 
     /// Whether a vtable's data object starts at `addr`.
     pub fn is_vtable(&self, addr: u64) -> bool {
         let d = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        d.get_start(addr).and_then(|i| d.objs.get(i as usize)).is_some_and(|o| o.name.as_deref().is_some_and(|n| n.starts_with(VTABLE_NAME)))
+        d.get_start(addr).and_then(|i| self.obj_ref(i)).is_some_and(|o| o.is_vtable.load(Ordering::Acquire))
     }
 
     /// The runtime entry named `name` (RtSyms field name).
@@ -707,21 +749,20 @@ impl Syms {
 
     /// (start, len, align, mutable) of data object `idx`.
     pub fn obj_info(&self, idx: u32) -> Option<(u64, u64, u64, bool)> {
-        let d = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        d.objs.get(idx as usize).map(|o| (o.start, o.len, o.align, o.mutable))
+        self.obj_ref(idx).map(|o| (o.start, o.len, o.align, o.mutable))
     }
 
     /// The stable identity of data object `idx` (const path + args, vtable types, location), if
     /// it has one (literals: none, they are one object per content).
     pub fn obj_name(&self, idx: u32) -> Option<String> {
         let d = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        d.objs.get(idx as usize).and_then(|o| o.name.clone())
+        d.names.get(&idx).cloned()
     }
 
     /// The data object a symbol names: (index, start, len).
     fn obj_of(&self, s: Sym) -> Option<u32> {
-        match self.kind(s.id)? {
-            SymKind::Data(i) => Some(i),
+        match self.kind_ref(s.id)? {
+            SymKind::Data(i) => Some(*i),
             _ => None,
         }
     }
@@ -742,7 +783,7 @@ impl Syms {
                 return None;
             }
             let (start, i) = d.floor(addr)?;
-            let o = &d.objs[i as usize];
+            let o = &self.objs[i as usize];
             (addr <= o.start + o.len).then(|| Sym { id: o.sym, off: (addr - start) as i64 })
         }).collect()
     }
@@ -750,14 +791,14 @@ impl Syms {
     pub(crate) fn containing_mutable(&self, addr: u64) -> Option<Sym> {
         let d = self.data.lock().unwrap_or_else(|e| e.into_inner());
         let (start, i) = d.floor(addr)?;
-        let o = &d.objs[i as usize];
+        let o = &self.objs[i as usize];
         (o.mutable && addr <= start + o.len).then(|| Sym { id: o.sym, off: (addr - start) as i64 })
     }
 
     fn containing(&self, addr: u64) -> Option<Sym> {
         let d = self.data.lock().unwrap_or_else(|e| e.into_inner());
         let (start, i) = d.floor(addr)?;
-        let o = &d.objs[i as usize];
+        let o = &self.objs[i as usize];
         if addr > o.start + o.len {
             return None;
         }
@@ -794,8 +835,8 @@ pub fn set_unit(u: *mut Unit) {
 pub fn ro_read(ctx: usize, s: Sym, n: u32) -> relax_backend::passes::RoRead {
     let u = unsafe { &*(ctx as *const Unit) };
     if n == relax_backend::passes::FN_QUERY {
-        return match u.syms.kind(s.id) {
-            Some(SymKind::Thunk(id)) if s.off == 0 => relax_backend::passes::RoRead::Fn(id),
+        return match u.syms.kind_ref(s.id) {
+            Some(SymKind::Thunk(id)) if s.off == 0 => relax_backend::passes::RoRead::Fn(*id),
             _ => relax_backend::passes::RoRead::No,
         };
     }
@@ -1001,21 +1042,35 @@ pub(crate) fn data_children(u: &Unit, addr: u64) -> Vec<u64> {
 }
 
 /// (start, len, pointer words, opaque) of object `idx`, computing the pointer words once.
-fn obj_ptrs(u: &Unit, idx: u32) -> Option<(u64, u64, std::sync::Arc<Vec<(u32, Option<Sym>)>>, bool)> {
-    let (start, len, kind) = {
+/// Lock-free on the hot path: `u.syms.objs` is an `AppendVec` and cached `ObjPtrs` live in
+/// `DataIndex::ptrs_arena` for the lifetime of `u.syms`.
+fn obj_ptrs(u: &Unit, idx: u32) -> Option<(u64, u64, &[(u32, Option<Sym>)], bool)> {
+    let o = u.syms.obj_ref(idx)?;
+    if o.mutable {
+        return None;
+    }
+    let cached = o.ptrs.load(Ordering::Acquire);
+    if !cached.is_null() {
+        let r = unsafe { &*cached };
+        return Some((o.start, o.len, &r.ptrs, r.opaque));
+    }
+    let (start, len) = (o.start, o.len);
+    let mut gen = o.kind_gen.load(Ordering::Acquire);
+    let owned_kind;
+    let kind: &DataKind = if gen == 0 {
+        if matches!(o.kind, DataKind::Bytes) {
+            return Some((start, len, &[], false));
+        }
+        &o.kind
+    } else {
         let d = u.syms.data.lock().unwrap_or_else(|e| e.into_inner());
-        let o = d.objs.get(idx as usize)?;
-        if o.mutable {
-            return None;
-        }
-        if let Some(p) = &o.ptrs {
-            return Some((o.start, o.len, p.clone(), o.opaque));
-        }
-        (o.start, o.len, o.kind.clone())
+        gen = o.kind_gen.load(Ordering::Acquire);
+        owned_kind = d.kind_overrides.get(&idx).unwrap_or(&o.kind).clone();
+        &owned_kind
     };
     let mut ptrs = Vec::new();
     let mut opaque = false;
-    match &kind {
+    match kind {
         DataKind::Bytes => {}
         DataKind::Relocs(p) => ptrs.extend(p.iter().map(|(o, s)| (*o, Some(*s)))),
         DataKind::Words(w) => {
@@ -1064,13 +1119,25 @@ fn obj_ptrs(u: &Unit, idx: u32) -> Option<(u64, u64, std::sync::Arc<Vec<(u32, Op
             }
         }
     }
-    let ptrs = crate::zone_alloc::kept_with(|| std::sync::Arc::new(ptrs.clone()));
     let mut d = u.syms.data.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(o) = d.objs.get_mut(idx as usize) {
-        o.ptrs = Some(ptrs.clone());
-        o.opaque = opaque;
+    let current_gen = o.kind_gen.load(Ordering::Acquire);
+    if current_gen == gen {
+        let existing = o.ptrs.load(Ordering::Relaxed);
+        if !existing.is_null() {
+            let r = unsafe { &*existing };
+            return Some((start, len, &r.ptrs, r.opaque));
+        }
     }
-    Some((start, len, ptrs, opaque))
+    let raw: *mut ObjPtrs = crate::zone_alloc::kept_with(|| {
+        let boxed = Box::new(ObjPtrs { ptrs: Box::from(ptrs.as_slice()), opaque });
+        d.ptrs_arena.push(boxed);
+        (&**d.ptrs_arena.last().unwrap() as *const ObjPtrs) as *mut ObjPtrs
+    });
+    if current_gen == gen {
+        o.ptrs.store(raw, Ordering::Release);
+    }
+    let r = unsafe { &*raw };
+    Some((start, len, &r.ptrs, r.opaque))
 }
 
 /// A constant value's shared pointer into a writable block an initializer's code wrote (a
@@ -1734,8 +1801,8 @@ pub fn describe(u: &Unit, s: Sym) -> String {
         Some(SymKind::Data(i)) => {
             let (name, start, len, align, mutable) = {
                 let d = u.syms.data.lock().unwrap_or_else(|e| e.into_inner());
-                match d.objs.get(i as usize) {
-                    Some(o) => (o.name.clone(), o.start, o.len, o.align, o.mutable),
+                match u.syms.obj_ref(i) {
+                    Some(o) => (d.names.get(&i).cloned(), o.start, o.len, o.align, o.mutable),
                     None => return format!("data:?{}", i),
                 }
             };
@@ -1946,8 +2013,8 @@ pub(crate) fn pointer_offsets(u: &Unit, start: u64, image: &[u8]) -> Option<Vec<
     let described = {
         let d = u.syms.data.lock().unwrap_or_else(|e| e.into_inner());
         d.get_start(start).map(|i| {
-            let o = &d.objs[i as usize];
-            (o.len, o.kind.clone())
+            let o = &u.syms.objs[i as usize];
+            (o.len, d.kind_overrides.get(&i).unwrap_or(&o.kind).clone())
         })
     };
     let (len, kind) = match described {
