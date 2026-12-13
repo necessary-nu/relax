@@ -1159,7 +1159,7 @@ pub(crate) fn outside_boot_text(prog: &crate::program::Program, f: u32) -> bool 
 /// the code keys take this in whole (`late_views`) and the fingerprint checks with it
 /// (Cache::fp_now): a warm run of an edit of such a file never links the old text's code.
 /// `memo`: the hash of each loaded file version so far.
-pub(crate) fn late_texts(prog: &crate::program::Program, memo: &mut std::collections::HashMap<u32, u128>) -> Vec<u128> {
+pub(crate) fn late_texts(prog: &crate::program::Program, memo: &mut crate::fxhash::HashMap<u32, u128>) -> Vec<u128> {
     let mut per: Vec<Vec<(&str, u128)>> = vec![Vec::new(); prog.crates.len()];
     let added = prog.edit_added_files();
     for f in prog.boot_files.min(prog.files.len())..prog.files.len() {
@@ -1326,9 +1326,16 @@ pub(crate) fn file_digests_of(prog: &crate::program::Program, want: &[usize], ou
     // read-only: the parses are complete (their lazily built tables are OnceLocks)
     unsafe impl Sync for Shared<'_> {}
     let files = Shared(&prog.files);
-    let threads = std::thread::available_parallelism().map_or(4, |x| x.get()).clamp(1, 8);
+    let threads = std::thread::available_parallelism().map_or(4, |x| x.get()).clamp(1, 8).min(want.len());
+    if threads <= 1 {
+        for &f in want {
+            let Some(pf) = prog.files.get(f) else { continue };
+            if let Some(o) = out.get_mut(f) { *o = Some(std::sync::Arc::new(file_digest(pf))); }
+        }
+        return;
+    }
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let parts: Vec<Vec<(usize, FileDigest)>> = std::thread::scope(|s| {
+    let parts: Vec<Vec<(usize, FileDigest)>> = crate::pool::scope(|s| {
         let hs: Vec<_> = (0..threads)
             .map(|_| {
                 let (files, next) = (&files, &next);
@@ -1358,10 +1365,17 @@ pub(crate) fn file_digests(prog: &crate::program::Program) -> Vec<Option<std::sy
     unsafe impl Sync for Shared<'_> {}
     let files = Shared(&prog.files);
     let n = prog.files.len();
-    let threads = std::thread::available_parallelism().map_or(4, |x| x.get()).clamp(1, 8);
-    let next = std::sync::atomic::AtomicUsize::new(0);
     let mut out: Vec<Option<std::sync::Arc<FileDigest>>> = (0..n).map(|_| None).collect();
-    let parts: Vec<Vec<(usize, FileDigest)>> = std::thread::scope(|s| {
+    if n == 0 { return out; }
+    let threads = std::thread::available_parallelism().map_or(4, |x| x.get()).clamp(1, 8).min(n);
+    if threads <= 1 {
+        for (i, pf) in prog.files.iter().enumerate() {
+            out[i] = Some(std::sync::Arc::new(file_digest(pf)));
+        }
+        return out;
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let parts: Vec<Vec<(usize, FileDigest)>> = crate::pool::scope(|s| {
         let hs: Vec<_> = (0..threads)
             .map(|_| {
                 let (files, next) = (&files, &next);

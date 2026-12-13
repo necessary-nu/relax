@@ -40,7 +40,7 @@ use crate::ast::{ItemKind, UseTree};
 use crate::parser::ParsedFile;
 use crate::program::{DefId, DefKind, Program, NO_DEF};
 use crate::sip::Sip128;
-use std::collections::HashMap;
+use crate::fxhash::{HashMap, HashSet as FxHashSet};
 
 /// An identifier, hashed (two names with one hash are one name: more dependencies, never fewer).
 pub(crate) type Name = u64;
@@ -1140,23 +1140,31 @@ impl Deps {
         let pfs = Shared(parsed);
         let paths = &prog.file_paths;
         let threads = std::thread::available_parallelism().map_or(4, |x| x.get()).clamp(1, 8);
+        let f_threads = threads.min(files.len());
         let next = std::sync::atomic::AtomicUsize::new(0);
-        let per_file: Vec<Vec<(usize, Vec<Raw>)>> = std::thread::scope(|s| {
-            let hs: Vec<_> = (0..threads).map(|_| {
-                let (pfs, next, files, paths) = (&pfs, &next, &files, paths);
-                s.spawn(move || {
-                    let mut v = Vec::new();
-                    loop {
-                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(&f) = files.get(k) else { break };
-                        let Some(Some(dg)) = digests.get(f) else { continue };
-                        v.push((f, file_nodes(&pfs.0[f], dg, paths.get(f).map_or("", |p| p.as_str()))));
-                    }
-                    v
-                })
-            }).collect();
-            hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
-        });
+        let per_file: Vec<Vec<(usize, Vec<Raw>)>> = if f_threads <= 1 {
+            vec![files.iter().filter_map(|&f| {
+                let dg = digests.get(f)?.as_ref()?;
+                Some((f, file_nodes(&pfs.0[f], dg, paths.get(f).map_or("", |p| p.as_str()))))
+            }).collect()]
+        } else {
+            crate::pool::scope(|s| {
+                let hs: Vec<_> = (0..f_threads).map(|_| {
+                    let (pfs, next, files, paths) = (&pfs, &next, &files, paths);
+                    s.spawn(move || {
+                        let mut v = Vec::new();
+                        loop {
+                            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&f) = files.get(k) else { break };
+                            let Some(Some(dg)) = digests.get(f) else { continue };
+                            v.push((f, file_nodes(&pfs.0[f], dg, paths.get(f).map_or("", |p| p.as_str()))));
+                        }
+                        v
+                    })
+                }).collect();
+                hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+            })
+        };
         let t_files = t0.elapsed();
         let mut per_file: Vec<(usize, Vec<Raw>)> = per_file.into_iter().flatten().collect();
         per_file.sort_unstable_by_key(|x| x.0);
@@ -1164,7 +1172,7 @@ impl Deps {
         let mut raws: Vec<Raw> = Vec::new();
         let mut node_crate: Vec<u32> = Vec::new();
         let mut node_file: Vec<u32> = Vec::new();
-        let mut node_of: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut node_of: HashMap<(u32, u32), u32> = HashMap::default();
         for (f, nodes) in per_file {
             let c = prog.file_crate[f];
             for r in nodes {
@@ -1206,12 +1214,12 @@ impl Deps {
             }
         }
         for v in own_aliases.iter_mut().chain(own_macros.iter_mut()) { v.sort_unstable(); v.dedup(); }
-        let aliases: std::collections::HashSet<Name> = own_aliases.iter().flatten().copied().collect();
-        let user_macros: std::collections::HashSet<Name> = own_macros.iter().flatten().copied().collect();
+        let aliases: FxHashSet<Name> = own_aliases.iter().flatten().copied().collect();
+        let user_macros: FxHashSet<Name> = own_macros.iter().flatten().copied().collect();
         if let Some(prev) = prev {
             // a clean crate's nodes were made with the program's alias and macro names of then
             let (rows, lists) = (prev.crates.rows(), prev.lists.rows());
-            let was: std::collections::HashSet<Name> = rows.iter().flat_map(|r| lists[r.aliases_at[0] as usize..(r.aliases_at[0] + r.aliases_at[1]) as usize].iter().copied()).collect();
+            let was: FxHashSet<Name> = rows.iter().flat_map(|r| lists[r.aliases_at[0] as usize..(r.aliases_at[0] + r.aliases_at[1]) as usize].iter().copied()).collect();
             if was != aliases || prev.macros.rows().len() != user_macros.len() || prev.macros.rows().iter().any(|m| !user_macros.contains(m)) { return None; }
         }
         // a trait impl for a type named nowhere (a parameter, a primitive, a reference, ...) or for
@@ -1227,12 +1235,12 @@ impl Deps {
         }
         // the nodes found under each name, by crate: one name node per (name, crate) stands for
         // them (a node naming a name depends on that name's nodes in each crate it can see)
-        let mut index: HashMap<Name, Vec<u32>> = HashMap::new();
+        let mut index: HashMap<Name, Vec<u32>> = HashMap::default();
         for (id, r) in raws.iter().enumerate() {
             for &k in &r.keys { index.entry(k).or_default().push(id as u32); }
         }
         let n_items = raws.len();
-        let mut name_nodes: HashMap<Name, Vec<(u32, u32)>> = HashMap::with_capacity(index.len());
+        let mut name_nodes: HashMap<Name, Vec<(u32, u32)>> = HashMap::with_capacity_and_hasher(index.len(), Default::default());
         let mut nn_targets: Vec<Vec<u32>> = Vec::new();
         let mut nn_name: Vec<(Name, u32)> = Vec::new();
         for (&name, ids) in index.iter_mut() {
@@ -1266,47 +1274,52 @@ impl Deps {
             let h = raws[id].header?;
             node_of.get(&(node_file[id], h)).copied()
         };
-        let chunk = n_items.div_ceil(threads).max(1);
-        let parts: Vec<(Vec<u32>, Vec<u32>)> = std::thread::scope(|s| {
-            let hs: Vec<_> = (0..threads).map(|t| {
-                let (raws, coarse, universe, node_crate, name_nodes, header_node, clean, cur) = (&raws, &coarse, &universe, &node_crate, &name_nodes, &header_node, &clean, &cur);
-                s.spawn(move || {
-                    let (lo, hi) = ((t * chunk).min(n_items), ((t + 1) * chunk).min(n_items));
-                    let mut lens = Vec::with_capacity(hi - lo);
-                    let mut tgt = Vec::new();
-                    for id in lo..hi {
-                        let start = tgt.len();
-                        if !coarse[id] {
-                            let uni = &universe[node_crate[id] as usize];
-                            for nm in &raws[id].names {
-                                if let Some(v) = name_nodes.get(nm) {
-                                    for &(c, nn) in v { if bit(uni, c) { tgt.push(nn); } }
-                                }
-                                if !prev_names.is_empty() {
-                                    let at = prev_names.partition_point(|r| r.name < *nm);
-                                    for (k, r) in prev_names[at..].iter().enumerate().take_while(|(_, r)| r.name == *nm) {
-                                        let c = cur.get(r.krate as usize).copied().unwrap_or(NONE);
-                                        if c != NONE && bit(uni, c) && clean[c as usize] { tgt.push(LEAF | (at + k) as u32); }
+        let e_threads = threads.min(n_items);
+        let chunk = n_items.div_ceil(e_threads.max(1)).max(1);
+        let parts: Vec<(Vec<u32>, Vec<u32>)> = if e_threads == 0 {
+            Vec::new()
+        } else {
+            crate::pool::scope(|s| {
+                let hs: Vec<_> = (0..e_threads).map(|t| {
+                    let (raws, coarse, universe, node_crate, name_nodes, header_node, clean, cur) = (&raws, &coarse, &universe, &node_crate, &name_nodes, &header_node, &clean, &cur);
+                    s.spawn(move || {
+                        let (lo, hi) = ((t * chunk).min(n_items), ((t + 1) * chunk).min(n_items));
+                        let mut lens = Vec::with_capacity(hi - lo);
+                        let mut tgt = Vec::new();
+                        for id in lo..hi {
+                            let start = tgt.len();
+                            if !coarse[id] {
+                                let uni = &universe[node_crate[id] as usize];
+                                for nm in &raws[id].names {
+                                    if let Some(v) = name_nodes.get(nm) {
+                                        for &(c, nn) in v { if bit(uni, c) { tgt.push(nn); } }
+                                    }
+                                    if !prev_names.is_empty() {
+                                        let at = prev_names.partition_point(|r| r.name < *nm);
+                                        for (k, r) in prev_names[at..].iter().enumerate().take_while(|(_, r)| r.name == *nm) {
+                                            let c = cur.get(r.krate as usize).copied().unwrap_or(NONE);
+                                            if c != NONE && bit(uni, c) && clean[c as usize] { tgt.push(LEAF | (at + k) as u32); }
+                                        }
                                     }
                                 }
+                                if let Some(h) = header_node(id) { tgt.push(h); }
+                                tgt[start..].sort_unstable();
+                                let mut w = start;
+                                for r in start..tgt.len() {
+                                    if r == start || tgt[r] != tgt[w - 1] { tgt[w] = tgt[r]; w += 1; }
+                                }
+                                tgt.truncate(w);
                             }
-                            if let Some(h) = header_node(id) { tgt.push(h); }
-                            tgt[start..].sort_unstable();
-                            let mut w = start;
-                            for r in start..tgt.len() {
-                                if r == start || tgt[r] != tgt[w - 1] { tgt[w] = tgt[r]; w += 1; }
-                            }
-                            tgt.truncate(w);
+                            lens.push((tgt.len() - start) as u32);
                         }
-                        lens.push((tgt.len() - start) as u32);
-                    }
-                    (lens, tgt)
-                })
-            }).collect();
-            hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
-        });
+                        (lens, tgt)
+                    })
+                }).collect();
+                hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+            })
+        };
         // the leaves: one node per component of the clean rows named (its closure is the row's)
-        let mut leaf_of: HashMap<u32, u32> = HashMap::new();
+        let mut leaf_of: HashMap<u32, u32> = HashMap::default();
         let mut leaves: Vec<u128> = Vec::new();
         let mut off: Vec<u32> = Vec::with_capacity(n_named + 1);
         let mut tgt: Vec<u32> = Vec::new();
@@ -1515,7 +1528,7 @@ impl Deps {
         macros.sort_unstable();
         let phases = [t_files, t_edges, t_scc, t0.elapsed()].map(|d| d.as_secs_f64() * 1e3);
         Some(Deps { valid, nodes_n: nodes.len(), walked: nodes.len() - taken, nodes: Rows::Owned(nodes), names: Rows::Owned(names), macros: Rows::Owned(macros),
-            crates: Rows::Owned(crates), files: Rows::Owned(file_crate), lists: Rows::Owned(lists), comp_end: base + comps.len() as u32, universe, atomic, _store: None, file_versions: HashMap::new(),
+            crates: Rows::Owned(crates), files: Rows::Owned(file_crate), lists: Rows::Owned(lists), comp_end: base + comps.len() as u32, universe, atomic, _store: None, file_versions: HashMap::default(),
             edges, coarse: ncoarse, phases })
     }
 
@@ -1582,7 +1595,7 @@ impl Deps {
         // every list range in bounds (a build over this graph slices them)
         if crates.iter().any(|r| [r.always_at, r.aliases_at, r.macros_at].iter().any(|at| at[0] as usize + at[1] as usize > nl) || r.always_at[1] % 2 != 0) { return None; }
         Some(Deps { valid, nodes: Rows::Mapped(nodes), names: Rows::Mapped(names), macros: Rows::Mapped(macros), crates: Rows::Mapped(crates), files: Rows::Mapped(files),
-            lists: Rows::Mapped(lists), comp_end, universe: universes(prog), atomic: atomic_crates(prog, ncr), _store: Some(store), file_versions: HashMap::new(),
+            lists: Rows::Mapped(lists), comp_end, universe: universes(prog), atomic: atomic_crates(prog, ncr), _store: Some(store), file_versions: HashMap::default(),
             nodes_n: nn, walked: 0, edges: 0, coarse: 0, phases: [0.0; 4] })
     }
 
@@ -1739,7 +1752,7 @@ fn file_regions(pf: &ParsedFile) -> Vec<(u32, u32, u32)> {
 pub(super) fn region_closure(regions: &[(u32, u32, u32)], seeds: &[(u32, u32)]) -> Vec<(u32, u32)> {
     let mut out: Vec<(u32, u32)> = Vec::new();
     let mut todo: Vec<(u32, u32)> = seeds.to_vec();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = FxHashSet::default();
     let mut guard = 0usize;
     while let Some((a, b)) = todo.pop() {
         guard += 1;

@@ -757,9 +757,16 @@ pub(crate) fn check_nodes_of(prog: &crate::program::Program, want: &[usize], dig
     // read-only: the parses are complete (their lazily built tables are OnceLocks)
     unsafe impl Sync for Shared<'_> {}
     let files = Shared(&prog.files);
-    let threads = std::thread::available_parallelism().map_or(4, |x| x.get()).clamp(1, 8);
+    let threads = std::thread::available_parallelism().map_or(4, |x| x.get()).clamp(1, 8).min(want.len());
+    if threads <= 1 {
+        for &f in want {
+            let (Some(pf), Some(Some(dg))) = (prog.files.get(f), digests.get(f)) else { continue };
+            out[f] = Some(deps::check_nodes(pf, dg, prog.file_paths.get(f).map_or("", |p| p.as_str()), user_macros));
+        }
+        return out;
+    }
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let parts: Vec<Vec<(usize, Vec<CheckNode>)>> = std::thread::scope(|s| {
+    let parts: Vec<Vec<(usize, Vec<CheckNode>)>> = crate::pool::scope(|s| {
         let hs: Vec<_> = (0..threads).map(|_| {
             let (files, next) = (&files, &next);
             s.spawn(move || {
@@ -791,11 +798,12 @@ pub(crate) fn text_names(prog: &crate::program::Program, want: &[Vec<usize>]) ->
     // read-only: the parses are complete (their lazily built tables are OnceLocks)
     unsafe impl Sync for Shared<'_> {}
     let files = Shared(&prog.files);
-    let threads = std::thread::available_parallelism().map_or(4, |x| x.get()).clamp(1, 8);
-    let next = std::sync::atomic::AtomicUsize::new(0);
     // file by file: one large crate's text is most of a check's after an edit of it
     let each: Vec<(usize, usize)> = want.iter().enumerate().flat_map(|(i, list)| list.iter().map(move |&f| (i, f))).collect();
-    let parts: Vec<Vec<(usize, Vec<Name>)>> = std::thread::scope(|s| {
+    if each.is_empty() { return vec![Vec::new(); want.len()]; }
+    let threads = std::thread::available_parallelism().map_or(4, |x| x.get()).clamp(1, 8).min(each.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let parts: Vec<Vec<(usize, Vec<Name>)>> = crate::pool::scope(|s| {
         let hs: Vec<_> = (0..threads).map(|_| {
             let (files, next, each) = (&files, &next, &each);
             s.spawn(move || {
@@ -1211,7 +1219,7 @@ fn record_deps(u: &Unit, id: u32, extra: &[u32]) -> Vec<u32> {
     let mut stack: Vec<u32> = extra.iter().copied().chain(u.body_deps.get(&src).into_iter().flatten().copied()).collect();
     let mut deps = Vec::new();
     if stack.is_empty() { return deps; }
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::default();
     seen.insert(id);
     seen.insert(src);
     while let Some(c) = stack.pop() {
@@ -1234,7 +1242,7 @@ fn record_inlined(u: &Unit, id: u32, extra: &[u32]) -> Vec<u32> {
     let mut stack: Vec<u32> = extra.iter().copied().chain(u.direct_inlined_deps(src).iter().copied()).collect();
     if let Some(f) = &u.fns[id as usize].rir { stack.extend_from_slice(&f.inl_slots); }
     let mut inlined = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::default();
     seen.insert(id);
     seen.insert(src);
     while let Some(c) = stack.pop() {
@@ -1424,7 +1432,7 @@ pub struct Cache {
     late: Vec<u128>,
     late_view: Vec<u128>,
     /// the hash of each file version late_texts took in
-    late_memo: HashMap<u32, u128>,
+    late_memo: FxHashMap<u32, u128>,
     /// the program's item graph (cache/deps.rs), built on the first key that needs it
     deps: Option<std::sync::Arc<deps::Deps>>,
     /// the crates the loader binds, as they went into `iface` and `view`
@@ -1732,13 +1740,13 @@ pub(crate) type LinkedCode = (Vec<u8>, Vec<(u32, u64)>, Vec<RelocAt>);
 struct E(Vec<u8>);
 
 /// One type tree being encoded (enc_ty): its output buffer's address, how many types it has
-/// written in full (what dec_ty counts), and each type's first write: its position in that count
-/// and its length.
+/// written in full (what dec_ty counts), and the first write position of each type whose write
+/// exceeded `TY_BACKREF_LEN`.
 #[derive(Default)]
 struct TyTree {
     buf: usize,
     written: u32,
-    first: HashMap<TyId, (u32, u32)>,
+    first: FxHashMap<TyId, u32>,
 }
 
 impl E {
@@ -2024,7 +2032,7 @@ fn manifest_hash_counts(items: &[&[u8]], keys: &[u128], present: usize, workers:
     } else {
         let per = n.div_ceil(workers);
         let count = &count;
-        std::thread::scope(|scope| {
+        crate::pool::scope(|scope| {
             let parts: Vec<_> = hashes.chunks_mut(per).enumerate()
                 .map(|(c, hs)| scope.spawn(move || count(c * per, hs))).collect();
             parts.into_iter().map(|h| h.join().unwrap()).collect()
@@ -2168,7 +2176,7 @@ impl Cache {
             view: Vec::new(),
             late: Vec::new(),
             late_view: Vec::new(),
-            late_memo: HashMap::new(),
+            late_memo: FxHashMap::default(),
             deps: None,
             bound: Vec::new(),
             keys_moved: 0,
@@ -3232,7 +3240,7 @@ impl Cache {
             let shared = &shared;
             let mut idents = vec![0u128; end - start];
             let per = (end - start).div_ceil(workers);
-            std::thread::scope(|scope| {
+            crate::pool::scope(|scope| {
                 for (c, part) in idents.chunks_mut(per).enumerate() {
                     scope.spawn(move || {
                         let shared = shared;
@@ -3447,27 +3455,60 @@ impl Cache {
     /// bytes are the same wherever it is written.
     fn enc_ty(&mut self, u: &Unit, t: TyId, e: &mut E, crates: &mut Vec<u32>, depth: u32) -> Option<()> {
         let buf = e as *const E as usize;
+        // 1-2 byte primitives and `()` (5 bytes == TY_BACKREF_LEN) can never benefit from a
+        // back-reference: emit directly without querying/inserting into `TyTree.first` (or
+        // pushing/popping a `TyTree` frame on top-level calls), while still advancing `w.written`
+        // inside an active tree so subsequent TY_BACKREF indices stay bit-exact with `dec_ty`.
+        let short = match *u.tcx.tys.kind(t) {
+            TyKind::Bool => Some((1u8, None)),
+            TyKind::Char => Some((2, None)),
+            TyKind::Str => Some((3, None)),
+            TyKind::Int(p) => Some((4, Some(prim_code(p)))),
+            TyKind::Float(p) => Some((5, Some(prim_code(p)))),
+            TyKind::Never => Some((6, None)),
+            TyKind::Tuple(v) if u.tcx.tys.list(v).is_empty() => Some((7, None)),
+            _ => None,
+        };
+        if let Some((tag, sub)) = short {
+            if depth > 64 {
+                return None;
+            }
+            e.u8(tag);
+            if let Some(sub) = sub {
+                e.u8(sub);
+            } else if tag == 7 {
+                e.u32(0);
+            }
+            if let Some(w) = self.ty_written.last_mut().filter(|w| w.buf == buf) {
+                w.written += 1;
+            }
+            return Some(());
+        }
         let top = self.ty_written.last().is_none_or(|w| w.buf != buf);
         if top {
             let mut w = self.ty_written_spare.pop().unwrap_or_default();
             w.buf = buf;
             self.ty_written.push(w);
         }
-        let seen = self.ty_written.last().and_then(|w| w.first.get(&t).copied());
+        let seen = if top { None } else { self.ty_written.last().and_then(|w| w.first.get(&t).copied()) };
         let written = match seen {
-            Some((n, len)) if len > TY_BACKREF_LEN => {
+            Some(n) => {
                 e.u8(TY_BACKREF);
                 e.u32(n);
                 Some(())
             }
-            _ => {
+            None => {
                 let start = e.0.len();
                 let r = self.enc_ty_tree(u, t, e, crates, depth);
                 // (a tree in another buffer, started inside this one, has ended: this is the last)
-                if let (Some(()), Some(w)) = (r, self.ty_written.last_mut()) {
-                    let n = w.written;
-                    w.written += 1;
-                    w.first.entry(t).or_insert((n, (e.0.len() - start) as u32));
+                if !top {
+                    if let (Some(()), Some(w)) = (r, self.ty_written.last_mut()) {
+                        let n = w.written;
+                        w.written += 1;
+                        if (e.0.len() - start) as u32 > TY_BACKREF_LEN {
+                            w.first.entry(t).or_insert(n);
+                        }
+                    }
                 }
                 r
             }
@@ -6691,9 +6732,8 @@ impl Cache {
                 let total_w = image_workers().max(1);
                 let sum_w = (total_w / 2).max(1);
                 let hash_w = total_w.saturating_sub(sum_w).max(1);
-                let (ok, checked) = std::thread::scope(|scope| {
+                let (ok, checked) = crate::pool::scope(|scope| {
                 let check = scope.spawn(move || {
-                    let _z = crate::zone_alloc::compiler_thread();
                     summed.get_mapped_checked_with(key, sum_w).is_some_and(|(kind, q)| kind == KIND_MANIFEST && std::ptr::eq(q, p))
                 });
                 let ok = (|| {
@@ -6740,7 +6780,7 @@ impl Cache {
                     let same = pk.get_mapped(sources).is_some_and(|(kind, p)| kind == KIND_MANIFEST && D { b: p, p: 0 }.u128() == Some(self.sources_fp()));
                     let crates = if same { Some(None) } else {
                         self.image.as_ref().and_then(|im| image::image_crates(im.bytes())).map(|recorded| {
-                            let recorded: HashMap<u128, u128> = recorded.into_iter().collect();
+                            let recorded: FxHashMap<u128, u128> = recorded.into_iter().collect();
                             Some(self.crate_ident.iter().enumerate().map(|(c, id)| recorded.get(id).is_some_and(|fp| self.fp_now(c) == Some(*fp))).collect())
                         })
                     };
@@ -7081,7 +7121,7 @@ impl Cache {
         let mut image_ids = present_ids;
         let mut carried = (0, 0, 0, 0);
         if !lean {
-            let mine: HashSet<u128> = list.iter().map(|(b, _)| identity_hash(b)).collect();
+            let mine: FxHashSet<u128> = list.iter().map(|(b, _)| identity_hash(b)).collect();
             for (i, b) in self.manifest.iter_range(0..self.manifest_main.min(self.manifest.len())).enumerate() {
                 if i % 1024 == 1023 && stop() { return false; }
                 if mine.contains(&identity_hash(b)) { continue; }
@@ -7095,7 +7135,7 @@ impl Cache {
                 list_ids.push(None);
                 carried.0 += 1;
             }
-            let have: HashSet<u32> = image_ids.iter().copied().collect();
+            let have: FxHashSet<u32> = image_ids.iter().copied().collect();
             // (a slot the image installed ahead that no call has reached all run is dead weight
             // in the next start's image: it stays lazy, and a start that calls it records it)
             let not_called = crate::jit::prelinked_not_called(u);
@@ -7590,8 +7630,8 @@ fn identity_hash(b: &[u8]) -> u128 {
 
 /// Pending entries by the store they go to: (crate, front store) -- front images to the crate's
 /// front store, everything else to its code store.
-fn by_store(pending: Vec<(u32, NewEntry)>) -> HashMap<(u32, bool), Vec<NewEntry>> {
-    let mut by: HashMap<(u32, bool), Vec<NewEntry>> = HashMap::new();
+fn by_store(pending: Vec<(u32, NewEntry)>) -> FxHashMap<(u32, bool), Vec<NewEntry>> {
+    let mut by: FxHashMap<(u32, bool), Vec<NewEntry>> = FxHashMap::default();
     // Records arrive oldest first; store::append keeps the first entry for a duplicate key.
     // A later O3/retier must win over O1/O2 recorded in the same spill or exit flush.
     for (c, e) in pending.into_iter().rev() {
@@ -7617,7 +7657,7 @@ impl Cache {
 
     /// by_store, the batch of a shared store this run no longer writes (its ledger refused an
     /// earlier batch: shared_refused) in the checkout's code store of the crate (same keys).
-    fn by_store_shared(&mut self, pending: Vec<(u32, NewEntry)>) -> HashMap<(u32, bool), Vec<NewEntry>> {
+    fn by_store_shared(&mut self, pending: Vec<(u32, NewEntry)>) -> FxHashMap<(u32, bool), Vec<NewEntry>> {
         let mut by = by_store(pending);
         let n = self.code_path.len() as u32;
         let shared: Vec<u32> = by.keys().filter(|(c, front)| !front && *c >= n).map(|(c, _)| *c).collect();
@@ -7644,7 +7684,7 @@ impl Cache {
 
     /// The merge of crate `c`'s shared store ledger (SharedMerge) under this run's late inputs.
     fn shared_merge(&self, c: u32, late: &[(String, u8, String, u128)]) -> SharedMerge {
-        let index: HashMap<&str, usize> = self.crate_names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
+        let index: FxHashMap<&str, usize> = self.crate_names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
         let set = self.crate_closure.get(c as usize);
         let in_scope = |i: usize| set.is_some_and(|set| set.get(i / 64).is_some_and(|w| w >> (i % 64) & 1 == 1));
         let run = late.iter().filter_map(|(cn, k, name, h)| {
@@ -7986,7 +8026,7 @@ pub fn open_written(dir: &std::path::Path) {
         }
         for (path, keys) in paths {
             let Some(st) = Store::open(&path) else { continue };
-            let want: HashSet<u128> = keys.iter().copied().collect();
+            let want: FxHashSet<u128> = keys.iter().copied().collect();
             let found: Vec<(u128, u32)> = st.index.iter().enumerate().filter_map(|(e, ix)| { let key = ix.key; want.contains(&key).then_some((key, e as u32)) }).collect();
             OPENED.lock().unwrap_or_else(|e| e.into_inner()).push((dir.to_path_buf(), path, std::sync::Arc::new(st), keys, found));
         }
@@ -8349,7 +8389,7 @@ impl Cache {
     /// Crate `c`'s code store ledger: the late inputs of every crate in its dependency closure.
     fn code_ledger(&self, c: u32, late: &[(String, u8, String, u128)]) -> Vec<u8> {
         let Some(set) = self.crate_closure.get(c as usize) else { return encode_ledger(std::iter::empty()) };
-        let index: HashMap<&str, usize> = self.crate_names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
+        let index: FxHashMap<&str, usize> = self.crate_names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
         encode_ledger(late.iter().filter(|x| {
             index.get(x.0.as_str()).is_some_and(|&i| set.get(i / 64).is_some_and(|w| w >> (i % 64) & 1 == 1))
         }))
@@ -10381,7 +10421,7 @@ pub(crate) fn record_added_crates(prog: &crate::program::Program, dir: &std::pat
     let mut inputs: std::collections::BTreeMap<String, (u128, Option<crate::vfs::FileStat>)> =
         base.inputs.iter().zip(&base.stamps).map(|((p, h), s)| (p.clone(), (*h, *s))).collect();
     let mut entries: Vec<Vec<NewEntry>> = (b..prog.crates.len()).map(|_| Vec::new()).collect();
-    let mut keys = HashSet::new();
+    let mut keys = FxHashSet::default();
     for (f, (pf, path)) in prog.files.iter().zip(&prog.file_paths).enumerate() {
         let Some(k) = prog.file_crate.get(f).map(|&k| k as usize).filter(|&k| k >= b) else { continue };
         let hash = pf.source_hash(path);
@@ -11627,7 +11667,7 @@ const LINK_META_VERSION: u8 = 1;
 /// In-process memo of per-crate `CrateLinkMeta`, keyed by `(front_graph.identity, crate_index)`.
 /// Avoids repeating the scan across boot `link_libraries`, `Cache::open_collected`'s
 /// `global_allocator`, domain startup `link_libraries`, and `record_link_meta`.
-static LINK_META_MEMO: relax_session::sync::Mutex<Option<HashMap<(u128, u32), CrateLinkMeta>>> = relax_session::sync::Mutex::new(None);
+static LINK_META_MEMO: relax_session::sync::Mutex<Option<FxHashMap<(u128, u32), CrateLinkMeta>>> = relax_session::sync::Mutex::new(None);
 
 fn link_meta_key(name: &str, root: &str) -> u128 {
     let mut h = Sip128::new();
@@ -11751,7 +11791,7 @@ fn get_or_scan_crate_link_meta(prog: &crate::program::Program, ci: usize, collec
     if let Some(gid) = graph_id {
         crate::zone_alloc::kept_with(|| {
             let mut guard = LINK_META_MEMO.lock().unwrap_or_else(|e| e.into_inner());
-            guard.get_or_insert_with(HashMap::new).insert((gid, ci as u32), meta.clone());
+            guard.get_or_insert_with(FxHashMap::default).insert((gid, ci as u32), meta.clone());
         });
     }
     meta
@@ -12330,7 +12370,7 @@ impl Drop for FrontWriters {
 fn front_file_refs(files: &[FrontRecordFile]) -> Vec<NewEntry> {
     // Duplicate macro fragments share a reference only when they have the same parse.
     // Missing main images disqualify the group. Lazy parts are optional.
-    let mut groups = HashMap::new();
+    let mut groups = FxHashMap::default();
     for f in files {
         let (image, part) = groups.entry((f.path.as_str(), f.hash)).or_insert((f.image.as_ref(), Ok(None)));
         if *image != f.image.as_ref() { *image = None; }
@@ -14274,7 +14314,7 @@ mod data_tests {
             view: vec![1],
             late: vec![0],
             late_view: vec![0],
-            late_memo: HashMap::new(),
+            late_memo: FxHashMap::default(),
             deps: None,
             bound: Vec::new(),
             keys_moved: 0,
@@ -15633,6 +15673,133 @@ mod data_tests {
         assert!(cache.enc_tys(&u, &[ty, pair, ty], &mut e, &mut Vec::new(), 0).is_some());
         assert_eq!(cache.dec_tys(&u, &mut D { b: &e.0, p: 0 }, 0), Some(vec![ty, pair, ty]), "the list reads back");
         assert_eq!(e.0.windows(b.len()).filter(|w| *w == &b[..]).count(), 3, "each element a tree of its own, its first type in full");
+        drop(cache);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Primitives (1-2 bytes) and `()` (5 bytes == TY_BACKREF_LEN) bypass `TyTree.first`,
+    /// yet still advance `written` inside a composite tree so every encoded byte and back-reference
+    /// index is bit-exact with the full reference `TyTree` encoder and decodes identically.
+    #[test]
+    fn enc_ty_fast_path_is_bit_exact_with_reference_and_decodes() {
+        isolated_test!(enc_ty_fast_path_is_bit_exact_with_reference_and_decodes);
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let root = std::env::temp_dir().join(format!("relax-ty-exact-{}", std::process::id()));
+        let u = Unit::new(crate::program::Program::new(sess), crate::tcx::Tcx::new(), 0);
+        let mut cache = open_test_cache(&u, &root);
+        let tys = &u.tcx.tys;
+        let tuple = |v: &[TyId]| tys.intern(TyKind::Tuple(tys.mk_list(v)));
+        let slice = |t: TyId| tys.intern(TyKind::Slice(t));
+        let ptr = |m: bool, t: TyId| tys.intern(TyKind::Ptr(m, t));
+
+        // Reference encoder matching the original un-fast-pathed TyTree algorithm for the
+        // type constructors exercised below.
+        fn ref_enc(
+            u: &Unit,
+            t: TyId,
+            e: &mut E,
+            written: &mut u32,
+            first: &mut std::collections::HashMap<TyId, (u32, u32)>,
+            depth: u32,
+        ) -> Option<()> {
+            if let Some(&(n, len)) = first.get(&t) {
+                if len > TY_BACKREF_LEN {
+                    e.u8(TY_BACKREF);
+                    e.u32(n);
+                    return Some(());
+                }
+            }
+            if depth > 64 {
+                return None;
+            }
+            let start = e.0.len();
+            match u.tcx.tys.kind(t).clone() {
+                TyKind::Bool => e.u8(1),
+                TyKind::Char => e.u8(2),
+                TyKind::Str => e.u8(3),
+                TyKind::Int(p) => { e.u8(4); e.u8(prim_code(p)); }
+                TyKind::Float(p) => { e.u8(5); e.u8(prim_code(p)); }
+                TyKind::Never => e.u8(6),
+                TyKind::Tuple(v) => {
+                    e.u8(7);
+                    e.u32(u.tcx.tys.list(v).len() as u32);
+                    for x in u.tcx.tys.list(v).iter().copied() {
+                        ref_enc(u, x, e, written, first, depth + 1)?;
+                    }
+                }
+                TyKind::Slice(x) => {
+                    e.u8(9);
+                    ref_enc(u, x, e, written, first, depth + 1)?;
+                }
+                TyKind::Ptr(m, x) => {
+                    e.u8(11);
+                    e.u8(m as u8);
+                    ref_enc(u, x, e, written, first, depth + 1)?;
+                }
+                _ => unreachable!("test only builds primitives, tuples, slices, and pointers"),
+            }
+            let n = *written;
+            *written += 1;
+            first.entry(t).or_insert((n, (e.0.len() - start) as u32));
+            Some(())
+        }
+
+        let unit = tuple(&[]);
+        let short_slice = slice(tys.u8_); // 3 bytes (<= TY_BACKREF_LEN)
+        let short_ptr = ptr(true, tys.u8_); // 4 bytes (<= TY_BACKREF_LEN)
+        let long_leaf = tuple(&[tys.bool_, tys.char_, tys.str_, tys.f32_, tys.f64_, tys.never, unit]);
+        let mixed = tuple(&[
+            tys.u8_,
+            unit,
+            short_slice,
+            short_ptr,
+            long_leaf,
+            tys.i32_,
+            tys.u8_,
+            unit,
+            short_slice,
+            short_ptr,
+            long_leaf,
+            slice(long_leaf),
+            ptr(false, slice(long_leaf)),
+            slice(long_leaf),
+            tys.isize_,
+            tys.usize_,
+        ]);
+        let cases = [
+            tys.bool_,
+            tys.char_,
+            tys.str_,
+            tys.u8_,
+            tys.i32_,
+            tys.i64_,
+            tys.f32_,
+            tys.f64_,
+            tys.never,
+            unit,
+            short_slice,
+            short_ptr,
+            long_leaf,
+            mixed,
+        ];
+        for ty in cases {
+            let mut actual = E::default();
+            assert!(cache.enc_ty(&u, ty, &mut actual, &mut Vec::new(), 0).is_some());
+            let mut expected = E::default();
+            let mut written = 0u32;
+            let mut first = std::collections::HashMap::new();
+            assert!(ref_enc(&u, ty, &mut expected, &mut written, &mut first, 0).is_some());
+            assert_eq!(actual.0, expected.0, "encoded bytes diverged for {ty:?}");
+            let mut d = D { b: &actual.0, p: 0 };
+            assert_eq!(cache.dec_ty(&u, &mut d, 0), Some(ty), "roundtrip decode failed for {ty:?}");
+            assert_eq!(d.p, actual.0.len());
+        }
+        // Depth > 64 still rejects primitives and `()`.
+        for ty in [tys.bool_, tys.u8_, unit] {
+            let mut e = E::default();
+            assert!(cache.enc_ty(&u, ty, &mut e, &mut Vec::new(), 65).is_none());
+            assert!(e.0.is_empty());
+        }
         drop(cache);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -17601,7 +17768,7 @@ impl Cache {
         let len = added.iter().map(|x| x.0 as usize + 1).max().unwrap_or(0).max(boot);
         // the text now, per file of the graph
         let mut parsed: Vec<std::sync::Arc<crate::parser::ParsedFile>> = prog.files[..len].to_vec();
-        let mut versions: HashMap<u32, u32> = HashMap::new();
+        let mut versions: FxHashMap<u32, u32> = FxHashMap::default();
         for (&b, &n) in prog.current_versions() {
             if (b as usize) < boot {
                 parsed[b as usize] = prog.files[n as usize].clone();

@@ -672,9 +672,9 @@ impl<V> SlotKeys<V> {
             }
         }
         let per = (end - start).div_ceil(workers);
-        let chunks: Vec<usize> = std::thread::scope(|scope| {
+        let chunks: Vec<usize> = crate::pool::scope(|scope| {
             let handles: Vec<_> = (start..end).step_by(per).map(|from| scope.spawn(move || {
-                let _p = phase.and_then(WorkerPhase::enter);
+                let _p = phase.map(WorkerPhase::enter);
                 (from..(from + per).min(end)).map(|_| {
                     // Zero represents SK_EMPTY. The value is MaybeUninit, valid for any bytes.
                     let chunk = unsafe { Box::<SlotKeyChunk<V>>::new_zeroed().assume_init() };
@@ -806,8 +806,9 @@ impl AppendHeap {
     }
 }
 
-/// The calling thread's allocation phase, for helper threads to enter: a fresh thread starts
-/// in the kept phase whatever its spawner was in.
+/// The calling thread's allocation phase, for helper threads to enter: a pool worker runs in the
+/// compiler phase while a fresh thread starts in the kept phase, so every variant enters its phase
+/// explicitly.
 #[derive(Clone, Copy)]
 enum WorkerPhase {
     Kept,
@@ -830,11 +831,11 @@ impl WorkerPhase {
         }
     }
 
-    fn enter(self) -> Option<crate::zone_alloc::PhaseGuard> {
+    fn enter(self) -> crate::zone_alloc::PhaseGuard {
         match self {
-            Self::Kept => None,
-            Self::Compiler => Some(crate::zone_alloc::compiler()),
-            Self::Slots => Some(crate::zone_alloc::slots()),
+            Self::Kept => crate::zone_alloc::kept(),
+            Self::Compiler => crate::zone_alloc::compiler(),
+            Self::Slots => crate::zone_alloc::slots(),
         }
     }
 }
@@ -965,12 +966,12 @@ impl<T, const CHUNK: usize> AppendVec<T, CHUNK> {
             // Spans of whole chunks, so no two workers write one chunk's lines.
             let span = n.div_ceil(workers).next_multiple_of(CHUNK);
             let (write, heap) = (&write, self.heap);
-            std::thread::scope(|scope| {
+            crate::pool::scope(|scope| {
                 let mut from = first;
                 while from < first + n {
                     let to = (from + span).min(first + n);
                     scope.spawn(move || {
-                        let _p = phase.and_then(WorkerPhase::enter);
+                        let _p = phase.map(WorkerPhase::enter);
                         let _k = heap.enter();
                         write(from, to)
                     });
@@ -1199,6 +1200,33 @@ mod tests {
         }
         assert!(keys.get(&20_480).is_none(), "a leaf past the reservation");
         assert_eq!(keys.mem_stats(|_, _| 0).0, 20_000);
+    }
+
+    #[test]
+    fn par_pool_helpers_respect_kept_phase() {
+        use crate::zone_alloc;
+        // Pool workers default to the compiler phase; verify that `reserve_for_par` and
+        // `extend_par` called from the kept phase explicitly enter kept so their allocations
+        // never land in the compiler arena.
+        let _kept = zone_alloc::kept();
+        let keys = SlotKeys::<u64>::new();
+        keys.reserve_for_par(20_000, 4);
+        for leaf in 0..(20_000usize.div_ceil(SK_CHUNK_LEN)) {
+            let table = keys.l1[leaf >> SK_L2_BITS].load(Ordering::Acquire);
+            assert!(!table.is_null());
+            let chunk = unsafe { &*table }[leaf % SK_L2_LEN].load(Ordering::Acquire);
+            assert!(!chunk.is_null());
+            assert!(!zone_alloc::compiler_owns(chunk.cast()), "leaf {leaf} landed in compiler arena");
+        }
+        let v = AppendVec::<Box<usize>>::with_capacity(1 << 16);
+        v.extend_par(10_000, 4, |i| {
+            assert!(!zone_alloc::in_compiler(), "extend_par ran in compiler phase for kept caller");
+            Box::new(i)
+        });
+        for i in 0..10_000 {
+            let p: *const usize = &*v[i];
+            assert!(!zone_alloc::compiler_owns(p.cast()), "entry {i} landed in compiler arena");
+        }
     }
 
     #[test]
