@@ -620,9 +620,15 @@ fn holes(dg: &super::items::FileDigest) -> Vec<(u32, u32)> {
 
 /// One file's nodes.
 fn file_nodes(pf: &ParsedFile, dg: &super::items::FileDigest, path: &str) -> Vec<Raw> {
+    let items = reached(pf);
+    file_nodes_with_reached(pf, dg, path, &items)
+}
+
+fn file_nodes_with_reached(pf: &ParsedFile, dg: &super::items::FileDigest, path: &str, items: &[(u32, Option<u32>)]) -> Vec<Raw> {
     let ast = &pf.ast;
     let src: &[u8] = &pf.src;
-    let all_holes = holes(dg);
+    let mut all_holes = holes(dg);
+    all_holes.sort_unstable_by_key(|&(a, _)| a);
     let mut out: Vec<Raw> = Vec::new();
     // the file's macro expansions by direct call site (the file's text and its lazily parsed
     // bodies'; Deps::build parses the parts the graph needs first, so the graph never depends on
@@ -693,16 +699,16 @@ fn file_nodes(pf: &ParsedFile, dg: &super::items::FileDigest, path: &str) -> Vec
             out.push(Raw { items: Vec::new(), piece: ph.finish128(), names, keys: Vec::new(), invoked, invoked_at: at, always: true, mac: false, rules: false, header: None, trait_name: None, named_head: true });
         }
     }
-    let items = reached(pf);
-    let parent_of: HashMap<u32, Option<u32>> = items.iter().copied().collect();
+    let parent_of: crate::fxhash::HashMap<u32, Option<u32>> = items.iter().copied().collect();
     let kind_of = |i: u32| &ast.item(crate::ast::ItemId(i)).kind;
+    let mut ident_base = Sip128::new();
+    ident_base.str("dep-ident");
+    ident_base.str(&crate::dirs::anchored(path));
     // an item's identity: its file, the inline modules around it, its kind and name -- two items
     // with the same text are two nodes (a new `fn which` beside a glob-imported one changes what
     // the name finds), and none moves when text above it does
     let ident = |i: u32| -> u128 {
-        let mut h = Sip128::new();
-        h.str("dep-ident");
-        h.str(&crate::dirs::anchored(path));
+        let mut h = ident_base.clone();
         let mut at = parent_of.get(&i).copied().flatten();
         let mut depth = 0;
         while let Some(p) = at {
@@ -731,7 +737,7 @@ fn file_nodes(pf: &ParsedFile, dg: &super::items::FileDigest, path: &str) -> Vec
         let it = ast.item(crate::ast::ItemId(i));
         (it.name.hi > it.name.lo).then_some((it.name.lo, it.name.hi))
     };
-    for &(i, parent) in &items {
+    for &(i, parent) in items {
         // an item of a whole-block node is part of it
         if parent.is_some_and(whole) { continue; }
         let it = ast.item(crate::ast::ItemId(i));
@@ -739,7 +745,13 @@ fn file_nodes(pf: &ParsedFile, dg: &super::items::FileDigest, path: &str) -> Vec
         let mut segs = Vec::new();
         attr_segs(pf, ast.list(it.attrs), &mut segs);
         segs.push((lo, hi));
-        let mut cut: Vec<(u32, u32)> = all_holes.iter().copied().filter(|&(a, b)| a >= lo && b <= hi).collect();
+        let hole_start = all_holes.partition_point(|&(a, _)| a < lo);
+        let mut cut: Vec<(u32, u32)> = all_holes[hole_start..]
+            .iter()
+            .copied()
+            .take_while(|&(a, _)| a <= hi)
+            .filter(|&(_, b)| b <= hi)
+            .collect();
         let mut skip: Vec<(u32, u32)> = name_span(i).into_iter().collect();
         let mut keys = Vec::new();
         let mut members = vec![i];
@@ -929,22 +941,23 @@ pub(crate) struct CheckNode {
 /// One file's nodes as a check's verdict reuse compares them (CheckNode).
 pub(crate) fn check_nodes(pf: &ParsedFile, dg: &super::items::FileDigest, path: &str, user_macros: &std::collections::HashSet<Name>) -> Vec<CheckNode> {
     let ast = &pf.ast;
-    let raws = file_nodes(pf, dg, path);
+    let items = reached(pf);
+    let raws = file_nodes_with_reached(pf, dg, path, &items);
     // the items of the modules (an item macro there is expanded into a fragment)
+    // and where the global items no name finds were written: an impl, a macro definition or item
+    // macro, an extern block or crate outside the modules, impls and traits (file_nodes' nodes)
     let mut in_module = vec![false; ast.items.len()];
-    for (i, parent) in reached(pf) {
+    let mut reached_items = vec![false; ast.items.len()];
+    for &(i, parent) in &items {
         let module = parent.is_none_or(|p| matches!(ast.item(crate::ast::ItemId(p)).kind, ItemKind::Mod(_)));
         if let Some(m) = in_module.get_mut(i as usize) { *m = module; }
+        if let Some(r) = reached_items.get_mut(i as usize) { *r = true; }
     }
-    // where the global items no name finds were written: an impl, a macro definition or item
-    // macro, an extern block or crate outside the modules, impls and traits (file_nodes' nodes)
-    let mut reached_items = vec![false; ast.items.len()];
-    for (i, _) in reached(pf) { if let Some(r) = reached_items.get_mut(i as usize) { *r = true; } }
     let mut hidden: Vec<u32> = ast.items.iter().enumerate()
         .filter(|(i, it)| !reached_items[*i] && matches!(it.kind, ItemKind::Impl(_) | ItemKind::MacroRules(_) | ItemKind::Mac(_) | ItemKind::ForeignMod(_) | ItemKind::ExternCrate(_)))
         .map(|(_, it)| pf.call_site(it.lo)).collect();
     hidden.sort_unstable();
-    let mut header_keys: HashMap<u32, Vec<Name>> = HashMap::new();
+    let mut header_keys: crate::fxhash::HashMap<u32, Vec<Name>> = crate::fxhash::HashMap::default();
     for r in &raws {
         if let Some(h) = r.header { header_keys.entry(h).or_default().extend_from_slice(&r.keys); }
     }

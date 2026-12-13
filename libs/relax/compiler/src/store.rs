@@ -999,39 +999,82 @@ pub fn current_existing(path: &Path) -> Option<PathBuf> {
     file.is_file().then_some(file)
 }
 
+fn advance_gen(base: &Path, mut g: u32, mut file: PathBuf) -> (u32, PathBuf) {
+    loop {
+        let next = gen_path(base, g + 1);
+        if !next.exists() {
+            return (g, file);
+        }
+        g += 1;
+        file = next;
+    }
+}
+
+fn record_gen(dir: &Path, base: PathBuf, g: u32) {
+    let mut guard = GENS.lock().unwrap_or_else(|e| e.into_inner());
+    let (gens, listed) = guard.get_or_insert_with(Default::default);
+    if listed.contains_key(dir) {
+        let k = gens.entry(base).or_insert(0);
+        *k = (*k).max(g);
+    }
+}
+
 fn resolve_gen(path: &Path, hold: bool) -> (u32, PathBuf) {
     let _k = crate::zone_alloc::kept();
     let base = base_path(path);
     let dir = base.parent().unwrap_or(Path::new(".")).to_path_buf();
-    let mut guard = GENS.lock().unwrap_or_else(|e| e.into_inner());
-    let (gens, listed) = guard.get_or_insert_with(Default::default);
-    match listed.get_mut(&dir) {
-        Some(held) => {
-            if hold && !*held {
-                hold_build(&dir);
-                *held = true;
+    let cached = {
+        let mut guard = GENS.lock().unwrap_or_else(|e| e.into_inner());
+        let (gens, listed) = guard.get_or_insert_with(Default::default);
+        match listed.get_mut(&dir) {
+            Some(held) => {
+                if hold && !*held {
+                    hold_build(&dir);
+                    *held = true;
+                }
+            }
+            None => {
+                if hold { hold_build(&dir); }
+                if !list_gens(&dir, gens) { return (0, base); }
+                listed.insert(dir.clone(), hold);
             }
         }
-        None => {
-            if hold { hold_build(&dir); }
-            if !list_gens(&dir, gens) { return (0, base); }
-            listed.insert(dir.clone(), hold);
-        }
-    }
-    let mut g = gens.get(&base).copied().unwrap_or(0);
-    // another process may have written newer generations, or deleted the one listed
-    if !gen_path(&base, g).exists() {
-        if !list_gens(&dir, gens) {
-            listed.remove(&dir);
+        gens.get(&base).copied()
+    };
+    // Absent in an already-listed folder: check generation 0 in O(1) without rescanning `dir`.
+    // If another process created generation 0 since the listing, follow newer generations from it.
+    let Some(cached_g) = cached else {
+        if !base.exists() {
             return (0, base);
         }
-        g = gens.get(&base).copied().unwrap_or(0);
+        let (g, file) = advance_gen(&base, 0, base.clone());
+        record_gen(&dir, base, g);
+        return (g, file);
+    };
+    // Cached present at `cached_g`: verify it still exists, otherwise rescan `dir` in case
+    // another process deleted or replaced it.
+    let file = gen_path(&base, cached_g);
+    let (g0, file) = if file.exists() {
+        (cached_g, file)
+    } else {
+        let rescanned = {
+            let mut guard = GENS.lock().unwrap_or_else(|e| e.into_inner());
+            let (gens, listed) = guard.get_or_insert_with(Default::default);
+            if !list_gens(&dir, gens) {
+                listed.remove(&dir);
+                return (0, base);
+            }
+            gens.get(&base).copied()
+        };
+        let Some(g) = rescanned else {
+            return (0, base);
+        };
+        (g, gen_path(&base, g))
+    };
+    let (g, file) = advance_gen(&base, g0, file);
+    if g != g0 {
+        record_gen(&dir, base, g);
     }
-    while gen_path(&base, g + 1).exists() {
-        g += 1;
-    }
-    let file = gen_path(&base, g);
-    if file.exists() { gens.insert(base, g); } else { gens.remove(&base); }
     (g, file)
 }
 
@@ -3762,6 +3805,38 @@ mod tests {
         assert!(actual_bytes <= budget_bytes);
 
         drop((pinned_gen1, pinned_live));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn resolve_gen_tracks_absent_created_and_deleted_stores() {
+        let d = tmpdir("resolve-gen-absent");
+        let missing = d.join("absent-0000000000000001.rcs");
+        let present = d.join("present-0000000000000002.rcs");
+        append(&present, vec![NewEntry { key: 1, kind: 1, payload: b"v0".to_vec() }], false).unwrap();
+
+        // Missing store in an already-listed folder resolves to gen 0 and stays absent from GENS.
+        assert_eq!(current(&missing), missing);
+        assert!(current_existing(&missing).is_none());
+
+        // Another process writes gen 0 and gen 1 for the previously absent store: O(1) gen-0 probe
+        // picks it up and follows gen 1 without needing a directory rescan.
+        std::fs::copy(&present, &missing).unwrap();
+        std::fs::copy(&present, gen_path(&missing, 1)).unwrap();
+        assert_eq!(current(&missing), gen_path(&missing, 1));
+        assert_eq!(current_existing(&missing), Some(gen_path(&missing, 1)));
+
+        // Cached present store whose gen 0 is deleted after gen 1 exists rescans and finds gen 1.
+        assert_eq!(current(&present), present);
+        std::fs::copy(&present, gen_path(&present, 1)).unwrap();
+        std::fs::remove_file(&present).unwrap();
+        assert_eq!(current(&present), gen_path(&present, 1));
+
+        // Cached present store whose remaining generation disappears rescans back to absent gen 0.
+        std::fs::remove_file(gen_path(&present, 1)).unwrap();
+        assert_eq!(current(&present), present);
+        assert!(current_existing(&present).is_none());
+
         std::fs::remove_dir_all(d).unwrap();
     }
 }

@@ -135,6 +135,11 @@ pub(super) struct RealTime {
     pub(super) given: Vec<u32>,
     /// a step is posted to the owner
     pub(super) scheduled: bool,
+    /// True once every tier-up build that passed `realtime_before_install` before `RT_ANY`
+    /// became true has finished its install or dropped its guard.
+    pre_drained: bool,
+    /// The reach is waiting for `RT_PRE_INFLIGHT` to reach zero before taking its first slot.
+    waiting_pre: bool,
     /// the newest ticket whose roots are in the reach, and the wakes of tickets not done yet
     pub(super) added: u64,
     pub(super) wakes: Vec<(u64, Option<crate::domain::Callback>, usize)>,
@@ -529,7 +534,7 @@ pub(crate) extern "C" fn __relax_realtime_arm(on: bool) {
                 let upn = up as usize;
                 owner::call(owner::Class::Program, move || unsafe {
                     // (a reach whose builds are out runs too, with no step posted)
-                    if !with_rt(|rt| rt.scheduled || !rt.out.is_empty()) && realtime_audit(upn as *mut Unit, "arm", true) {
+                    if !with_rt(|rt| rt.scheduled || rt.waiting_pre || !rt.out.is_empty()) && realtime_audit(upn as *mut Unit, "arm", true) {
                         realtime_reach_queued(upn as *mut Unit, Vec::new(), "hole");
                     }
                 });
@@ -555,7 +560,7 @@ pub(super) fn realtime_pending() -> u64 {
         // (the thunk scan runs once a signature is both called and crossing: RT_SIGS)
         let symbols = RT_SIGS.load(Ordering::Acquire) && unsafe { cur_unit().as_ref() }.is_some_and(|u| rt.thunks_scanned < u.syms.thunk_count());
         (rt.todo.len() + rt.link.len() + rt.out.len() + rt.new_notes.len() + rt.new_statics.len() + rt.new_named.len() + rt.x_todo.len() + rt.x_vts.len() + rt.held.len() + rt.failed.len()) as u64
-            + rt.scheduled as u64 + rt.deferred_startup as u64 + symbols as u64 + !rt.taken_backlog.is_empty() as u64
+            + rt.scheduled as u64 + rt.waiting_pre as u64 + rt.deferred_startup as u64 + symbols as u64 + !rt.taken_backlog.is_empty() as u64
             + !rt.hash_backlog.is_empty() as u64 + !rt.load_keys.is_empty() as u64
     })
 }
@@ -610,9 +615,9 @@ pub(super) unsafe fn realtime_mark(up: *mut Unit, root: u64, data: u64, meta: u6
 
 /// Adds `roots` to the reach and schedules its next owner step.
 pub(crate) unsafe fn realtime_reach_queued(up: *mut Unit, roots: Vec<u32>, why: &'static str) {
-    RT_ANY.store(true, Ordering::Release);
+    RT_ANY.store(true, Ordering::SeqCst);
     let post = with_rt(|rt| {
-        if !rt.scheduled && !rt.deferred_startup && rt.held.is_empty() && rt.out.is_empty() {
+        if !rt.scheduled && !rt.waiting_pre && !rt.deferred_startup && rt.held.is_empty() && rt.out.is_empty() {
             rt.n0 = rt.set.len();
             rt.notes0 = rt.notes.len();
             rt.compiled = 0;
@@ -655,7 +660,23 @@ pub(super) unsafe fn realtime_step_for(up: *mut Unit, budget: u64) {
     let _on = RtStepOn::enter();
     let t0 = wall_ns();
     // (the step before gave the owner to main: what that give took, the reserve the next needs)
-    with_rt(|rt| {
+    // Also wait for any tier-up build that took the pre-RT fast path in `realtime_before_install`
+    // before `RT_ANY` became true, so the reach never walks its old code while its install is in flight.
+    if with_rt(|rt| {
+        if !rt.pre_drained {
+            if RT_PRE_INFLIGHT.load(Ordering::SeqCst) == 0 {
+                rt.pre_drained = true;
+            } else {
+                rt.waiting_pre = true;
+                if RT_PRE_INFLIGHT.load(Ordering::SeqCst) == 0 {
+                    rt.waiting_pre = false;
+                    rt.pre_drained = true;
+                } else {
+                    rt.scheduled = false;
+                    return true;
+                }
+            }
+        }
         if rt.gave_at != 0 {
             let g = t0.saturating_sub(rt.gave_at);
             rt.give_gap_max = rt.give_gap_max.max(g);
@@ -663,7 +684,10 @@ pub(super) unsafe fn realtime_step_for(up: *mut Unit, budget: u64) {
             RT_GIVE_GAP[1].fetch_add(g, Ordering::Relaxed);
             rt.gave_at = 0;
         }
-    });
+        false
+    }) {
+        return;
+    }
     // the earlier runs' set, once, first: on a warm run most of it links from the disk cache. A
     // slot's key names its identity, not its body, so a set an older program recorded still
     // resolves where the bodies call other code now; a set walked no further kept its hole for good
@@ -2635,13 +2659,42 @@ pub(super) unsafe fn realtime_installed(up: *mut Unit, id: u32, refs: CodeRefsRe
 /// reach's own, in its bounded owner steps, and this build's thread waits for it; a build the
 /// owner runs itself walks them here.
 ///
+/// Tier-up builds between `realtime_before_install` and the drop of their `RtBuild` that observed
+/// `RT_ANY == false`. Before the first real-time reach walks any slot, `realtime_step_for` waits
+/// until this count reaches zero so a concurrent first mark never races with an untracked install.
+static RT_PRE_INFLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn release_pre_inflight(up: *mut Unit) {
+    if RT_PRE_INFLIGHT.fetch_sub(1, Ordering::SeqCst) == 1 && RT_ANY.load(Ordering::SeqCst) {
+        let post = with_rt(|rt| {
+            if std::mem::take(&mut rt.waiting_pre) {
+                rt.pre_drained = true;
+                !std::mem::replace(&mut rt.scheduled, true)
+            } else {
+                false
+            }
+        });
+        if post {
+            post_realtime_step(up);
+        }
+    }
+}
+
 /// When `id` is not real-time code (yet), the walk holds it until the install (the RtBuild this
 /// returns is dropped at the end of the install's publish): a walk that took it in between would
-/// read the references of the code this build replaces. Every program's tier-up builds pass here
-/// (the first mark can come while one is in flight): a lock and a map entry each.
+/// read the references of the code this build replaces. While `RT_ANY` is false, tier-up builds
+/// take a lock-free fast path counted by `RT_PRE_INFLIGHT`, avoiding `REALTIME` mutex contention
+/// on non-real-time programs while still synchronizing with a concurrent first mark.
 pub(crate) unsafe fn realtime_before_install(up: *mut Unit, id: u32, relocs: &[relax_backend::rir::RelocAt]) -> RtBuild {
     if RT_KEEP.with(|k| k.get()) {
         return RtBuild::NONE;
+    }
+    if !RT_ANY.load(Ordering::Acquire) {
+        RT_PRE_INFLIGHT.fetch_add(1, Ordering::SeqCst);
+        if !RT_ANY.load(Ordering::SeqCst) {
+            return RtBuild { slot: None, pre_up: up as usize, cut: false };
+        }
+        release_pre_inflight(up);
     }
     let in_set = with_rt(|rt| {
         let i = rt.seen.contains(&id);
@@ -2651,7 +2704,7 @@ pub(crate) unsafe fn realtime_before_install(up: *mut Unit, id: u32, relocs: &[r
         i
     });
     if !in_set {
-        return RtBuild { slot: Some((up as usize, id)), cut: false };
+        return RtBuild { slot: Some((up as usize, id)), pre_up: 0, cut: false };
     }
     let ticket = owner::publish(|| {
         let u = &*up;
@@ -2709,7 +2762,7 @@ pub(crate) unsafe fn realtime_before_install(up: *mut Unit, id: u32, relocs: &[r
     if cut && rt_trace() {
         eprintln!("relax rt: the tiers stopped before the new references of `{}` were walked: its build is dropped", short_name(&(&*up).fns[id as usize].name));
     }
-    RtBuild { slot: None, cut }
+    RtBuild { slot: None, pre_up: 0, cut }
 }
 
 /// A tier-up build of a slot outside the real-time set, from its walk check
@@ -2722,15 +2775,22 @@ pub(crate) unsafe fn realtime_before_install(up: *mut Unit, id: u32, relocs: &[r
 #[must_use]
 pub(crate) struct RtBuild {
     pub(super) slot: Option<(usize, u32)>,
+    pub(super) pre_up: usize,
     pub(super) cut: bool,
 }
 
 impl RtBuild {
-    pub(super) const NONE: RtBuild = RtBuild { slot: None, cut: false };
+    pub(super) const NONE: RtBuild = RtBuild { slot: None, pre_up: 0, cut: false };
 }
 
 impl Drop for RtBuild {
     fn drop(&mut self) {
+        if self.pre_up != 0 {
+            let upn = self.pre_up;
+            self.pre_up = 0;
+            release_pre_inflight(upn as *mut Unit);
+            return;
+        }
         let Some((upn, id)) = self.slot.take() else { return };
         let post = with_rt(|rt| {
             match rt.building.get_mut(&id) {
@@ -2971,5 +3031,51 @@ mod startup_tests {
             assert_eq!(__relax_realtime_misses(), 0, "{trigger}");
             if trigger == "arm" { __relax_realtime_arm(false); }
         }
+    }
+
+    #[test]
+    fn realtime_before_install_fast_path_synchronizes_with_first_mark() {
+        isolated_test!(realtime_before_install_fast_path_synchronizes_with_first_mark);
+        crate::borrowck::lazy::disable_gandalf();
+        let (mut u, ids) = crate::jit::tests::unit_of("rt_pre_fast", "#![no_std] pub fn body() {}", &["body"], false);
+        let up = &mut *u as *mut Unit;
+        unsafe { adopt_runtime_unit(up); }
+
+        assert!(!RT_ANY.load(Ordering::Acquire));
+        assert_eq!(RT_PRE_INFLIGHT.load(Ordering::SeqCst), 0);
+
+        // Pre-RT fast path does not lock REALTIME or insert into `rt.building`.
+        let guard = unsafe { realtime_before_install(up, ids[0], &[]) };
+        assert!(!guard.cut);
+        assert!(guard.slot.is_none());
+        assert_ne!(guard.pre_up, 0);
+        assert_eq!(RT_PRE_INFLIGHT.load(Ordering::SeqCst), 1);
+        assert!(with_rt(|rt| rt.building.is_empty()));
+        drop(guard);
+        assert_eq!(RT_PRE_INFLIGHT.load(Ordering::SeqCst), 0);
+
+        // Hold a pre-RT guard across the first mark: the reach must wait before walking any slot,
+        // then wake and finish cleanly when the guard drops.
+        let inflight = unsafe { realtime_before_install(up, ids[0], &[]) };
+        assert_eq!(RT_PRE_INFLIGHT.load(Ordering::SeqCst), 1);
+        let ticket = owner::call(owner::Class::Program, || unsafe { realtime_mark_slots(up, ids.clone()) });
+        assert!(RT_ANY.load(Ordering::Acquire));
+        // Let the owner run the posted step while `inflight` is still alive.
+        owner::call(owner::Class::Program, || {});
+        assert!(with_rt(|rt| rt.waiting_pre && !rt.pre_drained && rt.seen.is_empty()),
+            "reach must defer taking slots while a pre-RT build is in flight");
+        assert!(realtime_pending() > 0);
+        assert!(RT_DONE.load(Ordering::Acquire) < ticket);
+
+        drop(inflight);
+        assert_eq!(RT_PRE_INFLIGHT.load(Ordering::SeqCst), 0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while RT_DONE.load(Ordering::Acquire) < ticket {
+            assert!(std::time::Instant::now() < deadline, "reach did not wake after pre-RT guard dropped");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(with_rt(|rt| rt.pre_drained && !rt.waiting_pre && rt.seen.contains(&ids[0])));
+        assert_eq!(realtime_pending(), 0);
+        assert_eq!(__relax_realtime_holes(), 0);
     }
 }

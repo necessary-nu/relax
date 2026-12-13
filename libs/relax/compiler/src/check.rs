@@ -586,30 +586,53 @@ fn own_text_hashes(prog: &crate::program::Program, crates: &[u32]) -> Vec<u128> 
         h.u128(ci.context.fingerprint());
         per[c as usize] = Some(h);
     }
-    let mut inputs = Vec::new();
     let mut hashes = Vec::new();
+    let mut misses = Vec::new();
+    let mut miss_bytes = 0u64;
     for f in 0..prog.boot_files.min(prog.files.len()) {
         if prog.front_macro_fragments.contains(&f) { continue; }
         let Some(&c) = prog.file_crate.get(f) else { continue };
         let c = c as usize;
         if per.get(c).and_then(Option::as_ref).is_none() { continue; }
-        let pf = &prog.files[f];
+        let pf: &crate::parser::ParsedFile = &prog.files[f];
         let path = prog.file_paths.get(f).map_or("", |p| p.as_str());
-        inputs.push((path, &pf.src[..(pf.src_len as usize).min(pf.src.len())]));
+        if let Some((cached_path, hash)) = pf.source_hash.get() {
+            if cached_path == path {
+                hashes.push((c, *hash));
+                continue;
+            }
+        }
+        let idx = hashes.len();
         hashes.push((c, 0u128));
+        miss_bytes += pf.src_len as u64;
+        misses.push((idx, path, pf));
     }
-    if !inputs.is_empty() {
+    if misses.len() > 1 && (misses.len() >= 8 || miss_bytes >= 64 * 1024) {
+        struct Shared<'a>(&'a [(usize, &'a str, &'a crate::parser::ParsedFile)]);
+        unsafe impl Sync for Shared<'_> {}
+        let shared = Shared(&misses);
+        let mut miss_hashes = vec![0u128; misses.len()];
         let threads = std::thread::available_parallelism().map_or(4, |x| x.get()).clamp(1, 8);
-        let chunk = inputs.len().div_ceil(threads);
+        let chunk = misses.len().div_ceil(threads);
         crate::pool::scope(|s| {
-            for (out, inputs) in hashes.chunks_mut(chunk).zip(inputs.chunks(chunk)) {
+            let shared = &shared;
+            for (ci, out) in miss_hashes.chunks_mut(chunk).enumerate() {
+                let start = ci * chunk;
                 s.spawn(move || {
-                    for ((_, hash), &(path, src)) in out.iter_mut().zip(inputs) {
-                        *hash = crate::crate_image::file_hash(path, src);
+                    for (j, slot) in out.iter_mut().enumerate() {
+                        let (_, path, pf) = shared.0[start + j];
+                        *slot = pf.source_hash(path);
                     }
                 });
             }
         });
+        for (&(idx, _, _), hash) in misses.iter().zip(miss_hashes) {
+            hashes[idx].1 = hash;
+        }
+    } else {
+        for (idx, path, pf) in misses {
+            hashes[idx].1 = pf.source_hash(path);
+        }
     }
     for (c, hash) in hashes {
         per[c].as_mut().unwrap().u128(hash);
