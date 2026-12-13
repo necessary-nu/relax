@@ -18,7 +18,7 @@ use crate::tcx::lifetime_resolve::{LifetimeRes, LifetimeResolution};
 use crate::tcx::Tcx;
 use std::sync::Arc;
 use crate::typeck::Body;
-use std::collections::HashMap;
+use crate::fxhash::{HashMap, HashSet};
 
 pub const UNUSED_IMPORT_BRACES: Lint = lint::lint("unused_import_braces");
 pub const BREAK_WITH_LABEL_AND_LOOP: Lint = lint::lint("break_with_label_and_loop");
@@ -317,7 +317,7 @@ fn token_lints(prog: &Program, own: &[bool]) {
 /// in the order given: file order, as `token_lints` reports them (each crate's first non-ASCII
 /// identifier is reported, the others are not).
 pub fn emit_token_hits<'h>(prog: &Program, hits: impl Iterator<Item = (u32, u32, &'h [TokenHit])>) {
-    let mut seen_non_ascii: std::collections::HashSet<(u32, &[u8])> = std::collections::HashSet::new();
+    let mut seen_non_ascii: HashSet<(u32, &[u8])> = HashSet::default();
     for (f, krate, hits) in hits {
         for hit in hits {
             match hit {
@@ -594,7 +594,7 @@ fn is_lazy(op: BinOp) -> bool { matches!(op, BinOp::And | BinOp::Or) }
 impl<'a> W<'a> {
     pub(crate) fn new(prog: &'a Program, file: u32, def: DefId) -> W<'a> {
         let pf: &'a ParsedFile = &prog.files[file as usize];
-        W { prog, pf, ast: &pf.ast, file, def, stack: Vec::new(), cast_lt: Vec::new(), nb: HashMap::new(), self_ty_parens: false, labels: Vec::new(), cur: 0, ellipsis_off: false, lt: None, names_from: None, names: std::cell::OnceCell::new(), bound_self: String::new(), in_dyn: false, in_ret: false }
+        W { prog, pf, ast: &pf.ast, file, def, stack: Vec::new(), cast_lt: Vec::new(), nb: HashMap::default(), self_ty_parens: false, labels: Vec::new(), cur: 0, ellipsis_off: false, lt: None, names_from: None, names: std::cell::OnceCell::new(), bound_self: String::new(), in_dyn: false, in_ret: false }
     }
 
     fn emit(&self, l: &Lint, pos: u32, msg: &str) {
@@ -2474,7 +2474,7 @@ fn sig_lifetime_variances(prog: &Program, tcx: &Tcx, d: DefId, nm: &LifetimeReso
     let def = prog.def(d);
     let pf = &prog.files[def.file as usize];
     let ast = &pf.ast;
-    let mut cx = Cx { prog, tcx, module: tcx.item_module(prog, d), ast, pf, nm, captured, out: HashMap::new() };
+    let mut cx = Cx { prog, tcx, module: tcx.item_module(prog, d), ast, pf, nm, captured, out: HashMap::default() };
     if let ItemKind::Fn(sig, _, _) = ast.item(def.item).kind {
         let sig = *ast.fn_sig(sig);
         for p in ast.list(sig.params) { cx.walk(p.ty, V::Contra); }
@@ -2503,7 +2503,7 @@ fn sig_lifetime_variances(prog: &Program, tcx: &Tcx, d: DefId, nm: &LifetimeReso
         if let Some((_, pn, pd)) = &self_ty {
             let parent = prog.def(*pd);
             let ppf = &prog.files[parent.file as usize];
-            let mut pcx = Cx { prog, tcx, module: tcx.item_module(prog, *pd), ast: &ppf.ast, pf: ppf, nm: pn, captured, out: HashMap::new() };
+            let mut pcx = Cx { prog, tcx, module: tcx.item_module(prog, *pd), ast: &ppf.ast, pf: ppf, nm: pn, captured, out: HashMap::default() };
             for (t, v) in receiver { pcx.walk(t, v); }
             for (id, v) in pcx.out { let e = out.entry(id).or_insert(V::Bi); *e = join(*e, v); }
         }
@@ -2533,14 +2533,14 @@ fn impl_trait_overcaptures(prog: &Program, tcx: &Tcx, d: DefId) {
     let nm = names(prog, tcx, d);
     let rbv = tcx.resolve_bound_vars(prog, d);
     // a captured lifetime of an opaque is a copy of a lifetime of the enclosing scope: map copies back
-    let mut origin: HashMap<crate::types::LifetimeId, crate::types::LifetimeId> = HashMap::new();
+    let mut origin: HashMap<crate::types::LifetimeId, crate::types::LifetimeId> = HashMap::default();
     for caps in rbv.opaque_captured_lifetimes.values() {
         for &(arg, copy) in caps {
             if let ResolvedArg::EarlyBound(id) | ResolvedArg::LateBound(_, _, id) | ResolvedArg::Free(_, id) = arg { origin.insert(copy, id); }
         }
     }
     let root = |mut id: crate::types::LifetimeId| { let mut n = 0; while let Some(&o) = origin.get(&id) { id = o; n += 1; if n > 64 { break; } } id };
-    let mut captured: HashMap<u32, Vec<crate::types::LifetimeId>> = HashMap::new();
+    let mut captured: HashMap<u32, Vec<crate::types::LifetimeId>> = HashMap::default();
     for (&opaque, caps) in &rbv.opaque_captured_lifetimes {
         let mut ids = Vec::new();
         for &(arg, _) in caps {
@@ -3370,12 +3370,12 @@ pub fn check_module_items(prog: &Program, own: &[bool]) { check_module_items_in(
 
 /// `check_module_items` of the modules whose items the files `files` hold (None: all).
 fn check_module_items_in(prog: &Program, own: &[bool], files: Option<&std::collections::HashSet<u32>>) {
-    for i in 0..prog.defs.len() {
-        let def = prog.defs[i];
-        if def.kind != DefKind::Mod || !prog.is_live_def(DefId(i as u32)) || !own.get(def.krate as usize).copied().unwrap_or(false) { continue; }
-        if prog.block_owner.get(&def.sub).is_some() { continue; }
-        let d = DefId(i as u32);
-        let m = &prog.mods[def.sub as usize];
+    for (mi, m) in prog.mods.iter().enumerate() {
+        if !own.get(m.krate as usize).copied().unwrap_or(false) || !prog.is_live_mod(mi as u32) { continue; }
+        if prog.block_owner.get(&(mi as u32)).is_some() { continue; }
+        let d = m.def;
+        let def = *prog.def(d);
+        if def.kind != DefKind::Mod || !prog.is_live_def(d) { continue; }
         let is_root = def.parent == crate::program::NO_DEF;
         let (file, items): (u32, Vec<ItemId>) = if is_root || m.file != def.file {
             (m.file, prog.files[m.file as usize].ast.root_items.iter().copied().collect())
@@ -3669,7 +3669,7 @@ pub const VARARGS_WITHOUT_PATTERN: Lint = lint::lint("varargs_without_pattern");
 /// rustc_parse parse_param_general: `...` without a pattern in a fn that needs parameter names (the
 /// parser records it under `makepad check`, cfg'd-out code included: a pre-expansion lint of the crate root).
 fn varargs_without_patterns(prog: &Program, own: &[bool]) {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::default();
     for (path, pos) in crate::macros::uses::take_varargs_without_pattern() {
         let Some(file) = prog.current_file_by_path(&path, None) else { continue };
         let krate = prog.file_crate.get(file).copied().unwrap_or(u32::MAX);
@@ -3721,7 +3721,7 @@ pub const MACRO_EXPANDED_MACRO_EXPORTS_ACCESSED_BY_ABSOLUTE_PATHS: Lint = lint::
 fn macro_expanded_macro_exports(prog: &Program, own: &[bool]) {
     const MSG: &str = "macro-expanded `macro_export` macros from the current crate cannot be referred to by absolute paths";
     let expanded_def = |file: u32, pos: u32| prog.files.get(file as usize).is_some_and(|f| f.expansion_region_id(pos) != 0);
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::default();
     // imports with a module part whose last name is such a macro of the importing crate's root
     for im in &prog.imports {
         if im.glob || im.ext || im.segs.len() < 2 || !own.get(prog.mods[im.module as usize].krate as usize).copied().unwrap_or(false) { continue; }
@@ -3787,7 +3787,7 @@ pub const SEMICOLON_IN_EXPRESSIONS_FROM_MACROS: Lint = lint::lint("semicolon_in_
 /// rustc_expand ParserAnyMacro::make: a local `macro_rules!` expansion parsed as an expression
 /// that ends with a `;`. The parser records the `;` (only under `makepad check`).
 fn trailing_semis(prog: &Program, own: &[bool]) {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::default();
     for t in crate::macros::uses::take_trailing_semis() {
         let Some(file) = prog.current_file_by_path(&t.file, None) else { continue };
         let krate = prog.file_crate.get(file).copied().unwrap_or(u32::MAX);
@@ -3810,7 +3810,7 @@ pub const INCOMPLETE_INCLUDE: Lint = lint::lint("incomplete_include");
 /// rustc_builtin_macros source_util `ExpandInclude::make_expr`: an `include!` in expression
 /// position whose file holds more than one expression (the parser records the call).
 fn incomplete_includes(prog: &Program, own: &[bool]) {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::default();
     for (path, call) in crate::macros::uses::take_incomplete_include() {
         let Some(file) = prog.current_file_by_path(&path, None) else { continue };
         let krate = prog.file_crate.get(file).copied().unwrap_or(u32::MAX);
@@ -3829,7 +3829,7 @@ pub const META_VARIABLE_MISUSE: Lint = lint::lint("meta_variable_misuse");
 
 /// rustc_expand `check_meta_variables`, for every `macro_rules!` of the checked crates.
 fn meta_variable_misuse(prog: &Program, own: &[bool]) {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::default();
     for (_, defs) in prog.macros.defs.iter() {
         for d in defs {
             if d.builtin != 0 || d.def_file.is_empty() { continue; }
@@ -3899,9 +3899,9 @@ fn unused_macros(prog: &Program, own: &[bool]) {
     // For an ASCII name (`r#` and all for a raw one) the same answer from the set of the names
     // written so, one pass over the checked crates' text when a macro first asks: every word at a
     // word start followed by the `!`, with its `r#` too when one stands before it at a word start.
-    let mut written: Option<std::collections::HashSet<&[u8]>> = None;
+    let mut written: Option<HashSet<&[u8]>> = None;
     let written_names = || {
-        let mut set = std::collections::HashSet::new();
+        let mut set = HashSet::default();
         for (i, f) in prog.files.iter().enumerate() {
             if !own_file(i) { continue; }
             let s = src(f);
@@ -3920,16 +3920,25 @@ fn unused_macros(prog: &Program, own: &[bool]) {
         set
     };
     // the files of each path, and the `macro_rules!` definitions by (file, name position)
-    let mut files_of: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut files_of: HashMap<&str, Vec<usize>> = HashMap::default();
     for (i, p) in prog.file_paths.iter().enumerate() {
         if prog.is_current_version(i as u32) { files_of.entry(p.as_str()).or_default().push(i); }
     }
-    let mut rules_def: HashMap<(u32, u32), DefId> = HashMap::new();
-    for i in 0..prog.defs.len() {
-        let x = prog.def(DefId(i as u32));
-        if x.kind != DefKind::MacroRules || !prog.is_current_version(x.file) { continue; }
-        let Some(pf) = prog.files.get(x.file as usize).filter(|_| x.item.0 != u32::MAX) else { continue };
-        rules_def.entry((x.file, pf.ast.item(x.item).name.lo)).or_insert(DefId(i as u32));
+    let mut seen_rule_files: HashSet<usize> = HashSet::default();
+    let mut rules_def: HashMap<(u32, u32), DefId> = HashMap::default();
+    for d in &defs {
+        if d.exported || d.file.is_empty() || d.name.starts_with('_') { continue; }
+        let Some(files) = files_of.get(d.file.as_str()) else { continue };
+        for &f in files {
+            if !seen_rule_files.insert(f) { continue; }
+            let Some(pf) = prog.files.get(f) else { continue };
+            for &i in prog.defs_in_file(f as u32) {
+                let id = DefId(i);
+                let x = prog.def(id);
+                if x.kind != DefKind::MacroRules || x.item.0 == u32::MAX { continue; }
+                rules_def.entry((f as u32, pf.ast.item(x.item).name.lo)).or_insert(id);
+            }
+        }
     }
     for d in defs {
         if d.exported || d.file.is_empty() || d.name.starts_with('_') { continue; }

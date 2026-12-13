@@ -41,12 +41,30 @@ struct Cx<'a> {
     /// the current divergence comes from a call of an uninhabited type (`uninhabited_call`):
     /// rustc's MIR lint names the next code "expression" and does not look at macros
     unin: bool,
+    shared_pcx: Option<&'a crate::pattern_analysis::Cx<'a>>,
+    local_pcx: Option<crate::pattern_analysis::Cx<'a>>,
+    /// cached return type of the enclosing fn/method (computed lazily on first ADT call)
+    fn_ret: Option<Option<crate::types::TyId>>,
 }
 
 pub fn check(prog: &Program, tcx: &Tcx, body: &Body, block: Option<BlockId>, expr: Option<ExprId>) {
+    check_with_pcx(prog, tcx, body, block, expr, None);
+}
+
+pub(crate) fn check_with_pcx<'a>(
+    prog: &'a Program,
+    tcx: &'a Tcx,
+    body: &'a Body,
+    block: Option<BlockId>,
+    expr: Option<ExprId>,
+    shared_pcx: Option<&'a crate::pattern_analysis::Cx<'a>>,
+) {
     if !lint::enabled() { return; }
     let ast = &prog.files[body.file as usize].ast;
-    let mut cx = Cx { prog, tcx, body, ast, div: Div::Maybe, breakables: Vec::new(), stack: Vec::new(), unin: false };
+    let mut cx = Cx {
+        prog, tcx, body, ast, div: Div::Maybe, breakables: Vec::new(), stack: Vec::new(), unin: false,
+        shared_pcx, local_pcx: None, fn_ret: None,
+    };
     if let Some(b) = block { cx.block(b); }
     if let Some(e) = expr { cx.expr(e); }
 }
@@ -78,10 +96,23 @@ impl<'a> Cx<'a> {
         if let ExprKind::Call(f, _) = self.ast.expr(e).kind() {
             if matches!(self.body.res.get(&f.0), Some(crate::typeck::Res::Def(d)) if matches!(self.prog.def(*d).kind, crate::program::DefKind::Struct | crate::program::DefKind::Variant)) { return false; }
         }
-        if !matches!(self.prog.def(b.def).kind, crate::program::DefKind::Fn | crate::program::DefKind::AssocFn) { return false; }
-        let Some(sig) = self.tcx.fn_sig(self.prog, b.def) else { return false };
-        let ret = sig.ret;
-        let cx = crate::pattern_analysis::body_cx(self.prog, self.tcx, b);
+        let ret = match self.fn_ret {
+            Some(r) => r,
+            None => {
+                let r = if matches!(self.prog.def(b.def).kind, crate::program::DefKind::Fn | crate::program::DefKind::AssocFn) {
+                    self.tcx.fn_sig(self.prog, b.def).map(|sig| sig.ret)
+                } else {
+                    None
+                };
+                self.fn_ret = Some(r);
+                r
+            }
+        };
+        let Some(ret) = ret else { return false };
+        let cx = match self.shared_pcx {
+            Some(pcx) => pcx,
+            None => self.local_pcx.get_or_insert_with(|| crate::pattern_analysis::body_cx(self.prog, self.tcx, b)),
+        };
         cx.is_uninhabited(ty) && !cx.is_uninhabited(ret)
     }
 
@@ -389,17 +420,19 @@ impl<'a> Cx<'a> {
     /// Call arguments: each warns when checked (closures are checked last but warn in order).
     fn args(&mut self, args: List<ExprId>) {
         let ast = self.ast;
-        let mut closures = Vec::new();
+        let mut first_closure: Option<ExprId> = None;
+        let mut more_closures: Vec<ExprId> = Vec::new();
         for &a in ast.list(args) {
             let pos = ast.expr(a).lo;
             self.warn(pos, "expression");
             if matches!(ast.expr(a).kind(), ExprKind::Closure(_)) {
-                closures.push(a);
+                if first_closure.is_none() { first_closure = Some(a); } else { more_closures.push(a); }
             } else {
                 self.expr(a);
             }
         }
-        for a in closures { self.expr(a); }
+        if let Some(a) = first_closure { self.expr(a); }
+        for a in more_closures { self.expr(a); }
     }
 
     fn break_target(&self, label: Option<Ident>) -> Option<usize> {

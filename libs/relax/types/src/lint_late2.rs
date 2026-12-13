@@ -11,30 +11,120 @@ use crate::program::{DefId, DefKind, Program};
 use crate::tcx::Tcx;
 use crate::typeck::{Body, Res};
 use crate::types::{TyId, TyKind};
-use std::collections::HashMap;
+use crate::fxhash::HashSet;
 
 pub const DANGLING_POINTERS_FROM_TEMPORARIES: Lint = lint::lint("dangling_pointers_from_temporaries");
 pub const DANGLING_POINTERS_FROM_LOCALS: Lint = lint::lint("dangling_pointers_from_locals");
 pub const CONST_ITEM_MUTATION: Lint = lint::lint("const_item_mutation");
+
+/// Per-local metadata gathered in a single pre-pass for `lint_late::known_panics` and `lint_late2`.
+#[derive(Clone, Copy)]
+pub(crate) struct LocalPre {
+    /// How often this local is assigned (known_panics `CanConstProp`).
+    pub assigns: u32,
+    /// The closure expression declaring it (`u32::MAX`: the body owner).
+    pub owner: u32,
+    /// The initialiser of an immutable plain binding (`OptExprId::NONE` if none).
+    pub init: OptExprId,
+    /// Binding name.
+    pub name: Ident,
+    /// Whether this local's address is taken (known_panics `CanConstProp`).
+    pub borrowed: bool,
+    /// Whether `owner` and `name` have been populated.
+    pub has_owner: bool,
+}
+
+impl Default for LocalPre {
+    fn default() -> Self {
+        Self { assigns: 0, owner: 0, init: OptExprId::NONE, name: Ident { lo: 0, hi: 0 }, borrowed: false, has_owner: false }
+    }
+}
+
+/// Runs the fused pre-pass over one body owner, collecting per-local metadata for both
+/// `lint_late::known_panics` (when `scan` is true) and `lint_late2` (`L2`).
+pub(crate) fn pre_scan(
+    prog: &Program,
+    body: &Body,
+    ast: &Ast,
+    params: &[Param],
+    block: Option<BlockId>,
+    expr: Option<ExprId>,
+    scan: bool,
+) -> (Vec<LocalPre>, HashSet<u32>) {
+    let pre_2024 = prog.files[body.file as usize].edition < 2024;
+    let mut pre = PreScan {
+        body,
+        ast,
+        locals: vec![LocalPre::default(); body.locals.len()],
+        stmt_like: HashSet::default(),
+        closure: u32::MAX,
+        in_closure: 0,
+        scan,
+        pre_2024,
+    };
+    for p in params { pre.pat(p.pat); }
+    if let Some(b) = block { pre.block(b); }
+    if let Some(e) = expr { pre.expr(e); }
+    (pre.locals, pre.stmt_like)
+}
 
 /// Runs the passes over one body owner (`block`: a fn body, `expr`: a const / static initialiser).
 pub fn check_body(prog: &Program, tcx: &Tcx, body: &Body, block: Option<BlockId>, expr: Option<ExprId>) {
     if !lint::enabled() { return; }
     let pf = &prog.files[body.file as usize];
     let ast = &pf.ast;
-    let mut w = L2 {
-        prog, tcx, body, ast, stack: Vec::new(), fns: Vec::new(), owner: HashMap::new(), init: HashMap::new(), names: HashMap::new(),
-        inside_call_args: false, reset_block: false, closure: u32::MAX, active: false, skip_if: Default::default(), stmt_like: Default::default(), module: u32::MAX, env: crate::pattern_analysis::body_cx(prog, tcx, body).typing_env(),
+    let params = match (block, ast.item(prog.def(body.def).item).kind) {
+        (Some(_), ItemKind::Fn(s, _, _)) => ast.list(ast.fn_sig(s).params),
+        _ => &[],
     };
-    // pre-pass: which closure declares each local, the initialisers of plain bindings
-    {
-        let mut pre = Pre { w: &mut w, closure: u32::MAX };
-        if let (Some(_), ItemKind::Fn(s, _, _)) = (block, ast.item(prog.def(body.def).item).kind) {
-            for p in ast.list(ast.fn_sig(s).params) { pre.pat(p.pat); }
-        }
-        if let Some(b) = block { pre.block(b); }
-        if let Some(e) = expr { pre.expr(e); }
-    }
+    let (locals, stmt_like) = pre_scan(prog, body, ast, params, block, expr, false);
+    let pcx = crate::pattern_analysis::body_cx(prog, tcx, body);
+    let _ = run_body_fused(prog, tcx, body, block, expr, &pcx, locals, stmt_like, None, false);
+}
+
+/// Runs the fused pre-pass and main `L2` + `lint_late::Late` (+ optional `lint_pass` pattern
+/// style) traversal over one body, returning `locals` for reuse by `known_panics`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_body_fused<'a>(
+    prog: &'a Program,
+    tcx: &'a Tcx,
+    body: &'a Body,
+    pcx: &'a crate::pattern_analysis::Cx<'a>,
+    params: &[Param],
+    block: Option<BlockId>,
+    expr: Option<ExprId>,
+    run_kp: bool,
+    check_style: bool,
+) -> Vec<LocalPre> {
+    let ast = &prog.files[body.file as usize].ast;
+    let (locals, stmt_like) = pre_scan(prog, body, ast, params, block, expr, run_kp);
+    run_body_fused(prog, tcx, body, block, expr, pcx, locals, stmt_like, Some(crate::lint_late::LateState::default()), check_style)
+}
+
+/// Runs `L2` (and optionally `lint_late::Late` and `lint_pass` pattern style checks) in a single
+/// AST traversal, returning `locals` for reuse by `known_panics`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_body_fused<'a>(
+    prog: &'a Program,
+    tcx: &'a Tcx,
+    body: &'a Body,
+    block: Option<BlockId>,
+    expr: Option<ExprId>,
+    pcx: &'a crate::pattern_analysis::Cx<'a>,
+    locals: Vec<LocalPre>,
+    stmt_like: HashSet<u32>,
+    late: Option<crate::lint_late::LateState>,
+    check_style: bool,
+) -> Vec<LocalPre> {
+    let pf = &prog.files[body.file as usize];
+    let ast = &pf.ast;
+    let mut w = L2 {
+        prog, tcx, body, ast, stack: Vec::new(), fns: Vec::new(), locals,
+        inside_call_args: false, reset_block: false, closure: u32::MAX, active: false,
+        skip_if: HashSet::default(), stmt_like, module: u32::MAX,
+        env: pcx.typing_env(), pcx, edition: pf.edition as u16,
+        late, check_style, skip_style: false,
+    };
     let d = prog.def(body.def);
     if let Some(b) = block {
         // the fn itself
@@ -51,6 +141,7 @@ pub fn check_body(prog: &Program, tcx: &Tcx, body: &Body, block: Option<BlockId>
         w.fns.pop();
     }
     if let Some(e) = expr { w.expr(e); }
+    w.locals
 }
 
 fn ast_ty_pos(ast: &Ast, t: crate::ast::TyId) -> u32 {
@@ -75,69 +166,176 @@ struct L2<'a> {
     /// the attributes of the enclosing statements, arms, ..., outermost first
     stack: Vec<Attr>,
     fns: Vec<Option<FnCx>>,
-    /// local -> the closure expression declaring it (u32::MAX: the body owner)
-    owner: HashMap<u32, u32>,
-    /// local -> the initialiser of an immutable plain binding
-    init: HashMap<u32, ExprId>,
-    /// local -> its name
-    names: HashMap<u32, Ident>,
+    /// per-local metadata indexed by local id (replaces SipHash owner/init/names maps)
+    locals: Vec<LocalPre>,
     /// DanglingPointerSearcher::inside_call_args
     inside_call_args: bool,
     /// the next `block` call is the block of a block expression (statements reset the flag)
     reset_block: bool,
     env: crate::tcx::TypingEnv,
+    pcx: &'a crate::pattern_analysis::Cx<'a>,
+    edition: u16,
     /// `if` expressions already examined as part of an `if let` cascade
-    skip_if: std::collections::HashSet<u32>,
-    /// expressions whose parent is a statement, a block (as its tail) or a match arm
-    stmt_like: std::collections::HashSet<u32>,
+    skip_if: HashSet<u32>,
+    /// `if` expressions (without `else`, pre-2024) whose parent is a statement, a block (as its tail) or a match arm
+    stmt_like: HashSet<u32>,
     /// the closure being walked
     closure: u32,
     /// inside a fn or closure body (rustc `check_fn`; const and static initialisers are not searched)
     active: bool,
     /// the block module the walk is in (u32::MAX: none, the body owner's module)
     module: u32,
+    /// optional fused `lint_late::Late` checks running in the same walk
+    late: Option<crate::lint_late::LateState>,
+    /// whether to run `lint_pass` nonstandard_style pattern checks in the same walk
+    check_style: bool,
+    /// inside a shorthand `Pat::Struct` field binding (skip nonstandard_style, still run `Late`)
+    skip_style: bool,
 }
 
-/// The first pass.
-struct Pre<'w, 'a> {
-    w: &'w mut L2<'a>,
+/// Fused first pass: collects `known_panics` local assign/borrow counts (`scan`) and `L2`
+/// local owner/init/name + `stmt_like` metadata in one walk.
+struct PreScan<'a> {
+    body: &'a Body,
+    ast: &'a Ast,
+    locals: Vec<LocalPre>,
+    stmt_like: HashSet<u32>,
     closure: u32,
+    in_closure: u32,
+    scan: bool,
+    pre_2024: bool,
 }
 
-impl<'w, 'a> Visitor<'a> for Pre<'w, 'a> {
-    fn ast(&self) -> &'a Ast { self.w.ast }
+impl<'a> PreScan<'a> {
+    fn root_local(&self, mut e: ExprId) -> Option<u32> {
+        loop {
+            match self.ast.expr(e).kind() {
+                ExprKind::Paren(x) | ExprKind::Field(x, _) | ExprKind::TupleField(x, _) | ExprKind::Index(x, _) => e = x,
+                ExprKind::Path(_) => return match self.body.res.get(&e.0) { Some(Res::Local(l)) => Some(*l), _ => None },
+                _ => return None,
+            }
+        }
+    }
+    fn borrow(&mut self, e: ExprId) {
+        if let Some(l) = self.root_local(e) {
+            if let Some(i) = self.locals.get_mut(l as usize) { i.borrowed = true; }
+        }
+    }
+    fn assign(&mut self, e: ExprId) {
+        if let Some(l) = self.root_local(e) {
+            if let Some(i) = self.locals.get_mut(l as usize) { i.assigns += 1; }
+        }
+    }
+    fn pat_by_ref(&self, p: PatId) -> bool {
+        struct R<'b> { ast: &'b Ast, body: &'b Body, found: bool }
+        impl<'b> Visitor<'b> for R<'b> {
+            fn ast(&self) -> &'b Ast { self.ast }
+            fn pat(&mut self, p: PatId) {
+                if let Pat::Ident { by_ref, .. } = *self.ast.pat(p) {
+                    if by_ref || self.body.pat_bind_ref.get(&p.0).is_some() { self.found = true; }
+                }
+                ast_visit::walk_pat(self, p);
+            }
+        }
+        let mut r = R { ast: self.ast, body: self.body, found: false };
+        r.pat(p);
+        r.found
+    }
+}
+
+impl<'a> Visitor<'a> for PreScan<'a> {
+    fn ast(&self) -> &'a Ast { self.ast }
     fn expr(&mut self, e: ExprId) {
         let saved = self.closure;
-        if matches!(self.w.ast.expr(e).kind(), ExprKind::Closure(_) | ExprKind::Async(..)) { self.closure = e.0; }
+        match self.ast.expr(e).kind() {
+            ExprKind::Closure(_) => {
+                self.closure = e.0;
+                if self.scan { self.in_closure += 1; }
+                ast_visit::walk_expr(self, e);
+                if self.scan { self.in_closure -= 1; }
+                self.closure = saved;
+                return;
+            }
+            ExprKind::Async(..) => {
+                self.closure = e.0;
+                ast_visit::walk_expr(self, e);
+                self.closure = saved;
+                return;
+            }
+            _ if !self.scan => {}
+            ExprKind::AddrOf(_, _, x) => self.borrow(x),
+            ExprKind::Assign(l, _) | ExprKind::AssignOp(_, l, _) => self.assign(l),
+            ExprKind::MethodCall(recv, _) => {
+                if self.body.methods.get(&e.0).is_some_and(|m| m.autoref != 0) { self.borrow(recv); }
+            }
+            ExprKind::Mac(m) => {
+                let m = *self.ast.row(m);
+                if m.args != NO_MAC_ARGS {
+                    let args = *self.ast.mac_arg(m.args);
+                    for &x in self.ast.list(args.exprs) { self.borrow(x); }
+                }
+            }
+            ExprKind::Match(x, arms) => {
+                if self.ast.list(arms).iter().any(|a| self.pat_by_ref(a.pat)) { self.borrow(x); }
+            }
+            ExprKind::Let(p, x) => { if self.pat_by_ref(p) { self.borrow(x); } }
+            ExprKind::Path(_) => {
+                if self.in_closure > 0 { self.borrow(e); }
+            }
+            _ => {}
+        }
         ast_visit::walk_expr(self, e);
-        self.closure = saved;
     }
     fn pat(&mut self, p: PatId) {
-        if let Pat::Ident { name, .. } = *self.w.ast.pat(p) {
-            if let Some(&l) = self.w.body.pat_local.get(&p.0) {
-                self.w.owner.insert(l, self.closure);
-                self.w.names.insert(l, name);
+        if let Pat::Ident { name, .. } = *self.ast.pat(p) {
+            if let Some(&l) = self.body.pat_local.get(&p.0) {
+                if (l as usize) >= self.locals.len() { self.locals.resize(l as usize + 1, LocalPre::default()); }
+                let slot = &mut self.locals[l as usize];
+                if self.scan { slot.assigns += 1; }
+                slot.owner = self.closure;
+                slot.name = name;
+                slot.has_owner = true;
             }
         }
         ast_visit::walk_pat(self, p);
     }
     fn arm(&mut self, a: &Arm) {
-        let b = unparen(self.w.ast, a.body);
-        self.w.stmt_like.insert(b.0);
+        if self.pre_2024 {
+            let b = unparen(self.ast, a.body);
+            if matches!(self.ast.expr(b).kind(), ExprKind::If(_, _, els) if els.get().is_none()) {
+                self.stmt_like.insert(b.0);
+            }
+        }
         ast_visit::walk_arm(self, a);
     }
     fn stmt(&mut self, s: &Stmt, b: BlockId) {
-        if let Stmt::Let(r) = *s {
-            let l = *self.w.ast.row(r);
-            if let (Pat::Ident { by_ref: false, mutbl: false, sub, .. }, Some(init)) = (*self.w.ast.pat(l.pat), l.init.get()) {
-                if sub.is_none() {
-                    if let Some(&loc) = self.w.body.pat_local.get(&l.pat.0) { self.w.init.insert(loc, init); }
+        match *s {
+            Stmt::Let(r) => {
+                let l = *self.ast.row(r);
+                if let Some(init) = l.init.get() {
+                    if self.scan && self.pat_by_ref(l.pat) { self.borrow(init); }
+                    if let Pat::Ident { by_ref: false, mutbl: false, sub, .. } = *self.ast.pat(l.pat) {
+                        if sub.is_none() {
+                            if let Some(&loc) = self.body.pat_local.get(&l.pat.0) {
+                                if (loc as usize) >= self.locals.len() { self.locals.resize(loc as usize + 1, LocalPre::default()); }
+                                self.locals[loc as usize].init = OptExprId::from(Some(init));
+                            }
+                        }
+                    }
                 }
             }
-        }
-        match *s {
-            Stmt::Expr(_, e) => { let e = unparen(self.w.ast, e); self.w.stmt_like.insert(e.0); }
-            Stmt::Attrs(r) => { let e = unparen(self.w.ast, self.w.ast.row(r).expr); self.w.stmt_like.insert(e.0); }
+            Stmt::Expr(_, e) if self.pre_2024 => {
+                let e = unparen(self.ast, e);
+                if matches!(self.ast.expr(e).kind(), ExprKind::If(_, _, els) if els.get().is_none()) {
+                    self.stmt_like.insert(e.0);
+                }
+            }
+            Stmt::Attrs(r) if self.pre_2024 => {
+                let e = unparen(self.ast, self.ast.row(r).expr);
+                if matches!(self.ast.expr(e).kind(), ExprKind::If(_, _, els) if els.get().is_none()) {
+                    self.stmt_like.insert(e.0);
+                }
+            }
             _ => {}
         }
         ast_visit::walk_stmt(self, s);
@@ -280,7 +478,7 @@ impl<'a> L2<'a> {
         let mut e = peel_blocks(self.ast, e);
         while let ExprKind::Path(_) = self.ast.expr(e).kind() {
             let Some(Res::Local(l)) = self.body.res.get(&e.0).copied() else { break };
-            let Some(&init) = self.init.get(&l) else { break };
+            let Some(init) = self.locals.get(l as usize).and_then(|s| s.init.get()) else { break };
             e = peel_blocks(self.ast, init);
         }
         e
@@ -330,8 +528,9 @@ impl<'a> L2<'a> {
         let x = peel_blocks(self.ast, x);
         if !matches!(self.ast.expr(x).kind(), ExprKind::Path(_)) { return; }
         let Some(Res::Local(l)) = self.body.res.get(&x.0).copied() else { return };
-        if self.owner.get(&l).copied() != Some(cx.owner) { return; }
-        let name = self.names.get(&l).map(|n| self.prog.files[self.body.file as usize].text(*n).to_string()).unwrap_or_default();
+        let Some(slot) = self.locals.get(l as usize) else { return };
+        if !slot.has_owner || slot.owner != cx.owner { return; }
+        let name = self.prog.files[self.body.file as usize].text(slot.name).to_string();
         let _ = (cx.inner, cx.ret_ty);
         let pos = self.ast.expr(expr).lo;
         self.emit(&DANGLING_POINTERS_FROM_LOCALS, pos, &format!("{} returns a dangling pointer to dropped local variable `{}`", cx.kind, name));
@@ -489,24 +688,102 @@ impl<'a> Visitor<'a> for L2<'a> {
         self.module = saved_module;
     }
 
+    fn stmt(&mut self, s: &Stmt, _b: BlockId) {
+        if let Some(late) = &self.late {
+            late.check_stmt(self.prog, self.tcx, self.body, self.ast, self.pcx, &mut self.stack, s);
+        }
+        ast_visit::walk_stmt(self, s);
+    }
+
+    fn arm(&mut self, a: &Arm) {
+        if let Some(late) = &mut self.late {
+            let saved = late.arm_body.replace(a.body);
+            ast_visit::walk_arm(self, a);
+            if let Some(late) = &mut self.late { late.arm_body = saved; }
+        } else {
+            ast_visit::walk_arm(self, a);
+        }
+    }
+
+    fn pat(&mut self, p: PatId) {
+        if let Some(late) = &self.late {
+            late.check_pat(self.prog, self.tcx, self.body, self.ast, self.pcx, &self.stack, p);
+        }
+        if self.check_style && !self.skip_style {
+            crate::lint_pass::check_pat_style(self.prog, self.body, self.ast, &self.stack, p);
+        }
+        if self.check_style {
+            if let Pat::Struct(r) = *self.ast.pat(p) {
+                for f in self.ast.list(self.ast.row(r).fields()) {
+                    self.enter_attrs(f.attrs());
+                    let prev = self.skip_style;
+                    if f.is_shorthand() && matches!(self.ast.pat(f.pat), Pat::Ident { .. }) {
+                        self.skip_style = true;
+                    }
+                    self.pat(f.pat);
+                    self.skip_style = prev;
+                    self.leave_attrs(f.attrs());
+                }
+                return;
+            }
+        }
+        ast_visit::walk_pat(self, p);
+    }
+
     fn expr(&mut self, e: ExprId) {
         let ast = self.ast;
-        if self.active && !self.inside_call_args { self.lint_temporary(e); }
-        self.lint_const_mutation(e);
-        self.lint_prelude_dot_call(e);
-        self.lint_shadowed_into_iter(e);
-        self.lint_if_let_rescope(e);
-        self.lint_comparisons(e);
-        self.lint_ptr_nulls(e);
-        self.lint_transmutes(e);
-        self.lint_reference_casting(e);
-        if matches!(ast.expr(e).kind(), ExprKind::Path(_)) { self.lint_mutable_transmutes(e); self.lint_unused_qualifications(e); }
-        self.lint_unsafe_block(e);
-        self.lint_invalid_value(e);
-        self.lint_interior_mutable_consts(e);
-        self.lint_closure_returning_async_block(e);
-        if matches!(ast.expr(e).kind(), ExprKind::Path(_)) { self.lint_prelude_path(e); }
-        match ast.expr(e).kind() {
+        if let Some(late) = &mut self.late {
+            late.check_expr(self.prog, self.tcx, self.body, self.ast, self.pcx, &self.stack, e);
+        }
+        let kind = ast.expr(e).kind();
+        match kind {
+            ExprKind::MethodCall(..) => {
+                if self.active && !self.inside_call_args { self.lint_temporary(e); }
+                self.lint_const_mutation(e);
+                self.lint_prelude_dot_call(e);
+                self.lint_shadowed_into_iter(e);
+                self.lint_comparisons(e);
+                self.lint_ptr_nulls(e);
+                self.lint_invalid_value(e);
+                self.lint_interior_mutable_consts(e);
+            }
+            ExprKind::Call(..) => {
+                self.lint_comparisons(e);
+                self.lint_ptr_nulls(e);
+                self.lint_transmutes(e);
+                self.lint_reference_casting(e);
+                self.lint_invalid_value(e);
+                self.lint_interior_mutable_consts(e);
+            }
+            ExprKind::Binary(op, ..) if is_comparison(op) => {
+                self.lint_comparisons(e);
+                if op == BinOp::Eq { self.lint_ptr_nulls(e); }
+            }
+            ExprKind::Assign(..) | ExprKind::AssignOp(..) => {
+                self.lint_const_mutation(e);
+                self.lint_reference_casting(e);
+            }
+            ExprKind::AddrOf(raw, mutbl, _) => {
+                if !raw && mutbl { self.lint_const_mutation(e); }
+                self.lint_reference_casting(e);
+            }
+            ExprKind::Path(_) => {
+                self.lint_mutable_transmutes(e);
+                self.lint_unused_qualifications(e);
+                self.lint_prelude_path(e);
+            }
+            ExprKind::If(..) => {
+                self.lint_if_let_rescope(e);
+            }
+            ExprKind::Unsafe(_) => {
+                self.lint_unsafe_block(e);
+            }
+            ExprKind::Closure(_) => {
+                self.lint_closure_returning_async_block(e);
+            }
+            _ => {}
+        }
+        match kind {
             ExprKind::Call(f, args) => {
                 self.expr(f);
                 let saved = std::mem::replace(&mut self.inside_call_args, true);
@@ -591,7 +868,7 @@ pub const ARRAY_INTO_ITER: Lint = lint::lint("array_into_iter");
 pub const BOXED_SLICE_INTO_ITER: Lint = lint::lint("boxed_slice_into_iter");
 
 impl<'a> L2<'a> {
-    fn edition(&self) -> u16 { self.prog.files[self.body.file as usize].edition as u16 }
+    fn edition(&self) -> u16 { self.edition }
 
     /// Whether `d` comes from a standard library crate (`STDLIB_STABLE_CRATES`).
     fn in_std(&self, d: DefId) -> bool {
@@ -669,7 +946,10 @@ impl<'a> L2<'a> {
         if self.in_std(item) { return; }
         // `from_iter`: only when the type may implement `FromIterator`
         if name == "from_iter" {
-            let fi = self.prog.defs.iter().position(|d| d.kind == DefKind::Trait && self.prog.syms.str(d.name) == "FromIterator").map(|i| DefId(i as u32)).filter(|&t| diag_name(self.prog, t).as_deref() == Some("FromIterator"));
+            let fi = self.prog.syms.get("FromIterator")
+                .and_then(|sym| self.prog.defs.iter().position(|d| d.kind == DefKind::Trait && d.name == sym))
+                .map(|i| DefId(i as u32))
+                .filter(|&t| diag_name(self.prog, t).as_deref() == Some("FromIterator"));
             if let Some(tr) = fi {
                 let self_ty = self.body.res_args.get(&e.0).and_then(|l| self.tcx.tys.list(*l).first().copied());
                 if let Some(st) = self_ty {
@@ -1424,11 +1704,15 @@ fn unsafe_attrs(prog: &Program, file: u32, attrs: &[Attr], emit: &dyn Fn(u32, &s
 
 /// The item-level `unsafe_code` checks over the definitions of the checked crates marked in `own`.
 pub fn check_items(prog: &Program, own: &[bool], files: Option<&std::collections::HashSet<u32>>) {
-    for i in 0..prog.defs.len() {
-        let d = prog.defs[i];
-        if !own.get(d.krate as usize).copied().unwrap_or(false) || !lint::in_files(files, d.file) { continue; }
+    let defs = crate::lint_pass::item_defs(prog, own, files);
+    check_items_defs(prog, &defs, files);
+}
+
+pub(crate) fn check_items_defs(prog: &Program, defs: &[DefId], files: Option<&std::collections::HashSet<u32>>) {
+    for &id in defs {
+        let d = *prog.def(id);
+        if !lint::in_files(files, d.file) { continue; }
         if !matches!(d.kind, DefKind::Fn | DefKind::AssocFn | DefKind::Static | DefKind::Trait | DefKind::Impl) { continue; }
-        let id = DefId(i as u32);
         let ast = &prog.files[d.file as usize].ast;
         let item = *ast.item(d.item);
         let attrs = ast.list(item.attrs);
@@ -1475,17 +1759,23 @@ pub const INTERNAL_EQ_TRAIT_METHOD_IMPLS: Lint = lint::lint("internal_eq_trait_m
 
 /// `InternalEqTraitMethodImpls::check_impl_item`: a hand-written `Eq::assert_receiver_is_total_eq`.
 pub fn check_eq_impls(prog: &Program, tcx: &Tcx, own: &[bool], files: Option<&std::collections::HashSet<u32>>) {
-    for i in 0..prog.defs.len() {
-        let d = prog.defs[i];
-        if d.kind != DefKind::AssocFn || !own.get(d.krate as usize).copied().unwrap_or(false) || !lint::in_files(files, d.file) || d.parent == crate::program::NO_DEF { continue; }
-        if prog.def(d.parent).kind != DefKind::Impl || prog.syms.str(d.name) != "assert_receiver_is_total_eq" { continue; }
+    let defs = crate::lint_pass::item_defs(prog, own, files);
+    check_eq_impls_defs(prog, tcx, &defs, files);
+}
+
+pub(crate) fn check_eq_impls_defs(prog: &Program, tcx: &Tcx, defs: &[DefId], files: Option<&std::collections::HashSet<u32>>) {
+    let Some(eq_sym) = prog.syms.get("assert_receiver_is_total_eq") else { return };
+    for &id in defs {
+        let d = *prog.def(id);
+        if d.kind != DefKind::AssocFn || d.name != eq_sym || !lint::in_files(files, d.file) || d.parent == crate::program::NO_DEF { continue; }
+        if prog.def(d.parent).kind != DefKind::Impl { continue; }
         let Some(tr) = tcx.impl_trait(prog, d.parent) else { continue };
         let item = prog.traits[prog.def(tr).sub as usize].iter().copied().find(|&it| prog.def(it).name == d.name);
         if !item.is_some_and(|it| diag_name(prog, it).as_deref() == Some("assert_receiver_is_total_eq")) { continue; }
         let ast = &prog.files[d.file as usize].ast;
         let pos = ast.item(d.item).lo;
         if lint::external(prog, d.file, pos) { continue; }
-        lint::emit(prog, DefId(i as u32), &INTERNAL_EQ_TRAIT_METHOD_IMPLS, d.file, pos, "`Eq::assert_receiver_is_total_eq` should never be implemented by hand");
+        lint::emit(prog, id, &INTERNAL_EQ_TRAIT_METHOD_IMPLS, d.file, pos, "`Eq::assert_receiver_is_total_eq` should never be implemented by hand");
     }
 }
 
@@ -1553,16 +1843,21 @@ pub fn check_use_deprecations(prog: &Program, tcx: &Tcx, own: &[bool], files: Op
 
 /// Deprecated items named in item signatures (rustc stability `visit_path` of the types and bounds).
 pub fn check_signature_deprecations(prog: &Program, tcx: &Tcx, own: &[bool], files: Option<&std::collections::HashSet<u32>>) {
+    let defs = crate::lint_pass::item_defs(prog, own, files);
+    check_signature_deprecations_defs(prog, tcx, &defs, files);
+}
+
+pub(crate) fn check_signature_deprecations_defs(prog: &Program, tcx: &Tcx, defs: &[DefId], files: Option<&std::collections::HashSet<u32>>) {
     let dp = Dp { prog, tcx };
-    for i in 0..prog.defs.len() {
-        let d = prog.defs[i];
-        if !own.get(d.krate as usize).copied().unwrap_or(false) || !lint::in_files(files, d.file) { continue; }
+    for &id in defs {
+        let d = *prog.def(id);
+        if !lint::in_files(files, d.file) { continue; }
         if !matches!(d.kind, DefKind::Fn | DefKind::AssocFn | DefKind::Struct | DefKind::Enum | DefKind::Union | DefKind::TypeAlias | DefKind::Trait | DefKind::Impl | DefKind::Const | DefKind::AssocConst | DefKind::Static) { continue; }
         let ast = &prog.files[d.file as usize].ast;
         let item = *ast.item(d.item);
         let mut c = crate::lint_nonlocal::Paths { prog, tcx, file: d.file, module: d.scope, ast, params: Vec::new(), out: Vec::new() };
         // the type parameters of the item and of the impl / trait around it
-        let mut p = DefId(i as u32);
+        let mut p = id;
         while p != crate::program::NO_DEF {
             let pd = prog.def(p);
             if matches!(pd.kind, DefKind::Fn | DefKind::AssocFn | DefKind::Struct | DefKind::Enum | DefKind::Union | DefKind::TypeAlias | DefKind::Trait | DefKind::Impl) {
@@ -1578,8 +1873,8 @@ pub fn check_signature_deprecations(prog: &Program, tcx: &Tcx, own: &[bool], fil
         c.item_signature(&item);
         for (target, pos) in std::mem::take(&mut c.out) {
             if lint::external(prog, d.file, pos) { continue; }
-            if let Some((future, msg)) = dp.message(target, DefId(i as u32)) {
-                lint::emit(prog, DefId(i as u32), if future { &crate::lint_late::DEPRECATED_IN_FUTURE } else { &crate::lint_late::DEPRECATED }, d.file, pos, &msg);
+            if let Some((future, msg)) = dp.message(target, id) {
+                lint::emit(prog, id, if future { &crate::lint_late::DEPRECATED_IN_FUTURE } else { &crate::lint_late::DEPRECATED }, d.file, pos, &msg);
             }
         }
     }
@@ -1692,7 +1987,7 @@ impl<'a> L2<'a> {
     }
 
     fn pcx_uninhabited(&self, t: TyId) -> bool {
-        crate::pattern_analysis::body_cx(self.prog, self.tcx, self.body).is_uninhabited(t)
+        self.pcx.is_uninhabited(t)
     }
 
     fn lint_invalid_value(&self, e: ExprId) {
@@ -1752,15 +2047,24 @@ pub const REFINING_IMPL_TRAIT_INTERNAL: Lint = lint::lint("refining_impl_trait_i
 /// refinement test of `check_refining_return_position_impl_trait_in_trait`). The bound-set and
 /// capture comparisons are not ported.
 pub fn check_refining_impls(prog: &Program, tcx: &Tcx, own: &[bool], files: Option<&std::collections::HashSet<u32>>) {
-    for i in 0..prog.defs.len() {
-        let d = prog.defs[i];
-        if d.kind != DefKind::AssocFn || !own.get(d.krate as usize).copied().unwrap_or(false) || !lint::in_files(files, d.file) || d.parent == crate::program::NO_DEF { continue; }
+    let defs = crate::lint_pass::item_defs(prog, own, files);
+    check_refining_impls_defs(prog, tcx, &defs, files);
+}
+
+pub(crate) fn check_refining_impls_defs(prog: &Program, tcx: &Tcx, defs: &[DefId], files: Option<&std::collections::HashSet<u32>>) {
+    if prog.impl_trait_in_trait_data.is_empty() { return; }
+    let rpitit_fns: HashSet<DefId> = prog.impl_trait_in_trait_data.values().filter_map(|v| match v {
+        relax_front::assoc::ImplTraitInTraitData::Trait { fn_def_id, .. } => Some(*fn_def_id),
+        _ => None,
+    }).collect();
+    if rpitit_fns.is_empty() { return; }
+    for &id in defs {
+        let d = *prog.def(id);
+        if d.kind != DefKind::AssocFn || !lint::in_files(files, d.file) || d.parent == crate::program::NO_DEF { continue; }
         if prog.def(d.parent).kind != DefKind::Impl || tcx.impl_trait(prog, d.parent).is_none() { continue; }
-        let id = DefId(i as u32);
         let Some(&trait_m) = prog.trait_item_def_id.get(&id) else { continue };
         // the trait method has return-position impl trait: some RPITIT synthesized for it
-        let has_rpitit = prog.impl_trait_in_trait_data.iter().any(|(_, v)| matches!(v, relax_front::assoc::ImplTraitInTraitData::Trait { fn_def_id, .. } if *fn_def_id == trait_m));
-        if !has_rpitit { continue; }
+        if !rpitit_fns.contains(&trait_m) { continue; }
         let Ok(hidden) = tcx.collect_return_position_impl_trait_in_trait_tys(prog, id) else { continue };
         if hidden.iter().any(|&(_, t)| tcx.tys.has_error(t)) { continue; }
         let mut refined = false;

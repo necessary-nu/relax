@@ -20,11 +20,49 @@ pub fn check_items(prog: &Program, tcx: &Tcx, own: &[bool]) { check_items_files(
 /// The definitions `check_items_files` checks: the crates `own`'s in `files` (None: all), and the
 /// modules whose files those are.
 pub fn item_defs(prog: &Program, own: &[bool], files: Option<&std::collections::HashSet<u32>>) -> Vec<DefId> {
-    (0..prog.defs.len() as u32).map(DefId).filter(|&d| {
-        let def = prog.def(d);
-        own.get(def.krate as usize).copied().unwrap_or(false) && prog.is_live_def(d)
-            && (lint::in_files(files, def.file) || (def.kind == DefKind::Mod && lint::in_files(files, prog.mods[def.sub as usize].file)))
-    }).collect()
+    let mut out = Vec::new();
+    match files {
+        Some(fs) => {
+            for &f in fs {
+                if !prog.is_current_version(f) { continue; }
+                let k = prog.file_crate.get(f as usize).copied().unwrap_or(u32::MAX);
+                if !own.get(k as usize).copied().unwrap_or(false) { continue; }
+                for &i in prog.defs_in_file(f) {
+                    let d = DefId(i);
+                    let def = prog.def(d);
+                    if own.get(def.krate as usize).copied().unwrap_or(false) && prog.is_live_def(d) {
+                        out.push(d);
+                    }
+                }
+            }
+            for (mi, md) in prog.mods.iter().enumerate() {
+                if !prog.is_live_mod(mi as u32) || !fs.contains(&md.file) { continue; }
+                if !own.get(md.krate as usize).copied().unwrap_or(false) { continue; }
+                let d = md.def;
+                let def = prog.def(d);
+                if def.kind == DefKind::Mod && !fs.contains(&def.file) && prog.is_live_def(d) {
+                    out.push(d);
+                }
+            }
+            out.sort_unstable();
+            out.dedup();
+        }
+        None => {
+            for (f, &k) in prog.file_crate.iter().enumerate() {
+                if !prog.is_current_version(f as u32) || !own.get(k as usize).copied().unwrap_or(false) { continue; }
+                for &i in prog.defs_in_file(f as u32) {
+                    let d = DefId(i);
+                    let def = prog.def(d);
+                    if own.get(def.krate as usize).copied().unwrap_or(false) && prog.is_live_def(d) {
+                        out.push(d);
+                    }
+                }
+            }
+            out.sort_unstable();
+            out.dedup();
+        }
+    }
+    out
 }
 
 pub fn check_items_files(prog: &Program, tcx: &Tcx, own: &[bool], files: Option<&std::collections::HashSet<u32>>, tokens: bool, items: bool) {
@@ -40,7 +78,7 @@ pub fn check_items_files(prog: &Program, tcx: &Tcx, own: &[bool], files: Option<
         lint::par_each(&named, |&d| nonstandard_style_item(prog, d));
     };
     let mut passes: Vec<(&'static str, &(dyn Fn() + Sync))> = vec![("lint_early", &early), ("nonstandard_style", &style)];
-    let late = crate::lint_late::item_passes_in(prog, tcx, own, files);
+    let late = crate::lint_late::item_passes_in(prog, tcx, own, defs, files);
     passes.extend(late.iter().map(|(name, pass)| (*name, &**pass)));
     let mut pt = crate::lint_dead::PartTimes::new("lint_pass::check_items");
     for t in lint::par_each(&passes, |(name, pass)| {
@@ -280,29 +318,56 @@ pub fn check_body(prog: &Program, tcx: &Tcx, body: &Body) {
     crate::lint_dead::collect_body(prog, tcx, body);
     // the output of derive and attribute macros is not judged
     if lint::generated(prog, body.def) { return; }
-    crate::lint_late::check_body(prog, tcx, body);
     let d = prog.def(body.def);
     let pf = &prog.files[body.file as usize];
     let ast = &pf.ast;
-    let mut w = Late { prog, body, ast, stack: Vec::new() };
+    let pcx = crate::pattern_analysis::body_cx(prog, tcx, body);
     match ast.item(d.item).kind {
         ItemKind::Fn(s, _, _) => {
             let Ok(Some(block)) = prog.fn_body(body.file, d.item) else { return };
-            for p in ast.list(ast.fn_sig(s).params) {
+            let fn_params = ast.list(ast.fn_sig(s).params);
+            let mut w = Late { prog, body, ast, stack: Vec::new() };
+            for p in fn_params {
                 w.enter_attrs(p.attrs);
                 w.pat(p.pat);
                 w.leave_attrs(p.attrs);
             }
-            w.block(block);
-            crate::lint_unreachable::check(prog, tcx, body, Some(block), None);
-            let params: Vec<(PatId, List<Attr>)> = ast.list(ast.fn_sig(s).params).iter().map(|p| (p.pat, p.attrs)).collect();
+            crate::lint_late::check_body_in(prog, tcx, body, &pcx, fn_params, Some(block), None, true);
+            crate::lint_unreachable::check_with_pcx(prog, tcx, body, Some(block), None, Some(&pcx));
+            let params: Vec<(PatId, List<Attr>)> = fn_params.iter().map(|p| (p.pat, p.attrs)).collect();
             crate::lint_liveness::check(prog, tcx, body, &params, Some(block), None);
         }
         ItemKind::Const(..) | ItemKind::Static(..) => {
             let Ok(Some(e)) = prog.const_body(body.file, d.item) else { return };
-            w.expr(e);
-            crate::lint_unreachable::check(prog, tcx, body, None, Some(e));
+            crate::lint_late::check_body_in(prog, tcx, body, &pcx, &[], None, Some(e), true);
+            crate::lint_unreachable::check_with_pcx(prog, tcx, body, None, Some(e), Some(&pcx));
             crate::lint_liveness::check(prog, tcx, body, &[], None, Some(e));
+        }
+        _ => {}
+    }
+}
+
+/// Checks `nonstandard_style` naming for one pattern node (called by the fused body walker).
+pub(crate) fn check_pat_style(prog: &Program, body: &Body, ast: &Ast, stack: &[Attr], p: PatId) {
+    let site = Site { prog, def: body.def, file: body.file, inner: stack };
+    match *ast.pat(p) {
+        Pat::Ident { name, .. } => {
+            // an identifier pattern resolved to a constant or unit struct is a path pattern
+            if body.pat_local.get(&p.0).is_some() {
+                site.snake("variable", name);
+            } else if let Some(Res::Def(c)) = body.pat_res.get(&p.0) {
+                if prog.def(*c).kind == DefKind::Const { site.upper("constant in pattern", name); }
+            }
+        }
+        Pat::Path(path) => {
+            if path.segs.len() == 1 && path.no_qself() {
+                if let Some(Res::Def(c)) = body.pat_res.get(&p.0) {
+                    if prog.def(*c).kind == DefKind::Const {
+                        let seg = ast.segs(path.segs)[0];
+                        site.upper("constant in pattern", ast.seg_name(seg));
+                    }
+                }
+            }
         }
         _ => {}
     }

@@ -20,6 +20,7 @@ use crate::program::{DefId, DefKind, Program, NO_DEF};
 use crate::tcx::Tcx;
 use crate::lexer::T;
 use std::borrow::Cow;
+use crate::fxhash::{HashMap as FxMap, HashSet as FxSet};
 use std::collections::{HashMap, HashSet};
 
 pub const UNUSED_IMPORTS: Lint = lint::lint("unused_imports");
@@ -76,7 +77,7 @@ pub fn note_scope_traits(prog: &Program, krate: u32, m: u32, item: &str) {
         stack.push(mi);
         s = prog.mods[mi as usize].lexical_parent;
     }
-    let mut seen: HashSet<u32> = HashSet::new();
+    let mut seen: FxSet<u32> = FxSet::default();
     while let Some(mi) = stack.pop() {
         if !seen.insert(mi) { continue; }
         let md = &prog.mods[mi as usize];
@@ -317,7 +318,7 @@ fn body_macro_calls(prog: &Program, name: &str, out: &mut Vec<String>) {
 }
 
 /// `names` and every macro name their expansions invoke in turn.
-fn macro_closure(prog: &Program, names: &mut HashSet<String>) {
+fn macro_closure(prog: &Program, names: &mut FxSet<String>) {
     let mut todo: Vec<String> = names.iter().cloned().collect();
     while let Some(n) = todo.pop() {
         let mut calls = Vec::new();
@@ -374,7 +375,7 @@ impl Reports<'_> {
 /// alone, no recorded use.
 pub(crate) struct Written<'a> {
     scopes: Vec<Scope<'a>>,
-    names: Vec<Cow<'a, HashSet<String>>>,
+    names: Vec<Cow<'a, FxSet<String>>>,
 }
 
 /// What `written` reads of one file's scopes (its modules' and its bodies' blocks), kept by a
@@ -385,7 +386,7 @@ pub struct FileWritten {
     deps: Vec<u32>,
     scopes: Vec<OwnedScope>,
     /// each scope's macro names (`macro_closure`'s, before what reaches its module is added)
-    names: Vec<HashSet<String>>,
+    names: Vec<FxSet<String>>,
     /// the macro names its scopes write by path (`m::name!`): the module the path reaches
     by_path: Vec<(u32, String)>,
 }
@@ -409,7 +410,7 @@ impl OwnedScope {
 /// One scope of `scope_parts`: its names, the names it writes by path, and the file versions it read.
 struct ScopePart<'a> {
     scope: Scope<'a>,
-    names: HashSet<String>,
+    names: FxSet<String>,
     by_path: Vec<(u32, String)>,
     deps: [u32; 2],
 }
@@ -459,12 +460,12 @@ pub(crate) fn written<'a>(prog: &'a Program, c: &crate::lint_dead::CrateItems) -
 
 /// `written`, its files' parts kept in `cache` (by file version): the parts of the files an edit
 /// made new versions of (or that read one) are made again, the others' reused.
-pub(crate) fn written_cached<'a>(prog: &'a Program, c: &crate::lint_dead::CrateItems, cache: &'a mut HashMap<u32, FileWritten>) -> Option<Written<'a>> {
+pub(crate) fn written_cached<'a>(prog: &'a Program, c: &crate::lint_dead::CrateItems, cache: &'a mut FxMap<u32, FileWritten>) -> Option<Written<'a>> {
     if !lint::enabled() || !prog.import_uses_recorded() { cache.clear(); return None; }
     let _quiet = crate::program::QuietLookups::begin();
     let mut pt = crate::lint_dead::PartTimes::new("lint_imports::written_cached");
     // the files the crate's scopes can be in
-    let mut files: HashSet<u32> = HashSet::new();
+    let mut files: FxSet<u32> = FxSet::default();
     for &m in &c.mods {
         if prog.mods[m as usize].lexical_parent.is_none() { files.insert(module_file(prog, m)); }
     }
@@ -473,7 +474,7 @@ pub(crate) fn written_cached<'a>(prog: &'a Program, c: &crate::lint_dead::CrateI
         if matches!(def.kind, DefKind::Fn | DefKind::AssocFn) && prog.is_live_def(d) { files.insert(def.file); }
     }
     cache.retain(|f, w| files.contains(f) && w.deps.iter().all(|&v| prog.is_current_version(v)));
-    let missing: HashSet<u32> = files.iter().copied().filter(|f| !cache.contains_key(f)).collect();
+    let missing: FxSet<u32> = files.iter().copied().filter(|f| !cache.contains_key(f)).collect();
     pt.mark("files");
     if !missing.is_empty() {
         for &f in &missing { cache.insert(f, FileWritten { deps: vec![f], ..Default::default() }); }
@@ -508,13 +509,14 @@ pub(crate) fn written_cached<'a>(prog: &'a Program, c: &crate::lint_dead::CrateI
 
 /// The scopes of `files` (None: every file of the crate), with the macro names written in each
 /// and the ones written by path.
-fn scope_parts<'a>(prog: &'a Program, c: &crate::lint_dead::CrateItems, files: Option<&HashSet<u32>>) -> Vec<ScopePart<'a>> {
+fn scope_parts<'a>(prog: &'a Program, c: &crate::lint_dead::CrateItems, files: Option<&FxSet<u32>>) -> Vec<ScopePart<'a>> {
+    let in_files = |f: u32| files.is_none_or(|fs| fs.contains(&f));
     let mut scopes: Vec<Scope> = Vec::new();
     let mut deps: Vec<[u32; 2]> = Vec::new();
     for &m in &c.mods {
         let md = &prog.mods[m as usize];
         if md.lexical_parent.is_some() { continue; }
-        if !lint::in_files(files, module_file(prog, m)) { continue; }
+        if !in_files(module_file(prog, m)) { continue; }
         let (file, items) = crate::lint_dead::module_items(prog, m);
         let ast = &prog.files[file as usize].ast;
         let mut ranges = Vec::new();
@@ -542,7 +544,7 @@ fn scope_parts<'a>(prog: &'a Program, c: &crate::lint_dead::CrateItems, files: O
     // `use` declarations inside bodies: the block is the scope
     let blocks = crate::lint::par_split(&c.defs, c.split, |&d, found| {
         let def = *prog.def(d);
-        if !matches!(def.kind, DefKind::Fn | DefKind::AssocFn) || !lint::in_files(files, def.file) { return; }
+        if !matches!(def.kind, DefKind::Fn | DefKind::AssocFn) || !in_files(def.file) { return; }
         let ast = &prog.files[def.file as usize].ast;
         let Ok(Some(b)) = prog.fn_body(def.file, def.item) else { return };
         collect_block_scopes(prog, d, def.file, ast, b, found);
@@ -558,12 +560,12 @@ fn scope_parts<'a>(prog: &'a Program, c: &crate::lint_dead::CrateItems, files: O
     let mut tfiles: Vec<u32> = scopes.iter().map(|sc| sc.file).collect();
     tfiles.sort_unstable();
     tfiles.dedup();
-    let tokens: HashMap<u32, FileTokens> = crate::lint::par_split(&tfiles, c.split, |&f, found| found.push((f, scan_tokens(prog, f)))).into_iter().collect();
+    let tokens: FxMap<u32, FileTokens> = crate::lint::par_split(&tfiles, c.split, |&f, found| found.push((f, scan_tokens(prog, f)))).into_iter().collect();
     // the macro names written in each scope (`name!(..)`, `#[name]`, `#[derive(name)]`): macro
     // bindings are not resolved through the module maps, so a macro import is judged by them
     scopes.into_iter().zip(deps).map(|(sc, deps)| {
         let toks = &tokens[&sc.file];
-        let mut names: HashSet<String> = HashSet::new();
+        let mut names: FxSet<String> = FxSet::default();
         for &(lo, hi) in &sc.ranges {
             let a = toks.idents.partition_point(|i| i.site < lo);
             for id in &toks.idents[a..] {
@@ -579,7 +581,7 @@ fn scope_parts<'a>(prog: &'a Program, c: &crate::lint_dead::CrateItems, files: O
 
 /// `written`'s crate part: what reaches each module (the names written by path, `use` paths
 /// through it, glob imports) is written in its scopes too.
-fn crate_written<'a>(prog: &'a Program, c: &crate::lint_dead::CrateItems, scopes: Vec<Scope<'a>>, mut names: Vec<Cow<'a, HashSet<String>>>, by_path: Vec<(u32, String)>) -> Written<'a> {
+fn crate_written<'a>(prog: &'a Program, c: &crate::lint_dead::CrateItems, scopes: Vec<Scope<'a>>, mut names: Vec<Cow<'a, FxSet<String>>>, by_path: Vec<(u32, String)>) -> Written<'a> {
     let mut pt = crate::lint_dead::PartTimes::new("lint_imports::crate_written");
     let reached = macro_reach(prog, c, &scopes, &names, by_path);
     pt.mark("macro_reach");
@@ -606,7 +608,7 @@ pub(crate) fn check(prog: &Program, tcx: &Tcx, c: &crate::lint_dead::CrateItems,
         unused_extern_crates(prog, sc, &mut out);
     }
     // the macro names written anywhere in each crate
-    let mut crate_written: HashMap<u32, HashSet<String>> = HashMap::new();
+    let mut crate_written: FxMap<u32, FxSet<String>> = FxMap::default();
     for (si, sc) in scopes.iter().enumerate() {
         if sc.module == u32::MAX { continue; }
         crate_written.entry(prog.mods[sc.module as usize].krate).or_default().extend(written[si].iter().cloned());
@@ -615,12 +617,12 @@ pub(crate) fn check(prog: &Program, tcx: &Tcx, c: &crate::lint_dead::CrateItems,
         unused_macro_use(prog, sc, &crate_written, &mut out);
     }
     // Pre-indexed non-glob, non-ext imports by module for glob leaf checks, built lazily once per crate.
-    let imports_by_module: std::cell::OnceCell<crate::fxhash::HashMap<u32, Vec<crate::program::Sym>>> = std::cell::OnceCell::new();
+    let imports_by_module: std::cell::OnceCell<FxMap<u32, Vec<crate::program::Sym>>> = std::cell::OnceCell::new();
     for (si, sc) in scopes.iter().enumerate() {
         let names = &written[si];
         // how often each glob (by its path as written) is imported in the scope, counted once
         // per scope when its first glob is judged
-        let glob_counts: std::cell::OnceCell<HashMap<Vec<&str>, usize>> = std::cell::OnceCell::new();
+        let glob_counts: std::cell::OnceCell<FxMap<Vec<&str>, usize>> = std::cell::OnceCell::new();
         for &it in &sc.items {
             let item = sc.ast.item(it);
             let ItemKind::Use(row) = item.kind else { continue };
@@ -695,9 +697,9 @@ pub(crate) fn check(prog: &Program, tcx: &Tcx, c: &crate::lint_dead::CrateItems,
 
 /// How often each glob import (by its path as written) appears among the `use` items of a scope:
 /// a glob imported more than once is not judged. One pass over the scope's `use` items.
-fn scope_glob_counts<'a>(prog: &'a Program, sc: &Scope<'a>) -> HashMap<Vec<&'a str>, usize> {
+fn scope_glob_counts<'a>(prog: &'a Program, sc: &Scope<'a>) -> FxMap<Vec<&'a str>, usize> {
     let pf = &prog.files[sc.file as usize];
-    let mut counts: HashMap<Vec<&str>, usize> = HashMap::new();
+    let mut counts: FxMap<Vec<&str>, usize> = FxMap::default();
     for &o in &sc.items {
         let oi = sc.ast.item(o);
         let ItemKind::Use(r) = oi.kind else { continue };
@@ -765,9 +767,9 @@ fn path_reach(prog: &Program, sc: &Scope<'_>, toks: &FileTokens<'_>) -> Vec<(u32
     out
 }
 
-fn macro_reach(prog: &Program, c: &crate::lint_dead::CrateItems, scopes: &[Scope<'_>], written: &[Cow<'_, HashSet<String>>], by_path: Vec<(u32, String)>) -> HashMap<u32, HashSet<String>> {
+fn macro_reach(prog: &Program, c: &crate::lint_dead::CrateItems, scopes: &[Scope<'_>], written: &[Cow<'_, FxSet<String>>], by_path: Vec<(u32, String)>) -> FxMap<u32, FxSet<String>> {
     let module_of = |d: DefId| -> Option<u32> { (prog.def(d).kind == DefKind::Mod).then(|| prog.def(d).sub) };
-    let mut reached: HashMap<u32, HashSet<String>> = HashMap::new();
+    let mut reached: FxMap<u32, FxSet<String>> = FxMap::default();
     let mut pt = crate::lint_dead::PartTimes::new("lint_imports::macro_reach");
     // macro calls by path
     for (m, name) in by_path { reached.entry(m).or_default().insert(name); }
@@ -783,18 +785,18 @@ fn macro_reach(prog: &Program, c: &crate::lint_dead::CrateItems, scopes: &[Scope
     }
     pt.mark("use paths");
     // glob imports: what a module writes (or is reached by) reaches the modules it glob-imports
-    let mut seen: HashMap<u32, HashSet<String>> = HashMap::new();
+    let mut seen: FxMap<u32, FxSet<String>> = FxMap::default();
     for (si, sc) in scopes.iter().enumerate() {
         if sc.block || sc.module == u32::MAX { continue; }
         seen.entry(sc.module).or_default().extend(written[si].iter().cloned());
     }
-    let mut flow: HashMap<u32, HashSet<String>> = HashMap::new();
+    let mut flow: FxMap<u32, FxSet<String>> = FxMap::default();
     loop {
         let mut changed = false;
         for &w in &c.mods {
             let md = &prog.mods[w as usize];
             if md.globs().is_empty() { continue; }
-            let mut from: HashSet<String> = seen.get(&w).cloned().unwrap_or_default();
+            let mut from: FxSet<String> = seen.get(&w).cloned().unwrap_or_default();
             if let Some(f) = flow.get(&w) { from.extend(f.iter().cloned()); }
             if from.is_empty() { continue; }
             for &(g, _) in md.globs() {
@@ -819,7 +821,7 @@ pub const UNUSED_MACRO_USE_MSG: &str = "unused `#[macro_use]` import";
 /// `#[macro_use] extern crate dep;` (also `#[macro_use(a, b)]`): unused when none of the macros it
 /// brings into the macro_use prelude is invoked by name in the crate (an approximation of
 /// rustc's per-resolution record: a macro reached only by path counts as a use here too).
-fn unused_macro_use(prog: &Program, sc: &Scope<'_>, written: &HashMap<u32, HashSet<String>>, out: &mut Reports<'_>) {
+fn unused_macro_use(prog: &Program, sc: &Scope<'_>, written: &FxMap<u32, FxSet<String>>, out: &mut Reports<'_>) {
     if sc.block || sc.module == u32::MAX { return; }
     let krate = prog.mods[sc.module as usize].krate;
     let Some(used) = written.get(&krate) else { return };
@@ -894,9 +896,9 @@ struct Ctx<'a, 'b> {
     prog: &'a Program,
     sc: &'b Scope<'a>,
     /// the macro names written in the scope
-    names: &'b HashSet<String>,
+    names: &'b FxSet<String>,
     traits: &'b HashSet<DefId>,
-    imports_by_module: &'b std::cell::OnceCell<crate::fxhash::HashMap<u32, Vec<crate::program::Sym>>>,
+    imports_by_module: &'b std::cell::OnceCell<FxMap<u32, Vec<crate::program::Sym>>>,
 }
 
 impl Ctx<'_, '_> {

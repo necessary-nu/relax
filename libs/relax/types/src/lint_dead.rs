@@ -263,7 +263,7 @@ struct TypeWalker<'a> {
     file: u32,
     ast: &'a Ast,
     module: u32,
-    params: HashSet<String>,
+    params: FxSet<String>,
     /// the enclosing impl (Self is its self type) or trait (Self is a parameter of it)
     self_def: Option<DefId>,
     out: Vec<Ref>,
@@ -272,7 +272,7 @@ struct TypeWalker<'a> {
 impl<'a> TypeWalker<'a> {
     pub(crate) fn new(prog: &'a Program, d: DefId) -> TypeWalker<'a> {
         let def = prog.def(d);
-        let mut w = TypeWalker { prog, file: def.file, ast: &prog.files[def.file as usize].ast, module: def.scope, params: HashSet::new(), self_def: None, out: Vec::new() };
+        let mut w = TypeWalker { prog, file: def.file, ast: &prog.files[def.file as usize].ast, module: def.scope, params: FxSet::default(), self_def: None, out: Vec::new() };
         // generic parameters of the definition and the impl / trait around it
         let mut cur = d;
         let mut guard = 0;
@@ -1035,10 +1035,10 @@ impl<'a> Visitor<'a> for BodyRefs<'a> {
 /// of impls of reachable types).
 pub struct Reach {
     own: Vec<bool>,
-    pub defs: HashSet<DefId>,
+    pub defs: FxSet<DefId>,
     /// `defs` before the types of reachable interfaces were added: what a path can name
-    pub named: HashSet<DefId>,
-    pub fields: HashSet<FieldKey>,
+    pub named: FxSet<DefId>,
+    pub fields: FxSet<FieldKey>,
 }
 
 pub fn module_items(prog: &Program, m: u32) -> (u32, Vec<ItemId>) {
@@ -1073,8 +1073,8 @@ fn use_leaves(ast: &Ast, t: &UseTree, prefix: &mut Vec<PathSeg>, out: &mut Vec<(
 impl Reach {
     fn compute(prog: &Program, tcx: &Tcx, c: &CrateItems) -> Reach {
         let own = &c.own[..];
-        let mut r = Reach { own: own.to_vec(), defs: HashSet::new(), named: HashSet::new(), fields: HashSet::new() };
-        let mut done: HashSet<u32> = HashSet::new();
+        let mut r = Reach { own: own.to_vec(), defs: FxSet::default(), named: FxSet::default(), fields: FxSet::default() };
+        let mut done: FxSet<u32> = FxSet::default();
         r.module(prog, prog.crates[c.krate as usize].root_mod, &mut done);
         // the crate's impls; one that is reached stays reached (`impls` keeps the others)
         let mut impls: Vec<DefId> = c.defs.iter().copied().filter(|&d| prog.def(d).kind == DefKind::Impl).collect();
@@ -1082,8 +1082,8 @@ impl Reach {
         r.named = r.defs.clone();
         // the types a reachable item mentions in its interface are reachable too; each item's
         // interface is read once: what it names that is not reached yet is reached by this round
-        let mut done2: HashSet<u32> = HashSet::new();
-        let mut scanned: HashSet<DefId> = HashSet::new();
+        let mut done2: FxSet<u32> = FxSet::default();
+        let mut scanned: FxSet<DefId> = FxSet::default();
         loop {
             let mut found: Vec<DefId> = Vec::new();
             let fresh: Vec<DefId> = r.defs.iter().copied().filter(|d| !scanned.contains(d)).collect();
@@ -1141,7 +1141,7 @@ impl Reach {
         });
     }
 
-    fn mark_item(&mut self, prog: &Program, file: u32, it: ItemId, d: DefId, done: &mut HashSet<u32>) {
+    fn mark_item(&mut self, prog: &Program, file: u32, it: ItemId, d: DefId, done: &mut FxSet<u32>) {
         let ast = &prog.files[file as usize].ast;
         self.defs.insert(d);
         match ast.item(it).kind {
@@ -1178,7 +1178,7 @@ impl Reach {
     }
 
     /// Reachable by name: a re-exported definition and what lies inside it.
-    fn mark_def(&mut self, prog: &Program, d: DefId, done: &mut HashSet<u32>) {
+    fn mark_def(&mut self, prog: &Program, d: DefId, done: &mut FxSet<u32>) {
         let def = prog.def(d);
         // another crate's items are not ours to judge
         if !self.own.get(def.krate as usize).copied().unwrap_or(false) { return; }
@@ -1193,7 +1193,7 @@ impl Reach {
         let _ = ast;
     }
 
-    fn module(&mut self, prog: &Program, m: u32, done: &mut HashSet<u32>) {
+    fn module(&mut self, prog: &Program, m: u32, done: &mut FxSet<u32>) {
         if !done.insert(m) { return; }
         self.defs.insert(prog.mods[m as usize].def);
         let (file, items) = module_items(prog, m);
@@ -1267,8 +1267,8 @@ struct Dead<'a> {
     scanned: FxSet<(DefId, bool)>,
     propagated: bool,
     /// ADTs with an ignored derived impl (Clone, Debug): the note
-    ignored_derived: HashMap<DefId, Vec<String>>,
-    children: &'a HashMap<DefId, Vec<DefId>>,
+    ignored_derived: FxMap<DefId, Vec<String>>,
+    children: &'a FxMap<DefId, Vec<DefId>>,
     /// what exploring a definition reads of the interface, kept by a `DeadBase` (empty: none kept)
     base_edges: &'a FxMap<DefId, Edges>,
     /// the ones this run read (a `DeadBase` built from it keeps them)
@@ -1278,7 +1278,7 @@ struct Dead<'a> {
     levels: &'a Levels,
     new_levels: std::cell::RefCell<Levels>,
     /// `allow_or_lang` of the crate's items, kept by a `DeadBase` (empty: none kept)
-    allow_memo: &'a HashMap<DefId, Option<bool>>,
+    allow_memo: &'a FxMap<DefId, Option<bool>>,
 }
 
 /// What `explore` reads of the interface for one definition (no body: those are `refs`), in the
@@ -1500,7 +1500,7 @@ impl<'a> Dead<'a> {
     fn mark_with_unsolved(&mut self, unsolved: &mut Vec<DefId>) {
         self.mark_live_symbols();
         let mut solved = vec![false; unsolved.len()];
-        let mut waits: HashMap<DefId, Vec<u32>> = HashMap::new();
+        let mut waits: FxMap<DefId, Vec<u32>> = FxMap::default();
         let mut check: Vec<DefId> = Vec::new();
         for (i, &d) in unsolved.iter().enumerate() {
             let keys = self.impl_keys(d);
@@ -1626,22 +1626,22 @@ pub struct DeadBase {
     defs: Vec<DefId>,
     mods: Vec<u32>,
     imports: Vec<usize>,
-    children: HashMap<DefId, Vec<DefId>>,
+    children: FxMap<DefId, Vec<DefId>>,
     reach: Reach,
     seeds: Seeds,
-    allow: HashMap<DefId, Option<bool>>,
+    allow: FxMap<DefId, Option<bool>>,
     edges: FxMap<DefId, Edges>,
     levels: Levels,
     /// (what `holds` compares) the crate's items by file (its first version): the version seen
     /// and the items, sorted; and the program's module and import counts
-    items: HashMap<u32, (u32, Vec<DefId>)>,
+    items: FxMap<u32, (u32, Vec<DefId>)>,
     counts: (usize, usize),
     /// the interface's late lints (missing_copy_implementations, variant_size_differences,
     /// async_fn_in_trait, unnameable_types) by the file they report in: the reports and the
     /// expectations they met
-    late: HashMap<u32, LateFile>,
+    late: FxMap<u32, LateFile>,
     /// the import lint's reading of each file (lint_imports.rs `written_cached`)
-    written: HashMap<u32, crate::lint_imports::FileWritten>,
+    written: FxMap<u32, crate::lint_imports::FileWritten>,
 }
 
 type LateFile = (Vec<lint::Reported>, Vec<lint::AttrKey>);
@@ -1659,9 +1659,9 @@ struct Seeds {
 /// What a crate's late lints made for its `DeadBase`.
 enum Run {
     /// a new one (no base was given)
-    Built { seeds: Seeds, allow: HashMap<DefId, Option<bool>>, edges: FxMap<DefId, Edges>, levels: Levels, late: HashMap<u32, LateFile> },
+    Built { seeds: Seeds, allow: FxMap<DefId, Option<bool>>, edges: FxMap<DefId, Edges>, levels: Levels, late: FxMap<u32, LateFile> },
     /// the given one's late lint reports now, and what this run explored that it did not keep
-    Kept { edges: FxMap<DefId, Edges>, levels: Levels, late: HashMap<u32, LateFile> },
+    Kept { edges: FxMap<DefId, Edges>, levels: Levels, late: FxMap<u32, LateFile> },
 }
 
 fn item_kind(k: DefKind) -> bool {
@@ -1681,9 +1681,9 @@ impl DeadBase {
         v
     }
 
-    fn build(prog: &Program, c: &CrateItems<'_>, children: HashMap<DefId, Vec<DefId>>, reach: Reach, run: Run, written: HashMap<u32, crate::lint_imports::FileWritten>) -> Option<DeadBase> {
+    fn build(prog: &Program, c: &CrateItems<'_>, children: FxMap<DefId, Vec<DefId>>, reach: Reach, run: Run, written: FxMap<u32, crate::lint_imports::FileWritten>) -> Option<DeadBase> {
         let Run::Built { seeds, allow, edges, levels, late } = run else { return None };
-        let files: HashSet<u32> = c.defs.iter().filter(|&&d| prog.is_live_def(d)).map(|&d| prog.def(d).file).collect();
+        let files: FxSet<u32> = c.defs.iter().filter(|&&d| prog.is_live_def(d)).map(|&d| prog.def(d).file).collect();
         let items = files.into_iter().map(|f| (prog.first_version(f), (f, Self::items_in(prog, c.krate, f)))).collect();
         let imports = prog.imports_iter().enumerate().filter(|(_, im)| prog.mods[im.module as usize].krate == c.krate).map(|(i, _)| i).collect();
         Some(DeadBase { defs: c.defs.clone(), mods: c.mods.clone(), imports, children, reach, seeds, allow, edges, levels, items, counts: (prog.mods.len(), prog.imports.len()), late, written })
@@ -1734,7 +1734,7 @@ pub fn finish_with(prog: &Program, tcx: &Tcx, own: &[bool], root: u32, late: imp
     bases.retain(|&k, b| own.get(k as usize).copied().unwrap_or(false) && b.holds(prog, k));
     pt.mark("holds");
     let kept: Vec<bool> = (0..prog.crates.len() as u32).map(|k| bases.contains_key(&k)).collect();
-    let mut children: Vec<HashMap<DefId, Vec<DefId>>> = Vec::new();
+    let mut children: Vec<FxMap<DefId, Vec<DefId>>> = Vec::new();
     // (every checked crate kept: their items are the bases', no scan of the program's tables)
     let all_kept = (0..own.len()).all(|k| !own[k] || kept[k]);
     let mut crates = if all_kept { kept_items(prog, own, erroneous, bases, &mut children) } else { crate_items(prog, own, erroneous, Some(&mut children), &kept) };
@@ -1757,7 +1757,7 @@ pub fn finish_with(prog: &Program, tcx: &Tcx, own: &[bool], root: u32, late: imp
     let late = late();
     let ordered: Vec<(usize, Option<&Reach>)> = order.iter().copied().zip(reaches.iter().map(Option::as_ref)).collect();
     // (each crate's import lint reading, kept: its task alone takes it)
-    let written: Vec<Mutex<HashMap<u32, crate::lint_imports::FileWritten>>> = crates.iter()
+    let written: Vec<Mutex<FxMap<u32, crate::lint_imports::FileWritten>>> = crates.iter()
         .map(|c| Mutex::new(bases.get_mut(&c.krate).map(|b| std::mem::take(&mut b.written)).unwrap_or_default())).collect();
     let (shared, children_ref, written_ref) = (&*bases, &children, &written);
     let parts = crate::lint::par_each(&ordered, |&(i, reach)| {
@@ -1772,7 +1772,7 @@ pub fn finish_with(prog: &Program, tcx: &Tcx, own: &[bool], root: u32, late: imp
         (pt, (judge == Judge::Defer && !candidates.is_empty()).then_some((i, candidates)), run)
     });
     let mut deferred = Vec::new();
-    let mut written: Vec<Option<HashMap<u32, crate::lint_imports::FileWritten>>> = written.into_iter().map(|w| Some(w.into_inner().unwrap_or_else(|e| e.into_inner()))).collect();
+    let mut written: Vec<Option<FxMap<u32, crate::lint_imports::FileWritten>>> = written.into_iter().map(|w| Some(w.into_inner().unwrap_or_else(|e| e.into_inner()))).collect();
     for ((p, d, run), (at, &i)) in parts.into_iter().zip(order.iter().enumerate()) {
         pt.add(p);
         if let Some((i, candidates)) = d { deferred.push(Deferred { krate: crates[i].krate, traits: traits[i].clone(), candidates }); }
@@ -1832,7 +1832,7 @@ pub fn finish_imports(prog: &Program, tcx: &Tcx, deferred: Vec<Deferred>, errone
 /// The items of each crate `own` names, in crate order, with its imports and the ones still open
 /// (`erroneous` besides); `children`: each crate's definitions' (by its place in the list), filled
 /// when given. The `kept` crates' definitions are not gathered (a `DeadBase` has them).
-fn crate_items<'p>(prog: &'p Program, own: &[bool], erroneous: &[usize], mut children: Option<&mut Vec<HashMap<DefId, Vec<DefId>>>>, kept: &[bool]) -> Vec<CrateItems<'p>> {
+fn crate_items<'p>(prog: &'p Program, own: &[bool], erroneous: &[usize], mut children: Option<&mut Vec<FxMap<DefId, Vec<DefId>>>>, kept: &[bool]) -> Vec<CrateItems<'p>> {
     let n = prog.crates.len();
     let is_own = |k: u32| own.get(k as usize).copied().unwrap_or(false);
     let mut crates: Vec<CrateItems> = (0..n as u32).filter(|&k| is_own(k)).map(|k| {
@@ -1842,7 +1842,7 @@ fn crate_items<'p>(prog: &'p Program, own: &[bool], erroneous: &[usize], mut chi
     }).collect();
     let mut slot = vec![usize::MAX; n];
     for (i, c) in crates.iter().enumerate() { slot[c.krate as usize] = i; }
-    if let Some(ch) = children.as_deref_mut() { ch.clear(); ch.resize_with(crates.len(), HashMap::new); }
+    if let Some(ch) = children.as_deref_mut() { ch.clear(); ch.resize_with(crates.len(), FxMap::default); }
     let gather = |k: u32| is_own(k) && !kept.get(k as usize).copied().unwrap_or(false);
     if (0..n as u32).any(gather) {
         for i in 0..prog.defs.len() {
@@ -1859,7 +1859,7 @@ fn crate_items<'p>(prog: &'p Program, own: &[bool], erroneous: &[usize], mut chi
     for (m, md) in prog.mods.iter().enumerate() {
         if is_own(md.krate) && prog.is_live_mod(m as u32) { crates[slot[md.krate as usize]].mods.push(m as u32); }
     }
-    let open: HashSet<usize> = prog.open_reportable_imports(0).into_iter().chain(erroneous.iter().copied()).collect();
+    let open: FxSet<usize> = prog.open_reportable_imports(0).into_iter().chain(erroneous.iter().copied()).collect();
     for (i, im) in prog.imports_iter().enumerate() {
         let k = prog.mods[im.module as usize].krate;
         if !is_own(k) { continue; }
@@ -1873,20 +1873,20 @@ fn crate_items<'p>(prog: &'p Program, own: &[bool], erroneous: &[usize], mut chi
 /// `crate_items` of the crates `own` names, every one with a `DeadBase` in `bases`: their
 /// definitions, modules and imports are the bases' (`holds`: none was added), the open ones
 /// asked among each crate's own; `children` one (empty) map per crate.
-fn kept_items<'p>(prog: &'p Program, own: &[bool], erroneous: &[usize], bases: &HashMap<u32, DeadBase>, children: &mut Vec<HashMap<DefId, Vec<DefId>>>) -> Vec<CrateItems<'p>> {
+fn kept_items<'p>(prog: &'p Program, own: &[bool], erroneous: &[usize], bases: &HashMap<u32, DeadBase>, children: &mut Vec<FxMap<DefId, Vec<DefId>>>) -> Vec<CrateItems<'p>> {
     let n = prog.crates.len();
     let mut crates = Vec::new();
     for k in (0..n as u32).filter(|&k| own.get(k as usize).copied().unwrap_or(false)) {
         let Some(b) = bases.get(&k) else { continue };
         let mut mine = vec![false; n];
         mine[k as usize] = true;
-        let open: HashSet<usize> = prog.open_reportable_among(&b.imports).into_iter().chain(erroneous.iter().copied()).collect();
+        let open: FxSet<usize> = prog.open_reportable_among(&b.imports).into_iter().chain(erroneous.iter().copied()).collect();
         let imports = b.imports.iter().map(|&i| &prog.imports[i]).collect();
         let unresolved = b.imports.iter().filter(|i| open.contains(i)).map(|&i| &prog.imports[i]).collect();
         crates.push(CrateItems { krate: k, own: mine, defs: b.defs.clone(), mods: b.mods.clone(), imports, unresolved, split: 1 });
     }
     children.clear();
-    children.resize_with(crates.len(), HashMap::new);
+    children.resize_with(crates.len(), FxMap::default);
     crates
 }
 
@@ -1898,7 +1898,7 @@ struct CrateCx<'a> {
     c: &'a CrateItems<'a>,
     root: u32,
     refs: Refs<'a>,
-    children: &'a HashMap<DefId, Vec<DefId>>,
+    children: &'a FxMap<DefId, Vec<DefId>>,
     /// `finish`'s `layout_of` memo, shared by the three ADT layout lints to reuse layouts.
     lay: &'a crate::layout::Layouts,
     /// `is_copy_raw` answers by crate, param env and erased type; non-body analysis mode is fixed.
@@ -1908,7 +1908,7 @@ struct CrateCx<'a> {
 /// One checked crate's dead code and reachability lints (`late`), and its unused imports as
 /// `judge` says: the candidates judged, and what the late lints made for its `DeadBase` (`base`:
 /// the one they run from).
-fn finish_crate<'w>(cx: &CrateCx<'w>, reach: &Reach, traits: &HashSet<DefId>, late: bool, judge: Judge, base: Option<&DeadBase>, kept: Option<&'w mut HashMap<u32, crate::lint_imports::FileWritten>>, pt: &mut PartTimes) -> (Vec<String>, Option<Run>) {
+fn finish_crate<'w>(cx: &CrateCx<'w>, reach: &Reach, traits: &HashSet<DefId>, late: bool, judge: Judge, base: Option<&DeadBase>, kept: Option<&'w mut FxMap<u32, crate::lint_imports::FileWritten>>, pt: &mut PartTimes) -> (Vec<String>, Option<Run>) {
     let CrateCx { prog, tcx, c, .. } = *cx;
     // what the import lint reads of the text alone (the scopes and the names written in them) on
     // the pool beside the late lints (`kept`: its files' parts kept there); its judgement, which
@@ -1928,12 +1928,12 @@ fn finish_crate<'w>(cx: &CrateCx<'w>, reach: &Reach, traits: &HashSet<DefId>, la
 }
 
 /// The dead code worklist's seeds of a crate, and the `allow_or_lang` of its items.
-fn seeds(s: &Dead<'_>, cx: &CrateCx<'_>, reach: &Reach) -> (Seeds, HashMap<DefId, Option<bool>>) {
+fn seeds(s: &Dead<'_>, cx: &CrateCx<'_>, reach: &Reach) -> (Seeds, FxMap<DefId, Option<bool>>) {
     let CrateCx { prog, c, root, .. } = *cx;
     let mut worklist: Vec<Work> = Vec::new();
     let mut deferred: Vec<Work> = Vec::new();
     let mut unsolved: Vec<DefId> = Vec::new();
-    let mut allows: HashMap<DefId, Option<bool>> = HashMap::new();
+    let mut allows: FxMap<DefId, Option<bool>> = FxMap::default();
     // rustc_passes dead.rs create_and_seed_worklist: a binary's `main` is live. Cargo checks each
     // target as a crate of its own, so every binary of the check seeds its entry: a package's
     // `src/bin/*.rs` and `[[bin]]` targets beside the one the check is rooted at. A binary built
@@ -1956,7 +1956,7 @@ fn seeds(s: &Dead<'_>, cx: &CrateCx<'_>, reach: &Reach) -> (Seeds, HashMap<DefId
         let m = ast.row(*m);
         if m.args == NO_MAC_ARGS { continue; }
         let Some(spec) = ast.mac_arg(m.args).asm.get() else { continue };
-        let mut w = TypeWalker { prog, file, ast, module, params: HashSet::new(), self_def: None, out: Vec::new() };
+        let mut w = TypeWalker { prog, file, ast, module, params: FxSet::default(), self_def: None, out: Vec::new() };
         for op in ast.list(spec.ops) {
             if let Some(x) = op.input.get() { w.const_expr(x); }
         }
@@ -2025,11 +2025,11 @@ fn seeds(s: &Dead<'_>, cx: &CrateCx<'_>, reach: &Reach) -> (Seeds, HashMap<DefId
 fn late_lints(cx: &CrateCx<'_>, reach: &Reach, base: Option<&DeadBase>, keep: bool, pt: &mut PartTimes) -> Run {
     let CrateCx { prog, tcx, c, refs, children, .. } = *cx;
     let own = &c.own[..];
-    let (no_edges, no_allow, no_levels) = (FxMap::default(), HashMap::new(), Levels::default());
-    let mut s = Dead { prog, tcx, own, refs, live: FxSet::default(), live_log: Vec::new(), live_fields: FxSet::default(), worklist: Vec::new(), scanned: FxSet::default(), propagated: false, ignored_derived: HashMap::new(), children,
+    let (no_edges, no_allow, no_levels) = (FxMap::default(), FxMap::default(), Levels::default());
+    let mut s = Dead { prog, tcx, own, refs, live: FxSet::default(), live_log: Vec::new(), live_fields: FxSet::default(), worklist: Vec::new(), scanned: FxSet::default(), propagated: false, ignored_derived: FxMap::default(), children,
         base_edges: base.map_or(&no_edges, |b| &b.edges), fresh_edges: FxMap::default(), levels: base.map_or(&no_levels, |b| &b.levels), new_levels: Default::default(), allow_memo: base.map_or(&no_allow, |b| &b.allow) };
     let (seeds, allow) = match base {
-        Some(b) => (b.seeds.clone(), HashMap::new()),
+        Some(b) => (b.seeds.clone(), FxMap::default()),
         None => seeds(&s, cx, reach),
     };
     pt.mark("seeds");
@@ -2052,7 +2052,7 @@ fn late_lints(cx: &CrateCx<'_>, reach: &Reach, base: Option<&DeadBase>, keep: bo
         crate::lint_late::variant_size_differences(prog, tcx, &c.defs, lay);
         crate::lint_late::async_fn_in_trait(prog, &c.defs, reach);
         unnameable_types(prog, own, reach, None);
-        HashMap::new()
+        FxMap::default()
     };
     pt.mark("interface late lints");
     let edges = std::mem::take(&mut s.fresh_edges);
@@ -2068,7 +2068,7 @@ fn late_lints(cx: &CrateCx<'_>, reach: &Reach, base: Option<&DeadBase>, keep: bo
 /// `base`: only the files it keeps none of (the versions a body edit made) or whose kept met
 /// expectations are keyed in a replaced file version run, unless one of their reports is in
 /// another file.
-fn late_interface_lints(cx: &CrateCx<'_>, reach: &Reach, base: Option<&DeadBase>) -> HashMap<u32, LateFile> {
+fn late_interface_lints(cx: &CrateCx<'_>, reach: &Reach, base: Option<&DeadBase>) -> FxMap<u32, LateFile> {
     let CrateCx { prog, tcx, c, lay, copy_memo, .. } = *cx;
     let run = |defs: &[DefId], files: Option<&HashSet<u32>>| lint::capture_scoped(|| {
         crate::lint_late::missing_copy_implementations(prog, tcx, defs, reach, lay, copy_memo);
@@ -2076,13 +2076,13 @@ fn late_interface_lints(cx: &CrateCx<'_>, reach: &Reach, base: Option<&DeadBase>
         crate::lint_late::async_fn_in_trait(prog, defs, reach);
         unnameable_types(prog, &c.own, reach, files);
     });
-    let current: HashSet<u32> = c.defs.iter().filter(|&&d| prog.is_live_def(d)).map(|&d| prog.def(d).file).collect();
-    let keep = |by: &mut HashMap<u32, LateFile>, files: &HashSet<u32>, reported: Vec<lint::Reported>, fulfilled: Vec<(lint::AttrKey, u32)>| {
+    let current: FxSet<u32> = c.defs.iter().filter(|&&d| prog.is_live_def(d)).map(|&d| prog.def(d).file).collect();
+    let keep = |by: &mut FxMap<u32, LateFile>, files: &FxSet<u32>, reported: Vec<lint::Reported>, fulfilled: Vec<(lint::AttrKey, u32)>| {
         for &f in files { by.entry(f).or_default(); }
         for r in reported { by.entry(r.at.0).or_default().0.push(r); }
         for (k, f) in fulfilled { by.entry(f).or_default().1.push(k); }
     };
-    let mut by: HashMap<u32, LateFile> = HashMap::new();
+    let mut by: FxMap<u32, LateFile> = FxMap::default();
     let mut done = false;
     if let Some(b) = base {
         // (a kept file whose met expectation is keyed in a file version an edit replaced, an
@@ -2094,7 +2094,8 @@ fn late_interface_lints(cx: &CrateCx<'_>, reach: &Reach, base: Option<&DeadBase>
         let ((), reported, fulfilled) = run(&defs, Some(&files));
         if reported.iter().all(|r| files.contains(&r.at.0)) && fulfilled.iter().all(|(_, f)| files.contains(f)) {
             for (&f, l) in &b.late { if current.contains(&f) { by.insert(f, l.clone()); } }
-            keep(&mut by, &files, reported, fulfilled);
+            let fx_files: FxSet<u32> = files.iter().copied().collect();
+            keep(&mut by, &fx_files, reported, fulfilled);
             done = true;
         }
     }

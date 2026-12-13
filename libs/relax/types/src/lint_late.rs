@@ -3,7 +3,6 @@
 //! `path_statements`, `trivial_casts`, ...). Check-only.
 
 use crate::ast::*;
-use crate::ast_visit::{self, Visitor};
 use crate::lang_items::LangItem;
 use crate::lint::{self, Lint};
 use crate::pattern_analysis::{self, Cx as PCx};
@@ -42,36 +41,109 @@ pub const DANGEROUS_IMPLICIT_AUTOREFS: Lint = lint::lint("dangerous_implicit_aut
 pub fn check_body(prog: &Program, tcx: &Tcx, body: &Body) {
     if !lint::enabled() { return; }
     let d = prog.def(body.def);
-    let pf = &prog.files[body.file as usize];
-    let ast = &pf.ast;
-    let mut w = Late { prog, tcx, body, ast, stack: Vec::new(), pcx: pattern_analysis::body_cx(prog, tcx, body), arm_body: None, raw_operand: None };
+    let ast = &prog.files[body.file as usize].ast;
+    let pcx = pattern_analysis::body_cx(prog, tcx, body);
     match ast.item(d.item).kind {
         ItemKind::Fn(s, _, _) => {
             let Ok(Some(block)) = prog.fn_body(body.file, d.item) else { return };
-            let params: Vec<PatId> = ast.list(ast.fn_sig(s).params).iter().map(|p| p.pat).collect();
-            w.block(block);
-            known_panics(prog, tcx, body, Some(block), None, &params);
-            crate::lint_late2::check_body(prog, tcx, body, Some(block), None);
-            crate::lint_recursion::check(prog, tcx, body, block);
+            check_body_in(prog, tcx, body, &pcx, ast.list(ast.fn_sig(s).params), Some(block), None, false);
         }
         ItemKind::Const(..) | ItemKind::Static(..) => {
             let Ok(Some(e)) = prog.const_body(body.file, d.item) else { return };
-            w.expr(e);
-            known_panics(prog, tcx, body, None, Some(e), &[]);
-            crate::lint_late2::check_body(prog, tcx, body, None, Some(e));
+            check_body_in(prog, tcx, body, &pcx, &[], None, Some(e), false);
         }
         _ => {}
     }
 }
 
-struct Late<'a> {
+/// Fused body passes (`lint_late`, `lint_late2`, optional `nonstandard_style` patterns,
+/// `known_panics`, and `lint_recursion`) sharing one pre-pass, one main AST walk, and one `PCx`.
+pub(crate) fn check_body_in(
+    prog: &Program,
+    tcx: &Tcx,
+    body: &Body,
+    pcx: &PCx<'_>,
+    params: &[Param],
+    block: Option<BlockId>,
+    expr: Option<ExprId>,
+    check_style: bool,
+) {
+    let d = prog.def(body.def);
+    let run_kp = matches!(d.kind, DefKind::Fn | DefKind::AssocFn | DefKind::AssocConst);
+    let locals = crate::lint_late2::check_body_fused(prog, tcx, body, pcx, params, block, expr, run_kp, check_style);
+    if run_kp {
+        known_panics_with_locals(prog, tcx, body, block, expr, &locals);
+    }
+    if let Some(block) = block {
+        crate::lint_recursion::check(prog, tcx, body, block);
+    }
+}
+
+/// Mutable state carried across the fused late body walk for `lint_late`.
+#[derive(Default)]
+pub(crate) struct LateState {
+    /// the body of the match arm being visited (`is_single_call_in_arm`)
+    pub(crate) arm_body: Option<ExprId>,
+    /// the operand of the enclosing `&raw` borrow, when it is one (`&raw *NULL` is fine)
+    raw_operand: Option<ExprId>,
+}
+
+impl LateState {
+    pub(crate) fn check_expr(&mut self, prog: &Program, tcx: &Tcx, body: &Body, ast: &Ast, pcx: &PCx<'_>, stack: &[Attr], e: ExprId) {
+        let mut w = Late { prog, tcx, body, ast, stack, pcx, arm_body: self.arm_body, raw_operand: self.raw_operand };
+        w.check_expr(e);
+        self.raw_operand = w.raw_operand;
+    }
+
+    pub(crate) fn check_pat(&self, prog: &Program, tcx: &Tcx, body: &Body, ast: &Ast, pcx: &PCx<'_>, stack: &[Attr], p: PatId) {
+        let w = Late { prog, tcx, body, ast, stack, pcx, arm_body: self.arm_body, raw_operand: self.raw_operand };
+        w.check_pat(p);
+    }
+
+    pub(crate) fn check_stmt(&self, prog: &Program, tcx: &Tcx, body: &Body, ast: &Ast, pcx: &PCx<'_>, stack: &mut Vec<Attr>, s: &Stmt) {
+        match *s {
+            Stmt::Expr(true, e) => {
+                let attrs = ast.stmt_attrs(e);
+                crate::ast_visit::push_attrs(stack, ast, attrs);
+                let w = Late { prog, tcx, body, ast, stack, pcx, arm_body: self.arm_body, raw_operand: self.raw_operand };
+                w.check_map_unit_fn(e);
+                w.check_path_statement(e);
+                w.check_unused_results(ast.expr(e).lo, e);
+                crate::ast_visit::pop_attrs(stack, ast, attrs);
+            }
+            Stmt::Let(r) => {
+                let l = *ast.row(r);
+                crate::ast_visit::push_attrs(stack, ast, l.attrs());
+                if let Some(x) = l.init.get() {
+                    let w = Late { prog, tcx, body, ast, stack, pcx, arm_body: self.arm_body, raw_operand: self.raw_operand };
+                    w.check_non_binding(Some(l.pat), Some(x), ast.expr(x).lo);
+                }
+                crate::ast_visit::pop_attrs(stack, ast, l.attrs());
+            }
+            Stmt::Attrs(r) => {
+                let a = *ast.row(r);
+                if a.semi() {
+                    crate::ast_visit::push_attrs(stack, ast, a.attrs());
+                    let w = Late { prog, tcx, body, ast, stack, pcx, arm_body: self.arm_body, raw_operand: self.raw_operand };
+                    w.check_map_unit_fn(a.expr);
+                    w.check_path_statement(a.expr);
+                    w.check_unused_results(ast.expr(a.expr).lo, a.expr);
+                    crate::ast_visit::pop_attrs(stack, ast, a.attrs());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct Late<'a, 's> {
     prog: &'a Program,
     tcx: &'a Tcx,
     body: &'a Body,
     ast: &'a Ast,
     /// the attributes of the enclosing statements, arms, ..., outermost first
-    stack: Vec<Attr>,
-    pcx: PCx<'a>,
+    stack: &'s [Attr],
+    pcx: &'s PCx<'a>,
     /// the body of the match arm being visited (`is_single_call_in_arm`)
     arm_body: Option<ExprId>,
     /// the operand of the enclosing `&raw` borrow, when it is one (`&raw *NULL` is fine)
@@ -111,17 +183,17 @@ impl IsTyMustUse {
     }
 }
 
-impl<'a> Late<'a> {
+impl<'a, 's> Late<'a, 's> {
     fn kind(&self, t: TyId) -> TyKind { *self.tcx.tys.kind(t) }
 
     fn emit(&self, lint: &Lint, pos: u32, msg: &str) {
         if lint::external(self.prog, self.body.file, pos) { return; }
-        lint::emit_in(self.prog, self.body.def, &self.stack, lint, self.body.file, pos, msg);
+        lint::emit_in(self.prog, self.body.def, self.stack, lint, self.body.file, pos, msg);
     }
 
     /// Lints declared `report_in_external_macro`.
     fn emit_ext(&self, lint: &Lint, pos: u32, msg: &str) {
-        lint::emit_in(self.prog, self.body.def, &self.stack, lint, self.body.file, pos, msg);
+        lint::emit_in(self.prog, self.body.def, self.stack, lint, self.body.file, pos, msg);
     }
 
     fn expr_ty(&self, e: ExprId) -> Option<TyId> {
@@ -379,7 +451,7 @@ impl<'a> Late<'a> {
 
 // ---------------------------------------------------------------- expression passes
 
-impl<'a> Late<'a> {
+impl<'a, 's> Late<'a, 's> {
     fn diag_item(&self, d: DefId) -> Option<String> { lint::diagnostic_item(self.prog, d) }
 
     /// The definition a path expression resolves to.
@@ -861,17 +933,8 @@ fn unparen(ast: &Ast, mut e: ExprId) -> ExprId {
     e
 }
 
-impl<'a> Visitor<'a> for Late<'a> {
-    fn ast(&self) -> &'a Ast { self.ast }
-    fn enter_attrs(&mut self, attrs: List<Attr>) { crate::ast_visit::push_attrs(&mut self.stack, self.ast, attrs); }
-    fn leave_attrs(&mut self, attrs: List<Attr>) { crate::ast_visit::pop_attrs(&mut self.stack, self.ast, attrs); }
-
-    fn expr(&mut self, e: ExprId) {
-        self.check_expr(e);
-        ast_visit::walk_expr(self, e);
-    }
-
-    fn pat(&mut self, p: PatId) {
+impl<'a, 's> Late<'a, 's> {
+    fn check_pat(&self, p: PatId) {
         let path = match *self.ast.pat(p) {
             Pat::TupleStruct(r) => Some(self.ast.row(r).path),
             Pat::Struct(r) => Some(self.ast.row(r).path),
@@ -912,44 +975,6 @@ impl<'a> Visitor<'a> for Late<'a> {
                 }
             }
         }
-        ast_visit::walk_pat(self, p);
-    }
-
-    fn arm(&mut self, a: &Arm) {
-        let saved = self.arm_body.replace(a.body);
-        ast_visit::walk_arm(self, a);
-        self.arm_body = saved;
-    }
-
-    fn stmt(&mut self, s: &Stmt, _b: BlockId) {
-        match *s {
-            Stmt::Expr(true, e) => {
-                let attrs = self.ast.stmt_attrs(e);
-                self.enter_attrs(attrs);
-                self.check_map_unit_fn(e);
-                self.check_path_statement(e);
-                self.check_unused_results(self.ast.expr(e).lo, e);
-                self.leave_attrs(attrs);
-            }
-            Stmt::Let(r) => {
-                let l = *self.ast.row(r);
-                self.enter_attrs(l.attrs());
-                if let Some(x) = l.init.get() { self.check_non_binding(Some(l.pat), Some(x), self.ast.expr(x).lo); }
-                self.leave_attrs(l.attrs());
-            }
-            Stmt::Attrs(r) => {
-                let a = *self.ast.row(r);
-                if a.semi() {
-                    self.enter_attrs(a.attrs());
-                    self.check_map_unit_fn(a.expr);
-                    self.check_path_statement(a.expr);
-                    self.check_unused_results(self.ast.expr(a.expr).lo, a.expr);
-                    self.leave_attrs(a.attrs());
-                }
-            }
-            _ => {}
-        }
-        ast_visit::walk_stmt(self, s);
     }
 }
 
@@ -977,113 +1002,14 @@ enum V {
     Agg(u32),
 }
 
-#[derive(Clone, Copy, Default)]
-struct LocalInfo {
-    assigns: u32,
-    borrowed: bool,
-}
-
-/// rustc `CanConstProp`: how often each local is assigned and whether its address is taken.
-struct Scan<'a> {
-    body: &'a Body,
-    ast: &'a Ast,
-    info: Vec<LocalInfo>,
-    in_closure: u32,
-}
-
-impl<'a> Scan<'a> {
-    fn root_local(&self, e: ExprId) -> Option<u32> {
-        let mut e = e;
-        loop {
-            match self.ast.expr(e).kind() {
-                ExprKind::Paren(x) | ExprKind::Field(x, _) | ExprKind::TupleField(x, _) | ExprKind::Index(x, _) => e = x,
-                ExprKind::Path(_) => return match self.body.res.get(&e.0) { Some(Res::Local(l)) => Some(*l), _ => None },
-                _ => return None,
-            }
-        }
-    }
-    fn borrow(&mut self, e: ExprId) {
-        if let Some(l) = self.root_local(e) { if let Some(i) = self.info.get_mut(l as usize) { i.borrowed = true; } }
-    }
-    fn assign(&mut self, e: ExprId) {
-        if let Some(l) = self.root_local(e) { if let Some(i) = self.info.get_mut(l as usize) { i.assigns += 1; } }
-    }
-    fn pat_by_ref(&self, p: PatId) -> bool {
-        struct R<'b> { ast: &'b Ast, body: &'b Body, found: bool }
-        impl<'b> Visitor<'b> for R<'b> {
-            fn ast(&self) -> &'b Ast { self.ast }
-            fn pat(&mut self, p: PatId) {
-                if let Pat::Ident { by_ref, .. } = *self.ast.pat(p) {
-                    if by_ref || self.body.pat_bind_ref.get(&p.0).is_some() { self.found = true; }
-                }
-                ast_visit::walk_pat(self, p);
-            }
-        }
-        let mut r = R { ast: self.ast, body: self.body, found: false };
-        r.pat(p);
-        r.found
-    }
-}
-
-impl<'a> Visitor<'a> for Scan<'a> {
-    fn ast(&self) -> &'a Ast { self.ast }
-    fn pat(&mut self, p: PatId) {
-        if let Pat::Ident { .. } = *self.ast.pat(p) {
-            if let Some(&l) = self.body.pat_local.get(&p.0) {
-                if let Some(i) = self.info.get_mut(l as usize) { i.assigns += 1; }
-            }
-        }
-        ast_visit::walk_pat(self, p);
-    }
-    fn stmt(&mut self, s: &Stmt, b: BlockId) {
-        if let Stmt::Let(r) = *s {
-            let l = *self.ast.row(r);
-            if let Some(x) = l.init.get() { if self.pat_by_ref(l.pat) { self.borrow(x); } }
-        }
-        let _ = b;
-        ast_visit::walk_stmt(self, s);
-    }
-    fn expr(&mut self, e: ExprId) {
-        match self.ast.expr(e).kind() {
-            ExprKind::AddrOf(_, _, x) => self.borrow(x),
-            ExprKind::Assign(l, _) | ExprKind::AssignOp(_, l, _) => self.assign(l),
-            ExprKind::MethodCall(recv, _) => {
-                if self.body.methods.get(&e.0).is_some_and(|m| m.autoref != 0) { self.borrow(recv); }
-            }
-            ExprKind::Mac(m) => {
-                let m = *self.ast.row(m);
-                if m.args != NO_MAC_ARGS {
-                    let args = *self.ast.mac_arg(m.args);
-                    for &x in self.ast.list(args.exprs) { self.borrow(x); }
-                }
-            }
-            ExprKind::Match(x, arms) => {
-                if self.ast.list(arms).iter().any(|a| self.pat_by_ref(a.pat)) { self.borrow(x); }
-            }
-            ExprKind::Let(p, x) => { if self.pat_by_ref(p) { self.borrow(x); } }
-            ExprKind::Path(_) => {
-                if self.in_closure > 0 { self.borrow(e); }
-            }
-            ExprKind::Closure(_) => {
-                self.in_closure += 1;
-                ast_visit::walk_expr(self, e);
-                self.in_closure -= 1;
-                return;
-            }
-            _ => {}
-        }
-        ast_visit::walk_expr(self, e);
-    }
-}
-
 struct Kp<'a> {
     prog: &'a Program,
     tcx: &'a Tcx,
     body: &'a Body,
     ast: &'a Ast,
     stack: Vec<Attr>,
-    info: Vec<LocalInfo>,
-    env: std::collections::HashMap<u32, V>,
+    info: &'a [crate::lint_late2::LocalPre],
+    env: crate::fxhash::HashMap<u32, V>,
     aggs: Vec<Vec<V>>,
     /// the code being visited is unreachable (after a diverging expression)
     dead: bool,
@@ -1665,19 +1591,10 @@ impl<'a> Kp<'a> {
     }
 }
 
-/// Runs the known-panics lint over a function or associated constant body.
-fn known_panics(prog: &Program, tcx: &Tcx, body: &Body, block: Option<BlockId>, expr: Option<ExprId>, params: &[PatId]) {
-    let d = prog.def(body.def);
-    // only functions, methods, closures and associated constants (a `const` item or a static is
-    // evaluated by the interpreter anyway)
-    if !matches!(d.kind, DefKind::Fn | DefKind::AssocFn | DefKind::AssocConst) { return; }
+/// Runs the known-panics lint over a function or associated constant body using pre-scanned locals.
+fn known_panics_with_locals(prog: &Program, tcx: &Tcx, body: &Body, block: Option<BlockId>, expr: Option<ExprId>, info: &[crate::lint_late2::LocalPre]) {
     let ast = &prog.files[body.file as usize].ast;
-    let mut sc = Scan { body, ast, info: vec![LocalInfo::default(); body.locals.len()], in_closure: 0 };
-    for &p in params { sc.pat(p); }
-    if let Some(b) = block { sc.block(b); }
-    if let Some(e) = expr { sc.expr(e); }
-    // arguments are assigned on entry
-    let mut kp = Kp { prog, tcx, body, ast, stack: Vec::new(), info: sc.info, env: Default::default(), aggs: Vec::new(), dead: false };
+    let mut kp = Kp { prog, tcx, body, ast, stack: Vec::new(), info, env: Default::default(), aggs: Vec::new(), dead: false };
     if let Some(b) = block { kp.block(b); }
     if let Some(e) = expr { kp.eval(e); }
 }
@@ -1694,16 +1611,16 @@ pub(crate) type ItemPass<'a> = (&'static str, Box<dyn Fn() + Sync + 'a>);
 /// (lint_pass.rs runs them side by side).
 /// The item passes over what the files `files` hold (None: every file of the crates `own` marks):
 /// each reports at the item it looks at, in that item's file.
-pub(crate) fn item_passes_in<'a>(prog: &'a Program, tcx: &'a Tcx, own: &'a [bool], files: Option<&'a std::collections::HashSet<u32>>) -> Vec<ItemPass<'a>> {
+pub(crate) fn item_passes_in<'a>(prog: &'a Program, tcx: &'a Tcx, own: &'a [bool], defs: &'a [DefId], files: Option<&'a std::collections::HashSet<u32>>) -> Vec<ItemPass<'a>> {
     vec![
         ("lint_late text_direction", Box::new(move || text_direction(prog, own, files))),
-        ("lint_late improper_ctypes", Box::new(move || improper_ctypes(prog, tcx, own, files))),
+        ("lint_late improper_ctypes", Box::new(move || improper_ctypes_defs(prog, tcx, own, defs, files))),
         ("lint_late lint_nonlocal", Box::new(move || crate::lint_nonlocal::check_in(prog, tcx, own, files))),
-        ("lint_late lint_late2::check_items", Box::new(move || crate::lint_late2::check_items(prog, own, files))),
-        ("lint_late check_eq_impls", Box::new(move || crate::lint_late2::check_eq_impls(prog, tcx, own, files))),
+        ("lint_late lint_late2::check_items", Box::new(move || crate::lint_late2::check_items_defs(prog, defs, files))),
+        ("lint_late check_eq_impls", Box::new(move || crate::lint_late2::check_eq_impls_defs(prog, tcx, defs, files))),
         ("lint_late check_use_deprecations", Box::new(move || crate::lint_late2::check_use_deprecations(prog, tcx, own, files))),
-        ("lint_late check_signature_deprecations", Box::new(move || crate::lint_late2::check_signature_deprecations(prog, tcx, own, files))),
-        ("lint_late check_refining_impls", Box::new(move || crate::lint_late2::check_refining_impls(prog, tcx, own, files))),
+        ("lint_late check_signature_deprecations", Box::new(move || crate::lint_late2::check_signature_deprecations_defs(prog, tcx, defs, files))),
+        ("lint_late check_refining_impls", Box::new(move || crate::lint_late2::check_refining_impls_defs(prog, tcx, defs, files))),
     ]
 }
 
@@ -1717,7 +1634,7 @@ fn is_text_flow_control(c: char) -> bool {
 /// direction of text. Reported while lexing, at the crate root's lint level.
 fn text_direction(prog: &Program, own: &[bool], files: Option<&std::collections::HashSet<u32>>) {
     use crate::lexer::{LexOptions, T};
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = crate::fxhash::HashSet::default();
     for (mi, m) in prog.mods.iter().enumerate() {
         if !prog.is_live_mod(mi as u32) { continue; }
         if !own.get(m.krate as usize).copied().unwrap_or(false) { continue; }
@@ -1828,7 +1745,7 @@ struct Ffic<'a> {
     tcx: &'a Tcx,
     env: crate::tcx::TypingEnv,
     krate: u32,
-    cache: std::collections::HashSet<TyId>,
+    cache: crate::fxhash::HashSet<TyId>,
     base_ty: TyId,
     base_mode: CItemKind,
     /// the environment of the ADT whose fields are being judged
@@ -2342,10 +2259,10 @@ impl<'a> Improper<'a> {
 }
 
 /// The improper_ctypes passes over the definitions of the checked crates.
-fn improper_ctypes(prog: &Program, tcx: &Tcx, own: &[bool], files: Option<&std::collections::HashSet<u32>>) {
+fn improper_ctypes_defs(prog: &Program, tcx: &Tcx, own: &[bool], all_defs: &[DefId], files: Option<&std::collections::HashSet<u32>>) {
     let ip = Improper { prog, tcx };
     // the ABI of each foreign block's items
-    let mut foreign_abi: std::collections::HashMap<(u32, u32), Option<crate::ast::Ident>> = std::collections::HashMap::new();
+    let mut foreign_abi: crate::fxhash::HashMap<(u32, u32), Option<crate::ast::Ident>> = Default::default();
     for (fi, pf) in prog.files.iter().enumerate() {
         if !prog.is_current_version(fi as u32) || !lint::in_files(files, fi as u32) || !prog.file_crate.get(fi).is_some_and(|&k| own.get(k as usize).copied().unwrap_or(false)) { continue; }
         for (ii, it) in pf.ast.items.iter().enumerate() {
@@ -2357,12 +2274,12 @@ fn improper_ctypes(prog: &Program, tcx: &Tcx, own: &[bool], files: Option<&std::
         }
     }
     // (each definition on its own: their lints are their own, and the check's sort orders them)
-    let defs: Vec<DefId> = (0..prog.defs.len() as u32).map(DefId).filter(|&d| own.get(prog.def(d).krate as usize).copied().unwrap_or(false) && lint::in_files(files, prog.def(d).file) && prog.is_live_def(d) && !lint::generated(prog, d)).collect();
+    let defs: Vec<DefId> = all_defs.iter().copied().filter(|&d| lint::in_files(files, prog.def(d).file) && !lint::generated(prog, d)).collect();
     lint::par_each(&defs, |&d| improper_ctypes_def(&ip, &foreign_abi, d));
 }
 
 /// The improper_ctypes passes over one definition (`foreign_abi`: the ABI of each foreign block's items).
-fn improper_ctypes_def(ip: &Improper, foreign_abi: &std::collections::HashMap<(u32, u32), Option<crate::ast::Ident>>, d: DefId) {
+fn improper_ctypes_def(ip: &Improper, foreign_abi: &crate::fxhash::HashMap<(u32, u32), Option<crate::ast::Ident>>, d: DefId) {
     let (prog, tcx) = (ip.prog, ip.tcx);
     let def = *prog.def(d);
     let file = &prog.files[def.file as usize];
