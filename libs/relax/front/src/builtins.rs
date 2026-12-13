@@ -41,6 +41,7 @@ pub struct FileCtx {
     pub line_origins: crate::parser::LineOrigins,
     lines: std::cell::OnceCell<Vec<u32>>,
     continuations: std::cell::OnceCell<Vec<u32>>,
+    cfg_hash: std::cell::OnceCell<u128>,
 }
 
 // Process-wide, by the file's directory: files parse on many worker threads, and the walk up
@@ -193,7 +194,19 @@ impl FileCtx {
             line_origins: Default::default(),
             lines: std::cell::OnceCell::new(),
             continuations: std::cell::OnceCell::new(),
+            cfg_hash: std::cell::OnceCell::new(),
         }
+    }
+
+    pub(crate) fn cfg_hash(&self) -> u128 {
+        *self.cfg_hash.get_or_init(|| {
+            let mut h = crate::sip::Sip128::new();
+            h.u32(self.cfg.set.len() as u32);
+            for s in &self.cfg.set {
+                h.str(s);
+            }
+            h.finish128()
+        })
     }
 
     fn continuations(&self, src: &[u8]) -> &Vec<u32> {
@@ -2197,39 +2210,32 @@ fn derive_items_inner(p: &crate::parser::Parser, attrs: &[crate::ast::Attr], lo:
 /// arguments it takes; others run the macro, which reports them) is added to `hints` by its
 /// index. The caller keeps them on the item (item_hints::mark) when no macro replaces it.
 pub fn attr_macro_at(p: &crate::parser::Parser, attrs: &[crate::ast::Attr], hints: &mut Vec<(usize, crate::hints::RelaxHints)>) -> Option<(usize, crate::macro_reg::Entry)> {
+    if attrs.is_empty() || crate::macro_reg::in_world() || !crate::macro_reg::any_kind(crate::macro_reg::Kind::Attr) {
+        return None;
+    }
     let buf = Buf { src: p.src, ext: p.ext.view() };
     let toks = &p.toks;
-    let text = |i: usize| std::str::from_utf8(buf.get(toks.at(i).lo, toks.at(i).hi)).unwrap_or("").trim_start_matches("r#").to_string();
-    let mut derives: Vec<String> = Vec::new();
-    let mut cand = None;
+    let tok_str = |i: usize| -> &str {
+        std::str::from_utf8(buf.get(toks.at(i).lo, toks.at(i).hi)).unwrap_or("").trim_start_matches("r#")
+    };
+    let mut cand: Option<(usize, &str, crate::macro_reg::Entry)> = None;
     for (k, a) in attrs.iter().enumerate() {
         let (lo, hi) = (a.toks.lo as usize, a.toks.hi as usize);
         if hi <= lo || hi > toks.len() {
             continue;
         }
-        let first = text(lo);
-        if first == "derive" {
-            for i in lo + 1..hi {
-                if toks.at(i).kind == T::Ident {
-                    derives.push(text(i));
-                }
-            }
+        if tok_str(lo) == "derive" {
             continue;
         }
-        if cand.is_some() {
-            continue;
-        }
-        // the path: idents joined by `::`
+        // Scan the path (`idents` joined by `::`) without allocating unless multi-segment.
         let mut i = lo;
-        let mut last = String::new();
-        let mut path = Vec::new();
+        let mut last = "";
         while i < hi {
             match toks.at(i).kind {
                 T::Ident | T::RawIdent | T::KwCrate | T::KwSelfValue | T::KwSuper => {
-                    last = text(i);
-                    path.push(last.clone());
+                    last = tok_str(i);
                 }
-                T::PathSep => { if i == lo { path.push(String::new()); } }
+                T::PathSep => {}
                 _ => break,
             }
             i += 1;
@@ -2237,35 +2243,60 @@ pub fn attr_macro_at(p: &crate::parser::Parser, attrs: &[crate::ast::Attr], hint
         // `#[relax(O2)]` / `#[relax(O3)]` / `#[relax(O3, always)]` (relax-attr): read by Relax
         // itself from the item's attributes (relax_level), never expanded; other arguments run
         // the macro, whose compile_error! reports them
-        if last == "relax" && (relax_level_toks(&text, toks, i, hi).is_some() || relax_keep_toks(&text, toks, i, hi)) {
-            continue;
+        if last == "relax" {
+            let text = |idx: usize| tok_str(idx).to_string();
+            if relax_level_toks(&text, toks, i, hi).is_some() || relax_keep_toks(&text, toks, i, hi) {
+                continue;
+            }
         }
         let entry = if i != lo + 1 {
             // Qualified attributes resolve in their actual module. In particular, the
             // builtin emitted by a test proc macro must not call that macro again.
-            p.macros.as_ref().and_then(|scope| scope.attr_path(&p.krate, &p.cur_module(), &path, &mut Default::default()))
-        } else if crate::builtin_attrs::is_builtin_attr(&last) {
+            let mut path = Vec::with_capacity(i - lo);
+            for j in lo..i {
+                match toks.at(j).kind {
+                    T::Ident | T::RawIdent | T::KwCrate | T::KwSelfValue | T::KwSuper => {
+                        path.push(tok_str(j).to_string());
+                    }
+                    T::PathSep => { if j == lo { path.push(String::new()); } }
+                    _ => {}
+                }
+            }
+            p.macros.as_ref().and_then(|scope| scope.attr_path(&p.krate, &p.cur_module_cow(), &path, &mut Default::default()))
+        } else if crate::builtin_attrs::is_builtin_attr(last) {
             // Builtin attributes are not imports from a dependency that happens to
             // export the same name (a crate's `path` attribute on a module). Only
             // lexical resolution may select a same-name proc macro here.
-            scoped_proc_macro_entry(p, lo, &last, crate::macro_reg::Kind::Attr)
+            scoped_proc_macro_entry(p, lo, last, crate::macro_reg::Kind::Attr)
         } else {
-            scoped_proc_macro_entry(p, lo, &last, crate::macro_reg::Kind::Attr)
-                .or_else(|| crate::macro_reg::attr_entry_for(&p.krate, &last))
+            scoped_proc_macro_entry(p, lo, last, crate::macro_reg::Kind::Attr)
+                .or_else(|| crate::macro_reg::attr_entry_for(&p.krate, last))
         };
         if let Some(entry) = entry {
             if crate::macro_reg::relax_api_entry(&entry) {
+                let text = |idx: usize| tok_str(idx).to_string();
                 if let Some(hint) = crate::item_hints::read_attr(&entry.fname, &text, toks, i, hi) {
                     hints.push((k, hint));
                     continue;
                 }
             }
             cand = Some((k, last, entry));
+            break;
         }
     }
     let (k, name, entry) = cand?;
-    if crate::macro_reg::is_derive_helper(&name, &derives) {
-        return None;
+    if crate::macro_reg::is_any_derive_helper(name) {
+        for a in attrs {
+            let (lo, hi) = (a.toks.lo as usize, a.toks.hi as usize);
+            if hi <= lo || hi > toks.len() || tok_str(lo) != "derive" {
+                continue;
+            }
+            for i in lo + 1..hi {
+                if toks.at(i).kind == T::Ident && crate::macro_reg::is_derive_helper_of(name, tok_str(i)) {
+                    return None;
+                }
+            }
+        }
     }
     Some((k, entry))
 }
@@ -2276,7 +2307,7 @@ pub fn attr_macro_at(p: &crate::parser::Parser, attrs: &[crate::ast::Attr], hint
 fn scoped_proc_macro_entry(p: &crate::parser::Parser, at: usize, name: &str, kind: crate::macro_reg::Kind) -> Option<crate::macro_reg::Entry> {
     if crate::macro_reg::in_world() { return None; }
     let scope = p.macros.as_ref()?;
-    let module = p.cur_module();
+    let module = p.cur_module_cow();
     if p.may_import(name, &module, kind) {
         for uses in scoped_imports(p, at)? {
             if let Some(entry) = scope.proc_macro_import(&p.krate, &module, &uses, name, kind) { return entry; }
@@ -2286,8 +2317,8 @@ fn scoped_proc_macro_entry(p: &crate::parser::Parser, at: usize, name: &str, kin
 }
 
 /// Imports visible at a token, ordered from the innermost item scope outward.
-pub(crate) fn scoped_imports(p: &crate::parser::Parser, mut at: usize) -> Option<Vec<Vec<crate::macros::UseItem>>> {
-    let module = p.cur_module();
+pub(crate) fn scoped_imports(p: &crate::parser::Parser, mut at: usize) -> Option<Vec<std::rc::Rc<[crate::macros::UseItem]>>> {
+    let module = p.cur_module_cow();
     // The prescan's CrateMods flattens block imports into modules. Scan the enclosing
     // ranges instead, including later uses (Reference names/scopes.md: item scopes),
     // skipping sibling blocks/modules and stopping at the nearest module boundary.
@@ -2322,9 +2353,13 @@ pub(crate) fn scoped_imports(p: &crate::parser::Parser, mut at: usize) -> Option
         let Some(call_at) = (0..start).rev().find(|&i| p.toks.at(i).lo <= call && call < p.toks.at(i).hi) else { break };
         at = call_at;
     }
-    let view = crate::parser::lazy_bodies::TokView::new(p.src, &p.toks, &p.ext);
-    let mut imports = Vec::new();
+    let mut imports = Vec::with_capacity(ranges.len());
     for (start, end) in ranges {
+        if let Some(cached) = p.cached_scope_uses(start, end, &module) {
+            imports.push(cached);
+            continue;
+        }
+        let view = crate::parser::lazy_bodies::TokView::new(p.src, &p.toks, &p.ext);
         let mut uses = Vec::new();
         let mut i = start;
         while i < end {
@@ -2346,7 +2381,9 @@ pub(crate) fn scoped_imports(p: &crate::parser::Parser, mut at: usize) -> Option
                 _ => i += 1,
             }
         }
-        imports.push(uses);
+        let rc: std::rc::Rc<[crate::macros::UseItem]> = uses.into();
+        p.insert_scope_uses(start, end, &module, rc.clone());
+        imports.push(rc);
     }
     Some(imports)
 }

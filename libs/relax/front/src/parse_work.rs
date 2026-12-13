@@ -58,6 +58,62 @@ impl Drop for Outside {
         REUSE.with(|s| *s.borrow_mut() = held);
     }
 }
+#[inline]
+fn push_str(key: &mut Vec<u8>, s: &str) {
+    key.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    key.extend_from_slice(s.as_bytes());
+}
+
+fn hash_mtok(h: &mut crate::sip::Sip128, t: &crate::macros::MTok) {
+    h.u8(t.kind as u8);
+    h.str(&t.text);
+    h.u32(t.pos);
+}
+
+fn hash_opt_mtok(h: &mut crate::sip::Sip128, t: &Option<crate::macros::MTok>) {
+    match t {
+        Some(t) => { h.u8(1); hash_mtok(h, t); }
+        None => h.u8(0),
+    }
+}
+
+fn hash_mnodes(h: &mut crate::sip::Sip128, nodes: &[crate::macros::MNode]) {
+    use crate::macros::MNode;
+    h.u32(nodes.len() as u32);
+    for n in nodes {
+        match n {
+            MNode::Tok(t) => { h.u8(0); hash_mtok(h, t); }
+            MNode::Var(name, frag) => { h.u8(1); h.str(name); h.u8(*frag as u8); }
+            MNode::Rep(inner, sep, op) => { h.u8(2); hash_mnodes(h, inner); hash_opt_mtok(h, sep); h.u8(*op); }
+            MNode::Group(open, close, inner) => { h.u8(3); hash_mtok(h, open); hash_mtok(h, close); hash_mnodes(h, inner); }
+        }
+    }
+}
+
+fn hash_tnodes(h: &mut crate::sip::Sip128, nodes: &[crate::macros::TNode]) {
+    use crate::macros::TNode;
+    h.u32(nodes.len() as u32);
+    for n in nodes {
+        match n {
+            TNode::Tok(t) => { h.u8(0); hash_mtok(h, t); }
+            TNode::Var(name, pos) => { h.u8(1); h.str(name); h.u32(*pos); }
+            TNode::Rep(inner, sep, op) => { h.u8(2); hash_tnodes(h, inner); hash_opt_mtok(h, sep); h.u8(*op); }
+            TNode::Group(open, close, inner) => { h.u8(3); hash_mtok(h, open); hash_mtok(h, close); hash_tnodes(h, inner); }
+            TNode::Crate => { h.u8(4); }
+        }
+    }
+}
+
+fn hash_arms(arms: &[(Vec<crate::macros::MNode>, Vec<crate::macros::TNode>)]) -> u128 {
+    let mut h = crate::sip::Sip128::new();
+    h.u32(arms.len() as u32);
+    for (m, t) in arms {
+        hash_mnodes(&mut h, m);
+        hash_tnodes(&mut h, t);
+    }
+    h.finish128()
+}
+
 /// Exact source bytes (including trivia), not a hash or item identity. Context-sensitive
 /// expansions additionally include their source position and line/column, module, cfg and
 /// file context. A moved hosted input is deliberately a miss: macros can observe spans.
@@ -68,17 +124,34 @@ pub fn key(p: &crate::parser::Parser, kind: &str, lo: u32, hi: u32, contextual: 
     let base = p.src.len() as u32;
     let lowered = p.token_input && lo >= base && hi as usize <= base as usize + p.ext.len();
     if hi > base && !lowered { return None; } // other generated inputs carry hygiene
-    let mut key = format!("{kind}\0{}\0", p.edition).into_bytes();
-    if let Some(c) = &p.bctx { key.extend_from_slice(format!("{:?}\0", c.cfg.set).as_bytes()); }
+    let bytes = p.bytes(lo, hi);
+    let mut key = Vec::with_capacity(kind.len() + bytes.len() + if contextual { 128 } else { 32 });
+    push_str(&mut key, kind);
+    key.extend_from_slice(&p.edition.to_le_bytes());
+    if let Some(c) = &p.bctx {
+        key.push(1);
+        key.extend_from_slice(&c.cfg_hash().to_le_bytes());
+    } else {
+        key.push(0);
+    }
     if contextual {
         let c = p.bctx.as_ref()?;
         let (line, col) = c.byte_line_col(p.src, lo);
         let at = if lowered { 0 } else { lo };
-        key.extend_from_slice(format!("{at}:{line}:{col}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}\0",
-            c.krate, c.path, c.module_path, p.mod_stack, c.cfg.set,
-            c.manifest_dir, c.pkg_name, c.pkg_version).as_bytes());
+        key.extend_from_slice(&at.to_le_bytes());
+        key.extend_from_slice(&line.to_le_bytes());
+        key.extend_from_slice(&col.to_le_bytes());
+        push_str(&mut key, &c.krate);
+        push_str(&mut key, &c.path);
+        push_str(&mut key, &c.module_path);
+        key.extend_from_slice(&(p.mod_stack.len() as u32).to_le_bytes());
+        for m in &p.mod_stack { push_str(&mut key, m); }
+        push_str(&mut key, &c.manifest_dir);
+        push_str(&mut key, &c.pkg_name);
+        push_str(&mut key, &c.pkg_version);
     }
-    key.extend_from_slice(p.bytes(lo, hi));
+    key.push(0);
+    key.extend_from_slice(bytes);
     if lowered {
         key.push(0);
         for o in p.token_origins.iter().filter(|o| o.lo < hi && o.hi > lo) {
@@ -93,8 +166,21 @@ pub fn key_tokens(p: &crate::parser::Parser, kind: &str, lo: u32, hi: u32, toks:
     let c = p.bctx.as_ref()?;
     let sources = p.sources.as_ref()?;
     let own = sources.source_id(&c.path);
-    let mut key = format!("{kind}\0{}\0{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{location:?}\0", p.edition,
-        c.krate, c.path, c.module_path, p.mod_stack, c.cfg.set, c.manifest_dir, c.pkg_name, c.pkg_version).into_bytes();
+    let bytes = p.bytes(lo, hi);
+    let mut key = Vec::with_capacity(kind.len() + bytes.len() + 128 + toks.len() * 24);
+    push_str(&mut key, kind);
+    key.extend_from_slice(&p.edition.to_le_bytes());
+    key.extend_from_slice(&c.cfg_hash().to_le_bytes());
+    push_str(&mut key, &c.krate);
+    push_str(&mut key, &c.path);
+    push_str(&mut key, &c.module_path);
+    key.extend_from_slice(&(p.mod_stack.len() as u32).to_le_bytes());
+    for m in &p.mod_stack { push_str(&mut key, m); }
+    push_str(&mut key, &c.manifest_dir);
+    push_str(&mut key, &c.pkg_name);
+    push_str(&mut key, &c.pkg_version);
+    key.extend_from_slice(&(location.0 as u64).to_le_bytes());
+    key.extend_from_slice(&(location.1 as u64).to_le_bytes());
     // An expansion observes a span only as its source, offsets and line/column
     // (pm_tokens::Span; Span::source_text is None), so those -- not the hash of the whole
     // edited file -- identify it: the same input gives the same output, whose spans read the
@@ -124,7 +210,7 @@ pub fn key_tokens(p: &crate::parser::Parser, kind: &str, lo: u32, hi: u32, toks:
         span(&mut key, t.hi.saturating_sub(1).max(t.lo))?;
     }
     key.push(0);
-    key.extend_from_slice(p.bytes(lo, hi));
+    key.extend_from_slice(bytes);
     Some(key)
 }
 pub fn get(key: &Option<Vec<u8>>) -> Option<crate::builtins::Expansion> {
@@ -147,6 +233,8 @@ pub fn put(key: Option<Vec<u8>>, x: &crate::builtins::Expansion) {
 }
 
 pub fn rules_key(p: &crate::parser::Parser, def: &crate::macros::MacroDef, lo: u32, hi: u32) -> Option<Vec<u8>> {
+    // Check reuse session active before walking `def.arms`.
+    if p.token_input || crate::macro_reg::declaring() || !REUSE.with(|s| s.borrow().is_some()) { return None; }
     // Non-token fragments parse into the caller's AST while matching (match_frag).
     // Skipping that work changes arena IDs and can skip nested macro side effects. Only
     // token-only matchers can safely reuse transcription without replaying the match.
@@ -160,16 +248,22 @@ pub fn rules_key(p: &crate::parser::Parser, def: &crate::macros::MacroDef, lo: u
     }
     // Token-input transcription keeps buffer-relative provenance (tok_origin/body_origin),
     // which differs between an outline expansion and the loader parse after any body macro.
-    if p.token_input || !def.arms.iter().all(|(m, _)| token_only(m)) { return None; }
+    if !def.arms.iter().all(|(m, _)| token_only(m)) { return None; }
     let mut k = key(p, "macro_rules", lo, hi, false)?;
     // Transcription observes byte origins, not line numbers or the caller's file name.
     // Nested file!/line! calls still expand afresh when the cached text is parsed.
     let here = p.bctx.as_ref().map_or("", |c| c.path.as_str());
     let local = !def.def_file.is_empty() && def.def_file == here;
-    k.extend_from_slice(format!("{lo}:{:?}:{local}", p.krate).as_bytes());
+    k.extend_from_slice(&lo.to_le_bytes());
+    push_str(&mut k, &p.krate);
+    k.push(local as u8);
     // Resolve the macro BEFORE looking up its expansion. Definition text AND definition
     // positions participate: an edit or a moved definition invalidates hygiene origins too.
-    k.extend_from_slice(format!("{:?}:{:?}:{:?}:{}:{:?}", def.name, def.krate, if local { "" } else { &def.def_file }, def.def_pos, def.arms).as_bytes());
+    push_str(&mut k, &def.name);
+    push_str(&mut k, &def.krate);
+    push_str(&mut k, if local { "" } else { &def.def_file });
+    k.extend_from_slice(&def.def_pos.to_le_bytes());
+    k.extend_from_slice(&hash_arms(&def.arms).to_le_bytes());
     Some(k)
 }
 pub fn get_rules(key: &Option<Vec<u8>>) -> Option<Rules> {

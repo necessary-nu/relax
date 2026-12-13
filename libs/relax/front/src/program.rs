@@ -972,6 +972,16 @@ struct PreludeIds {
     editions: [u32; 4],
 }
 
+/// Cached interned symbols of [`PRIMS`] with their `[lo, hi]` range for O(1) rejection of non-primitives.
+struct PrimSyms {
+    syms: [Option<Sym>; PRIMS.len()],
+    lo: Sym,
+    hi: Sym,
+}
+
+/// Per-position index of `Use` / `ExternCrate` items in a file: `(first_priv, first_pub, first_any)`.
+type ImportPosMap = HashMap<u32, (Option<ItemId>, Option<ItemId>, ItemId)>;
+
 pub struct CrateInfo {
     pub name: Sym,
     pub root_mod: u32,
@@ -1375,10 +1385,14 @@ pub struct Program {
     /// the methods whose signatures named a dropped item, and their traits.
     pub collected_recollect: Vec<DefId>,
     pub prim_defs: Vec<DefId>,
+    /// interned symbols of `PRIMS`, cached once on first primitive lookup
+    prim_syms: std::sync::OnceLock<PrimSyms>,
     /// index of the crate whose `prelude` module supplies the std prelude
     pub prelude_crate: Option<u32>,
     /// the std prelude's module and its four edition modules, found once (`prelude_ids`)
     prelude_ids: std::sync::OnceLock<PreludeIds>,
+    /// per (file, Arc ptr): `use` / `extern crate` item lookup by byte position (`import_vis`)
+    import_vis_items: crate::conc::MemoMap<(u32, usize), std::sync::Arc<ImportPosMap>>,
     /// per module: the traits in scope for method calls (computed on first use)
     trait_scope: crate::conc::MemoMap<u32, std::sync::Arc<crate::fxhash::HashSet<DefId>>>,
     pub errors: Vec<String>,
@@ -1558,8 +1572,10 @@ impl Program {
             collected_relink: None,
             collected_recollect: Vec::new(),
             prim_defs: Vec::new(),
+            prim_syms: Default::default(),
             prelude_crate: None,
             prelude_ids: Default::default(),
+            import_vis_items: Default::default(),
             trait_scope: Default::default(),
             errors: Vec::new(),
             macros: Default::default(),
@@ -3131,6 +3147,7 @@ impl Program {
         retired.push(Box::new(self.scope_cache.detach()));
         retired.push(Box::new(self.trait_bind_cache.detach()));
         retired.push(Box::new(self.trait_scope.detach()));
+        retired.push(Box::new(self.import_vis_items.detach()));
     }
 
     /// Frees the name-resolution cache tables earlier clears retired (hot reload and run-time
@@ -3141,6 +3158,7 @@ impl Program {
         self.scope_cache.reclaim();
         self.trait_bind_cache.reclaim();
         self.trait_scope.reclaim();
+        self.import_vis_items.reclaim();
     }
 
     /// A module's bindings changed: what name lookups and the traits in scope answered goes.
@@ -4943,10 +4961,37 @@ impl Program {
     /// item is not found.
     pub fn import_vis(&self, im: &Import) -> BindVis {
         let Some(f) = self.files.get(im.file as usize) else { return Some(self.mods[im.module as usize].normal) };
-        let at_pos = || f.ast.items.iter().filter(|it| it.lo == im.pos && matches!(it.kind, ItemKind::Use { .. } | ItemKind::ExternCrate(_)));
-        let item = at_pos().find(|it| !it.vis().is_private() == im.is_pub).or_else(|| at_pos().next());
-        match item {
-            Some(it) => self.vis_module(im.file, im.module, &it.vis()),
+        let key = (im.file, std::sync::Arc::as_ptr(f) as usize);
+        let found = self.import_vis_items.with(&key, |by_pos| {
+            by_pos.get(&im.pos).map(|&(first_priv, first_pub, first_any)| {
+                if im.is_pub { first_pub } else { first_priv }.unwrap_or(first_any)
+            })
+        });
+        let item_id = match found {
+            Some(id) => id,
+            None => {
+                let mut by_pos: ImportPosMap = Default::default();
+                for (idx, it) in f.ast.items.iter().enumerate() {
+                    if matches!(it.kind, ItemKind::Use { .. } | ItemKind::ExternCrate(_)) {
+                        let id = ItemId(idx as u32);
+                        let is_pub = !it.vis().is_private();
+                        let entry = by_pos.entry(it.lo).or_insert((None, None, id));
+                        if is_pub {
+                            if entry.1.is_none() { entry.1 = Some(id); }
+                        } else if entry.0.is_none() {
+                            entry.0 = Some(id);
+                        }
+                    }
+                }
+                let id = by_pos.get(&im.pos).map(|&(first_priv, first_pub, first_any)| {
+                    if im.is_pub { first_pub } else { first_priv }.unwrap_or(first_any)
+                });
+                self.import_vis_items.insert(key, std::sync::Arc::new(by_pos));
+                id
+            }
+        };
+        match item_id {
+            Some(id) => self.vis_module(im.file, im.module, &f.ast.item(id).vis()),
             None => Some(self.mods[im.module as usize].normal),
         }
     }
@@ -6351,6 +6396,18 @@ impl Program {
     /// Items + imports of a module, then its globs.
     pub fn lookup_in_module(&self, m: u32, name: Sym, ns_type: bool, visiting: &mut Vec<u32>) -> Option<DefId> {
         let _ = visiting;
+        let md = &self.mods[m as usize];
+        let direct = if ns_type { md.types.get(&name) } else { md.values.get(&name) };
+        if let Some(&d) = direct {
+            if record_import_uses() && md.has_import_pub(&(name, ns_type)) && !record_import_use(|u| u.import.push((m, name, ns_type))) {
+                self.import_used.lock().unwrap_or_else(|e| e.into_inner()).insert((m, name, ns_type));
+            }
+            return Some(d);
+        }
+        if md.globs().is_empty() {
+            let _ = self.import_waits(m, name, ns_type, &[]);
+            return None;
+        }
         self.lookup_in_module_vis(m, name, ns_type, &mut GlobQuery::default()).map(|x| x.0)
     }
 
@@ -6365,11 +6422,24 @@ impl Program {
         if !q.open.is_empty() {
             return self.lookup_in_module_pass(m, name, ns_type, q);
         }
+        // Fast path: direct module binding or globless module never needs glob caching or memo_lookup.
+        let md = &self.mods[m as usize];
+        let direct = if ns_type { md.types.get(&name) } else { md.values.get(&name) };
+        if let Some(&d) = direct {
+            if record_import_uses() && md.has_import_pub(&(name, ns_type)) && !record_import_use(|u| u.import.push((m, name, ns_type))) {
+                self.import_used.lock().unwrap_or_else(|e| e.into_inner()).insert((m, name, ns_type));
+            }
+            return Some((d, if q.precise { self.precise_vis(m, name, ns_type, d) } else { self.binding_vis(m, name, ns_type, d) }));
+        }
+        if md.globs().is_empty() {
+            let _ = self.import_waits(m, name, ns_type, &[]);
+            return None;
+        }
         // a converged answer of an earlier query: returned as it is (inserting it again would put
         // a duplicate node at the head of its chain on every repeated lookup -- MemoMap::insert
         // does not replace -- and the chains of the fixed bucket table grew without bound)
-        let cacheable = self.imports_done && !q.precise && !import_run_active() && !self.mods[m as usize].globs().is_empty()
-            && !self.mods[m as usize].values.contains_key(&name) && !self.mods[m as usize].types.contains_key(&name);
+        let cacheable = self.imports_done && !q.precise && !import_run_active()
+            && if ns_type { !md.values.contains_key(&name) } else { !md.types.contains_key(&name) };
         if cacheable {
             if let Some(r) = self.glob_cache.with(&(m, name, ns_type), memo_hit).flatten() {
                 return r;
@@ -6763,6 +6833,22 @@ impl Program {
         })
     }
 
+    fn prim_syms(&self) -> &PrimSyms {
+        self.prim_syms.get_or_init(|| {
+            let mut syms = [None; PRIMS.len()];
+            let mut lo = u32::MAX;
+            let mut hi = 0u32;
+            for i in 0..PRIMS.len() {
+                if let Some(s) = self.syms.get(PRIMS[i].0) {
+                    syms[i] = Some(s);
+                    if s < lo { lo = s; }
+                    if s > hi { hi = s; }
+                }
+            }
+            PrimSyms { syms, lo, hi }
+        })
+    }
+
     /// The extern prelude, std prelude and primitive types (lookup_in_scope after the
     /// lexical modules).
     pub fn lookup_in_scope_outside(&self, module: u32, name: Sym, ns_type: bool) -> Option<DefId> {
@@ -6777,9 +6863,12 @@ impl Program {
             }
         }
         if ns_type {
-            for i in 0..PRIMS.len() {
-                if self.syms.get(PRIMS[i].0) == Some(name) {
-                    return Some(self.prim_defs[i]);
+            let ps = self.prim_syms();
+            if name >= ps.lo && name <= ps.hi {
+                for i in 0..PRIMS.len() {
+                    if ps.syms[i] == Some(name) {
+                        return Some(self.prim_defs[i]);
+                    }
                 }
             }
         }

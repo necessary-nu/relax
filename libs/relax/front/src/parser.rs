@@ -1225,6 +1225,9 @@ impl<'a> Parser<'a> {
     // ------------------------------------------------------------ attributes
 
     fn outer_attrs(&mut self) -> PResult<Vec<Attr>> {
+        if self.kind() != T::Pound || self.nth(1) != T::OpenBracket {
+            return Ok(Vec::new());
+        }
         let mut v = Vec::new();
         while self.kind() == T::Pound && self.nth(1) == T::OpenBracket {
             self.pos += 1;
@@ -1506,6 +1509,9 @@ impl<'a> Parser<'a> {
         }
     }
     fn inner_attrs(&mut self, v: &mut Vec<Attr>) -> PResult<()> {
+        if self.kind() != T::Pound || self.nth(1) != T::Not || self.nth(2) != T::OpenBracket {
+            return Ok(());
+        }
         let mut new = Vec::new();
         while self.kind() == T::Pound && self.nth(1) == T::Not && self.nth(2) == T::OpenBracket {
             self.pos += 2;
@@ -1523,15 +1529,15 @@ impl<'a> Parser<'a> {
     /// expands cfg_attr before anything reads attributes: rustc_expand config.rs), so derives,
     /// `path`, `link_name`, `repr` .. never see a cfg_attr. Needs the crate's cfg (file context).
     fn expand_cfg_attrs(&self, v: Vec<Attr>) -> Vec<Attr> {
-        let ctx = match &self.bctx {
-            Some(c) => c.clone(),
-            None => return v,
-        };
+        if v.is_empty() || self.bctx.is_none() {
+            return v;
+        }
         let view = lazy_bodies::TokView::new(self.src, &self.toks, &self.ext);
         let p = view.src();
         if !v.iter().any(|a| a.toks.hi > a.toks.lo && crate::cfg::tok_str(p, a.toks.lo as usize) == b"cfg_attr") {
             return v;
         }
+        let ctx = self.bctx.as_ref().unwrap().clone();
         if crate::macros::uses::recording() {
             // `#[cfg_attr(pred,)]`: one top-level comma, the last token (unused_attributes)
             for a in &v {
@@ -1829,9 +1835,30 @@ impl<'a> Parser<'a> {
         m
     }
 
+    pub(crate) fn cur_module_cow(&self) -> std::borrow::Cow<'_, str> {
+        if self.mod_stack.is_empty() {
+            std::borrow::Cow::Borrowed(match &self.bctx {
+                Some(c) => c.module_path.as_str(),
+                None => self.krate.as_str(),
+            })
+        } else {
+            std::borrow::Cow::Owned(self.cur_module())
+        }
+    }
+
+    pub(crate) fn cached_scope_uses(&self, start: usize, end: usize, module: &str) -> Option<std::rc::Rc<[crate::macros::UseItem]>> {
+        let summary = self.import_summary.borrow();
+        let (cached_mod, uses) = summary.scope_uses.get(&(start, end))?;
+        (cached_mod == module).then(|| uses.clone())
+    }
+
+    pub(crate) fn insert_scope_uses(&self, start: usize, end: usize, module: &str, uses: std::rc::Rc<[crate::macros::UseItem]>) {
+        self.import_summary.borrow_mut().scope_uses.insert((start, end), (module.to_string(), uses));
+    }
+
     /// Is `name` bound by an import in an enclosing item scope?
     fn name_imported(&self, name: &str, at: usize) -> bool {
-        let module = self.cur_module();
+        let module = self.cur_module_cow();
         if !self.may_import(name, &module, crate::macro_reg::Kind::Bang) { return false; }
         let Some(scopes) = crate::builtins::scoped_imports(self, at) else { return false };
         scopes.iter().any(|uses| uses.iter().any(|u| u.bind.as_deref() == Some(name))
@@ -1870,14 +1897,21 @@ impl<'a> Parser<'a> {
             }
         }
         if s.binds.contains(name) { return true; }
-        if s.globs.is_empty() { return false; }
-        let key = (module.to_string(), name.to_string(), kind as u8);
-        if let Some(&hit) = s.glob_hits.get(&key) { return hit; }
+        if s.globs.is_empty() || !crate::macro_reg::any_kind(kind) { return false; }
+        let known_bit = 1u8 << ((kind as u8) * 2);
+        let hit_bit = known_bit << 1;
+        if let Some(&flags) = s.glob_hits.get(module).and_then(|m| m.get(name)) {
+            if flags & known_bit != 0 {
+                return flags & hit_bit != 0;
+            }
+        }
         let hit = self.macros.as_ref().is_some_and(|m| {
             let globs: Vec<_> = s.globs.iter().map(|path| crate::macros::UseItem { module: module.to_string(), path: path.clone(), bind: None, vis: crate::macros::UseVis::Private }).collect();
             m.proc_macro_import(&self.krate, module, &globs, name, kind).is_some()
         });
-        s.glob_hits.insert(key, hit);
+        let entry = s.glob_hits.entry(module.to_string()).or_default().entry(name.to_string()).or_insert(0);
+        *entry |= known_bit;
+        if hit { *entry |= hit_bit; } else { *entry &= !hit_bit; }
         hit
     }
 
@@ -4584,11 +4618,62 @@ impl<'a> Parser<'a> {
         self.path_unfragmented(expr)
     }
 
+    #[inline]
+    fn push_slice<T: Copy>(&mut self, s: &[T]) -> List<T>
+    where
+        Ast: relax_base::ast::FlatArray<T>,
+    {
+        let b = self.ast.base_of(<Ast as relax_base::ast::FlatArray<T>>::BASE);
+        if s.is_empty() {
+            return List::new(b + <Ast as relax_base::ast::FlatArray<T>>::array(&self.ast).len() as u32, 0);
+        }
+        let a = <Ast as relax_base::ast::FlatArray<T>>::array_mut(&mut self.ast);
+        let lo = b + a.len() as u32;
+        a.extend_from_slice(s);
+        List::new(lo, s.len() as u32)
+    }
+
+    fn path_seg(&mut self, expr: bool) -> PResult<PathSeg> {
+        let mut seg = self.path_seg_name()?;
+        // generic args
+        if expr {
+            if self.kind() == T::PathSep && matches!(self.nth(1), T::Lt | T::Shl | T::LArrow) {
+                self.pos += 1;
+                let args = self.generic_args_angle()?;
+                self.ast.set_path_seg_args(&mut seg, args);
+            }
+        } else {
+            if self.kind() == T::PathSep && matches!(self.nth(1), T::Lt | T::Shl | T::LArrow) {
+                self.pos += 1;
+            }
+            if matches!(self.kind(), T::Lt | T::Shl | T::LArrow) {
+                let args = self.generic_args_angle()?;
+                self.ast.set_path_seg_args(&mut seg, args);
+            } else if self.kind() == T::OpenParen && self.ast.seg_kind(seg) == SegKind::Ident {
+                // Fn(A, B) -> C sugar
+                self.pos += 1;
+                let mut tys = Vec::new();
+                while self.kind() != T::CloseParen {
+                    tys.push(self.ty_plus()?);
+                    if !self.eat(T::Comma) {
+                        break;
+                    }
+                }
+                self.expect(T::CloseParen)?;
+                let ret = if self.eat(T::RArrow) { Some(self.ty()?) } else { None };
+                let tys = self.ast.push_list(tys);
+                let row = self.ast.push_row(ParenArgsRow { inputs: tys, ret: OptTyId::from(ret) });
+                let args = self.ast.push_gargs(GenericArgs::paren(row));
+                self.ast.set_path_seg_args(&mut seg, args);
+            }
+        }
+        Ok(seg)
+    }
+
     fn path_unfragmented(&mut self, expr: bool) -> PResult<Path> {
         let lo = self.lo();
         let mut qself = QSelfId::NONE;
         let mut global = self.at_dollar_crate();
-        let mut segs = Vec::new();
         if self.kind() == T::Lt || self.kind() == T::Shl {
             self.eat_lt();
             let ty = self.ty()?;
@@ -4602,48 +4687,33 @@ impl<'a> Parser<'a> {
         } else if self.eat(T::PathSep) {
             global = true;
         }
-        loop {
-            let mut seg = self.path_seg_name()?;
-            // generic args
-            if expr {
-                if self.kind() == T::PathSep && matches!(self.nth(1), T::Lt | T::Shl | T::LArrow) {
-                    self.pos += 1;
-                    let args = self.generic_args_angle()?;
-                    self.ast.set_path_seg_args(&mut seg, args);
-                }
-            } else {
-                if self.kind() == T::PathSep && matches!(self.nth(1), T::Lt | T::Shl | T::LArrow) {
-                    self.pos += 1;
-                }
-                if matches!(self.kind(), T::Lt | T::Shl | T::LArrow) {
-                    let args = self.generic_args_angle()?;
-                    self.ast.set_path_seg_args(&mut seg, args);
-                } else if self.kind() == T::OpenParen && self.ast.seg_kind(seg) == SegKind::Ident {
-                    // Fn(A, B) -> C sugar
-                    self.pos += 1;
-                    let mut tys = Vec::new();
-                    while self.kind() != T::CloseParen {
-                        tys.push(self.ty_plus()?);
-                        if !self.eat(T::Comma) {
-                            break;
-                        }
-                    }
-                    self.expect(T::CloseParen)?;
-                    let ret = if self.eat(T::RArrow) { Some(self.ty()?) } else { None };
-                    let tys = self.ast.push_list(tys);
-                    let row = self.ast.push_row(ParenArgsRow { inputs: tys, ret: OptTyId::from(ret) });
-                    let args = self.ast.push_gargs(GenericArgs::paren(row));
-                    self.ast.set_path_seg_args(&mut seg, args);
-                }
-            }
-            segs.push(seg);
-            if self.kind() == T::PathSep && matches!(self.nth(1), T::Ident | T::RawIdent | T::KwSelfValue | T::KwSelfType | T::KwSuper | T::KwCrate) {
-                self.pos += 1;
-                continue;
-            }
-            break;
+        let first = self.path_seg(expr)?;
+        if !(self.kind() == T::PathSep && matches!(self.nth(1), T::Ident | T::RawIdent | T::KwSelfValue | T::KwSelfType | T::KwSuper | T::KwCrate)) {
+            let segs = self.mk_segs_q_slice(&[first], global, qself);
+            return Ok(Path { segs, lo });
         }
-        let segs = self.mk_segs_q(segs, global, qself);
+        let mut stack = [first; 4];
+        let mut n = 1usize;
+        let mut overflow: Option<Vec<PathSeg>> = None;
+        while self.kind() == T::PathSep && matches!(self.nth(1), T::Ident | T::RawIdent | T::KwSelfValue | T::KwSelfType | T::KwSuper | T::KwCrate) {
+            self.pos += 1;
+            let seg = self.path_seg(expr)?;
+            if let Some(v) = &mut overflow {
+                v.push(seg);
+            } else if n < stack.len() {
+                stack[n] = seg;
+                n += 1;
+            } else {
+                let mut v = Vec::with_capacity(8);
+                v.extend_from_slice(&stack);
+                v.push(seg);
+                overflow = Some(v);
+            }
+        }
+        let segs = match overflow {
+            Some(v) => self.mk_segs_q(v, global, qself),
+            None => self.mk_segs_q_slice(&stack[..n], global, qself),
+        };
         Ok(Path { segs, lo })
     }
 
@@ -4655,13 +4725,17 @@ impl<'a> Parser<'a> {
     /// Stores a path's segments; a qualified path's QSelf id goes in a placeholder segment
     /// just before them (Ast::qself).
     pub fn mk_segs_q(&mut self, v: Vec<PathSeg>, global: bool, qself: QSelfId) -> SegList {
+        self.mk_segs_q_slice(&v, global, qself)
+    }
+
+    fn mk_segs_q_slice(&mut self, v: &[PathSeg], global: bool, qself: QSelfId) -> SegList {
         if qself.is_some() {
             let seg = self.ast.mk_path_seg(SegKind::Ident, Ident::default(), GenericArgsId(qself.0));
             self.ast.path_segs.push(seg);
         }
         let lo = self.ast.base_of(5) + self.ast.path_segs.len() as u32;
         let len = v.len() as u32;
-        self.ast.path_segs.extend(v);
+        self.ast.path_segs.extend_from_slice(v);
         let segs = SegList::new(lo, len, global);
         if qself.is_some() { segs.with_qself() } else { segs }
     }
@@ -4670,7 +4744,10 @@ impl<'a> Parser<'a> {
         if !self.eat_lt() {
             return self.err("expected `<`");
         }
-        let mut v: Vec<GenericArg> = Vec::new();
+        let mut stack: [GenericArg; 4] = [GenericArg::ty(TyId(0)); 4];
+        let mut n = 0usize;
+        let mut overflow: Option<Vec<GenericArg>> = None;
+        let mut seen_constraint = false;
         loop {
             if self.eat_gt() {
                 break;
@@ -4714,22 +4791,37 @@ impl<'a> Parser<'a> {
                 _ => GenericArg::ty(self.ty_plus()?),
             };
             // rustc_ast_passes: generic arguments come before the first constraint
-            if !matches!(arg.kind(), GenericArgKind::Binding(_) | GenericArgKind::Constraint(_))
-                && v.iter().any(|a| matches!(a.kind(), GenericArgKind::Binding(_) | GenericArgKind::Constraint(_)))
-            {
+            let is_constraint = matches!(arg.kind(), GenericArgKind::Binding(_) | GenericArgKind::Constraint(_));
+            if !is_constraint && seen_constraint {
                 // an AST validation error: only reported once the enclosing item is configured in
                 if self.cfg_out == 0 {
                     let e = self.err::<()>("generic arguments must come before the first constraint").unwrap_err();
                     self.pending_shape.push((TokRange { lo: 0, hi: 0 }, Some(e)));
                 }
             }
-            v.push(arg);
+            if is_constraint {
+                seen_constraint = true;
+            }
+            if let Some(v) = &mut overflow {
+                v.push(arg);
+            } else if n < stack.len() {
+                stack[n] = arg;
+                n += 1;
+            } else {
+                let mut v = Vec::with_capacity(8);
+                v.extend_from_slice(&stack);
+                v.push(arg);
+                overflow = Some(v);
+            }
             if !self.eat(T::Comma) {
                 self.expect_gt()?;
                 break;
             }
         }
-        let v = self.ast.push_list(v);
+        let v = match overflow {
+            Some(v) => self.ast.push_list(v),
+            None => self.push_slice(&stack[..n]),
+        };
         Ok(self.ast.push_gargs(GenericArgs::angle(v)))
     }
 
@@ -5899,7 +5991,6 @@ impl<'a> Parser<'a> {
                 };
                 if self.kind() == T::OpenParen {
                     let args = self.call_args()?;
-                    let args = self.ast.push_list(args);
                     let seg = self.ast.mk_path_seg(SegKind::Ident, name, turbofish);
                     let row = self.ast.push_row(MethodCallRow { seg, args });
                     e = self.mk_expr(ExprKind::MethodCall(e, row), lo);
@@ -5962,7 +6053,6 @@ impl<'a> Parser<'a> {
                 T::OpenParen if self.synth_parens.contains(&{ self.tok().lo }) => break,
                 T::OpenParen => {
                     let args = self.call_args()?;
-                    let args = self.ast.push_list(args);
                     e = self.mk_expr(ExprKind::Call(e, args), lo);
                 }
                 T::OpenBracket => {
@@ -5977,19 +6067,34 @@ impl<'a> Parser<'a> {
         Ok(e)
     }
 
-    fn call_args(&mut self) -> PResult<Vec<ExprId>> {
+    fn call_args(&mut self) -> PResult<List<ExprId>> {
         self.expect(T::OpenParen)?;
-        let mut v = Vec::new();
+        let mut stack = [ExprId(0); 4];
+        let mut n = 0usize;
+        let mut overflow: Option<Vec<ExprId>> = None;
         while self.kind() != T::CloseParen {
             if let Some(e) = self.list_elem(0, false)? {
-                v.push(e);
+                if let Some(v) = &mut overflow {
+                    v.push(e);
+                } else if n < stack.len() {
+                    stack[n] = e;
+                    n += 1;
+                } else {
+                    let mut v = Vec::with_capacity(8);
+                    v.extend_from_slice(&stack);
+                    v.push(e);
+                    overflow = Some(v);
+                }
             }
             if !self.eat(T::Comma) {
                 break;
             }
         }
         self.expect(T::CloseParen)?;
-        Ok(v)
+        Ok(match overflow {
+            Some(v) => self.ast.push_list(v),
+            None => self.push_slice(&stack[..n]),
+        })
     }
 
     /// Attributes in front of a closure (rustc_attr_parsing AllowedTargets: `#[target_feature]` is not
@@ -6624,14 +6729,17 @@ fn origin_of<'t>(tok_origin: impl Into<OSegRef<'t, Maps>>, pos: u32) -> Option<u
     }
 }
 
-/// The `use` items of a parser's tokens, scanned as they grow (`Parser::may_import`).
+/// The `use` items of a parser's tokens, scanned as they grow (`Parser::may_import`),
+/// plus cached parsed `UseItem` lists per enclosing scope range (`builtins::scoped_imports`).
 #[derive(Default)]
 struct ImportSummary {
     scanned: usize,
     binds: crate::fxhash::HashSet<String>,
     globs: Vec<Vec<String>>,
-    /// (module, name, kind): does a glob of `globs` name a proc macro `name` of that kind
-    glob_hits: crate::fxhash::HashMap<(String, String, u8), bool>,
+    /// module -> (name -> bitmask: 2 bits per `Kind`, low bit = known, high bit = hit)
+    glob_hits: crate::fxhash::HashMap<String, crate::fxhash::HashMap<String, u8>>,
+    /// (range_start, range_end) -> (module, parsed active UseItems in that scope range)
+    scope_uses: crate::fxhash::HashMap<(usize, usize), (String, std::rc::Rc<[crate::macros::UseItem]>)>,
 }
 
 /// The edition of the token at `pos` (rustc `Span::edition`: the ExpnData edition of its
