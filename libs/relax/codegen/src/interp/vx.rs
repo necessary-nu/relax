@@ -278,7 +278,11 @@ unsafe fn lane_op(op: VX, x: uint8x16_t, y: uint8x16_t) -> Option<uint8x16_t> {
 // out of line (inlined, its stack arrays cost the handler its tail jump)
 #[inline(never)]
 #[target_feature(enable = "neon,sha2,aes")]
-unsafe fn vx2(op: VX, a: *const u64, b: *const u64, d: *mut u64) {
+unsafe fn vx2(raw: u64, a: *const u64, b: *const u64, d: *mut u64) {
+    let op = match super::blob::vx_of(raw) {
+        Some(op) => op,
+        None => unreachable!("invalid vx code {:#x}", raw),
+    };
     // scalar operands and results first (I cells)
     match op {
         VX::Splat(w) => {
@@ -532,7 +536,11 @@ unsafe fn vx2(op: VX, a: *const u64, b: *const u64, d: *mut u64) {
 
 #[inline(never)]
 #[target_feature(enable = "neon,sha2")]
-unsafe fn vx3(op: VX, a: *const u64, b: *const u64, cc: *const u64, d: *mut u64) {
+unsafe fn vx3(raw: u64, a: *const u64, b: *const u64, cc: *const u64, d: *mut u64) {
+    let op = match super::blob::vx_of(raw) {
+        Some(op) => op,
+        None => unreachable!("invalid vx code {:#x}", raw),
+    };
     let (x, y, z) = (u32x(ld(a)), u32x(ld(b)), u32x(ld(cc)));
     let r = match op {
         VX::ArmSha1C => vsha1cq_u32(x, vgetq_lane_u32::<0>(y), z),
@@ -556,19 +564,17 @@ unsafe fn vx3(op: VX, a: *const u64, b: *const u64, cc: *const u64, d: *mut u64)
     st(d, u8x(r))
 }
 
-/// [h, d|a|b, op] (op: address of the VX value)
+/// [h, d|a|b, op] (op: inline `blob::vx_code(VX)`)
 unsafe extern "C" fn h_vx(pc: *const u64, fp: *mut u64, cx: *mut Cx) {
     let w = *pc.add(1);
-    let op = *(*pc.add(2) as *const VX);
-    vx2(op, c(fp, w, 1), c(fp, w, 2), c(fp, w, 0));
+    vx2(*pc.add(2), c(fp, w, 1), c(fp, w, 2), c(fp, w, 0));
     next!(pc.add(3), fp, cx)
 }
 
-/// [h, d|a|b|c, op]
+/// [h, d|a|b|c, op] (op: inline `blob::vx_code(VX)`)
 unsafe extern "C" fn h_vx3(pc: *const u64, fp: *mut u64, cx: *mut Cx) {
     let w = *pc.add(1);
-    let op = *(*pc.add(2) as *const VX);
-    vx3(op, c(fp, w, 1), c(fp, w, 2), c(fp, w, 3), c(fp, w, 0));
+    vx3(*pc.add(2), c(fp, w, 1), c(fp, w, 2), c(fp, w, 3), c(fp, w, 0));
     next!(pc.add(3), fp, cx)
 }
 

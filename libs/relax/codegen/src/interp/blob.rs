@@ -29,8 +29,6 @@ pub(super) struct Persist {
     pub prov: Vec<(usize, Prov)>,
     /// words holding a call descriptor pointer
     pub desc: Vec<usize>,
-    /// words holding a vector op pointer
-    pub vx: Vec<(usize, VX)>,
 }
 
 const MAGIC: u64 = 0x4d50_5249_4e54_5031; // "MPRINTP1"
@@ -188,6 +186,7 @@ fn vw_code(w: VW) -> u64 {
         VW::D => 3,
     }
 }
+#[inline(always)]
 fn vw_of(v: u64) -> VW {
     match v & 3 {
         0 => VW::B,
@@ -205,6 +204,7 @@ fn nan_code(n: NanBits) -> u8 {
     }
 }
 
+#[inline(always)]
 fn nan_of(k: u8) -> Option<NanBits> {
     [NanBits::Host, NanBits::Intel, NanBits::Neon].get(k as usize).copied()
 }
@@ -220,12 +220,14 @@ fn cond_code(c: Cond) -> u8 {
     }
 }
 
+#[inline(always)]
 fn cond_of(k: u8) -> Option<Cond> {
     [Cond::Eq, Cond::Ne, Cond::Lt, Cond::Le, Cond::Gt, Cond::Ge].get(k as usize).copied()
 }
 
 /// A vector op as a word: variant << 16 | w << 8 | k.
-fn vx_code(op: VX) -> u64 {
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub(super) fn vx_code(op: VX) -> u64 {
     let (t, w, k): (u64, Option<VW>, u8) = match op {
         VX::Join | VX::Half(_) => unreachable!("256-bit halves exist only inside the x64 back end (pair256)"),
         VX::ArmUShl(_) | VX::ArmSShl(_) => unreachable!("signed-amount shifts exist only inside the arm64 back end (fold_shift_amounts)"),
@@ -325,7 +327,8 @@ fn vx_code(op: VX) -> u64 {
     t << 16 | w.map_or(0, vw_code) << 8 | k as u64
 }
 
-fn vx_of(v: u64) -> Option<VX> {
+#[inline(always)]
+pub(super) fn vx_of(v: u64) -> Option<VX> {
     let (t, w, k) = (v >> 16, vw_of(v >> 8), (v & 0xff) as u8);
     Some(match t {
         0 => VX::Add(w),
@@ -445,11 +448,6 @@ pub(super) fn serialize(f: &IFunc, p: &Persist) -> (Vec<u8>, Vec<RelocAt>) {
         tag[i] = T_DESC;
         desc_ix[i] = k as u32;
     }
-    let mut vx_ix: Vec<Option<VX>> = vec![None; n];
-    for &(i, op) in &p.vx {
-        tag[i] = T_VX;
-        vx_ix[i] = Some(op);
-    }
     // header
     w.u(MAGIC);
     w.u(n as u64);
@@ -493,7 +491,6 @@ pub(super) fn serialize(f: &IFunc, p: &Persist) -> (Vec<u8>, Vec<RelocAt>) {
             T_TARGET => w.u((f.code[i] - base) / 8),
             T_RELOC => w.reloc(prov[i].unwrap()),
             T_DESC => w.u(desc_ix[i] as u64),
-            T_VX => w.u(vx_code(vx_ix[i].unwrap())),
             _ => w.u(f.code[i]),
         }
     }
@@ -549,7 +546,7 @@ pub fn is_blob(code: &[u8]) -> bool {
     code.len() >= 16 && code[..8] == MAGIC.to_le_bytes()
 }
 
-fn deserialize(bytes: &[u8], body_offset: u64) -> Option<IFunc> {
+pub(super) fn deserialize(bytes: &[u8], body_offset: u64) -> Option<IFunc> {
     if bytes.len() % 8 != 0 {
         return None;
     }
@@ -624,7 +621,8 @@ fn deserialize(bytes: &[u8], body_offset: u64) -> Option<IFunc> {
         };
         let fw = r.u()? as usize;
         let body = match target { Target::Table(t) if body_offset != 0 => t + body_offset, _ => 0 };
-        let d = Box::new(CallDesc { target, body, args, rets, csig, frame_words: fw, ic: AtomicPtr::new(std::ptr::null_mut()), src });
+        let direct_ok = compute_direct_ok(&target, &csig);
+        let d = Box::new(CallDesc { target, body, args, rets, csig, frame_words: fw, direct_ok, ic: AtomicPtr::new(std::ptr::null_mut()), src });
         descs.push(Box::into_raw(d) as u64);
     }
     let base = code.as_ptr() as u64;
@@ -634,7 +632,10 @@ fn deserialize(bytes: &[u8], body_offset: u64) -> Option<IFunc> {
             T_HANDLER => raw[i].wrapping_add(pool),
             T_TARGET => base + 8 * raw[i],
             T_DESC => *descs.get(raw[i] as usize)?,
-            T_VX => Box::into_raw(Box::new(vx_of(raw[i])?)) as u64,
+            T_VX => {
+                vx_of(raw[i])?;
+                raw[i]
+            }
             _ => raw[i],
         };
     }
