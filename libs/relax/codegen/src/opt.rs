@@ -3582,17 +3582,25 @@ const PROMOTE_MAX_WRITEBACKS: usize = 8;
 // Across all borrowed slots of a loop: stores before calls/on exit and loads after a borrow.
 const BORROW_SYNC_BUDGET: usize = 48;
 
+struct PromoteLoopCache {
+    ndef: Option<Vec<u32>>,
+    params: Vec<Option<(Vec<bool>, Vec<bool>)>>,
+}
+
 pub fn promote_loop_memory(f: &mut Func) -> bool {
     if forward_only(f) || (f.noalias.is_empty() && f.slots.is_empty()) {
         return false;
     }
     let mut local_tried = Vec::new();
     let mut borrow_sync = FxHashMap::default();
-    let mut changed = !f.slots.is_empty() && promote_indexed_fields(f, std::env::consts::ARCH, relax_backend::stats::opt_env_off);
+    let mut cached_loops: Option<(Vec<Vec<u32>>, Vec<(u32, Vec<bool>)>)> = None;
+    let mut changed = !f.slots.is_empty()
+        && promote_indexed_fields_with(f, std::env::consts::ARCH, relax_backend::stats::opt_env_off, &mut cached_loops);
     // The promoted loads and stores are register copies now: fold them into their readers
     // before anything else looks at the loop (a recurrence otherwise keeps a move per step).
     if changed {
         local_copy_prop(f);
+        cached_loops = None;
     }
     // The forwarding copies can split an AArch64 store pair into two stores
     // and two FP moves on the hot path. Keep its paired loads/stores together.
@@ -3600,13 +3608,26 @@ pub fn promote_loop_memory(f: &mut Func) -> bool {
         local_copy_prop(f);
         forward_diamond_slots(f);
         changed = true;
+        cached_loops = None;
+    }
+    if f.blocks.len() <= 1 {
+        return changed;
     }
     let one = relax_backend::stats::opt_env_off("-promoteone");
     // per loop header: the parameters tried, and the fields and write-backs promoted so far
     let mut done: FxHashMap<u32, (Vec<VReg>, usize, usize)> = FxHashMap::default();
+    let mut cache = PromoteLoopCache { ndef: None, params: Vec::new() };
     loop {
-        let (preds, loops) = natural_loops(f);
-        let scan = (!loops.is_empty() && !f.slots.is_empty() && f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::Call(..))))).then(|| slot_scan(f));
+        let (preds, loops) = cached_loops.take().unwrap_or_else(|| natural_loops(f));
+        if loops.is_empty() {
+            break;
+        }
+        cache.ndef = None;
+        cache.params.clear();
+        if !f.noalias.is_empty() {
+            cache.params.resize(f.noalias.len(), None);
+        }
+        let scan = (!f.slots.is_empty() && f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::Call(..))))).then(|| slot_scan(f));
         let mut progressed = false;
         for (h, body) in &loops {
             if *h == 0 || (one && done.contains_key(h)) {
@@ -3614,7 +3635,7 @@ pub fn promote_loop_memory(f: &mut Func) -> bool {
             }
             let st = done.entry(*h).or_default();
             if scan.as_ref().is_some_and(|sc| promote_borrowed_loop_slot(f, *h, body, &preds, sc, &mut local_tried, borrow_sync.entry(*h).or_default()))
-                || (!f.noalias.is_empty() && promote_in_loop(f, &preds, *h, body, st)) {
+                || (!f.noalias.is_empty() && promote_in_loop(f, &preds, *h, body, st, &mut cache)) {
                 changed = true;
                 progressed = true;
                 break;
@@ -3686,12 +3707,23 @@ fn share_indexed_slot_addresses(f: &mut Func) -> bool {
 /// Slot taint alone is insufficient: a mutable register can hold an unrelated
 /// pointer on a different edge. Require a single definition of the actual base,
 /// and prove the entire access in bounds before speculating a preheader load.
+#[cfg(test)]
 fn promote_indexed_fields(f: &mut Func, arch: &str, disabled: impl Fn(&str) -> bool) -> bool {
+    promote_indexed_fields_with(f, arch, disabled, &mut None)
+}
+
+fn promote_indexed_fields_with(
+    f: &mut Func,
+    arch: &str,
+    disabled: impl Fn(&str) -> bool,
+    cached_loops: &mut Option<(Vec<Vec<u32>>, Vec<(u32, Vec<bool>)>)>,
+) -> bool {
     let arm64 = arch == "aarch64";
     if arch != "x86_64" && (!arm64 || disabled("-a64promoteidx")) { return false; }
     if !f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::IBinI(IOp::Shl, _, _, _, 1..=6))) { return false; }
-    let (preds, loops) = natural_loops(f);
+    let (preds, loops) = cached_loops.get_or_insert_with(|| natural_loops(f));
     if loops.is_empty() { return false; }
+    let (preds, loops) = (preds.as_slice(), loops.as_slice());
     let nv = f.vregs.len();
     let mut defs = vec![None; nv];
     let mut seen = vec![false; nv];
@@ -3753,7 +3785,7 @@ fn promote_indexed_fields(f: &mut Func, arch: &str, disabled: impl Fn(&str) -> b
     let (pre, post, _) = dom_numbers(&idoms(f));
     let dominates = |b: usize, h: usize| pre[b] <= pre[h] && post[h] <= post[b];
     let mut changed = false;
-    for (h, body) in &loops {
+    for (h, body) in loops {
         if *h == 0 || loops.iter().any(|(other, _)| h != other && body[*other as usize]) { continue; }
         let blocks: Vec<_> = (0..body.len()).filter(|&b| body[b]).collect();
         let outside: Vec<_> = f.blocks.iter().enumerate().filter(|(b, block)| !body.get(*b).copied().unwrap_or(false) && block.term.succs().any(|s| s == *h)).map(|(b, _)| b as u32).collect();
@@ -4038,19 +4070,9 @@ fn promote_borrowed_loop_slot(f: &mut Func, h: u32, body: &[bool], preds: &[Vec<
     false
 }
 
-fn promote_in_loop(f: &mut Func, preds: &[Vec<u32>], h: u32, body: &[bool], (tried, n_fields, n_writebacks): &mut (Vec<VReg>, usize, usize)) -> bool {
+fn promote_in_loop(f: &mut Func, preds: &[Vec<u32>], h: u32, body: &[bool], (tried, n_fields, n_writebacks): &mut (Vec<VReg>, usize, usize), cache: &mut PromoteLoopCache) -> bool {
     let n = f.blocks.len();
     let nv = f.vregs.len();
-    // vregs with one definition, the parameters among them
-    let mut ndef = vec![0u32; nv];
-    for p in &f.params {
-        ndef[p.0 as usize] += 1;
-    }
-    for b in &f.blocks {
-        for i in &b.insts {
-            for_defs(i, |d| ndef[d.0 as usize] += 1);
-        }
-    }
     // anything in the loop that stops every promotion, and what stops only stored fields
     let mut atomic_or_fence = false;
     let mut calls = 0usize;
@@ -4085,6 +4107,19 @@ fn promote_in_loop(f: &mut Func, preds: &[Vec<u32>], h: u32, body: &[bool], (tri
             }
         }
     }
+    let ndef = cache.ndef.get_or_insert_with(|| {
+        // vregs with one definition, the parameters among them
+        let mut ndef = vec![0u32; nv];
+        for p in &f.params {
+            ndef[p.0 as usize] += 1;
+        }
+        for b in &f.blocks {
+            for i in &b.insts {
+                for_defs(i, |d| ndef[d.0 as usize] += 1);
+            }
+        }
+        ndef
+    });
     let mut did = false;
     for pi in 0..f.noalias.len() {
         let p = f.noalias[pi];
@@ -4098,57 +4133,67 @@ fn promote_in_loop(f: &mut Func, preds: &[Vec<u32>], h: u32, body: &[bool], (tri
         }
         // RELAX_OPT=-owned: by-value argument copies as any noalias param (bisection)
         let owned = f.owned.contains(&p) && !relax_backend::stats::opt_env_off("-owned");
-        // the vregs based on p: moves and arithmetic on one, and call results when a based-on
-        // pointer went into the call
-        let mut based = vec![false; nv];
-        based[p.0 as usize] = true;
-        let mut grew = true;
-        while grew {
-            grew = false;
-            for b in &f.blocks {
-                for i in &b.insts {
-                    if matches!(i, Inst::Load(..) | Inst::LoadX(..) | Inst::AtomicLoad(..)) {
-                        continue;
-                    }
-                    let mut any = false;
-                    for_uses(i, |u| any |= based[u.0 as usize]);
-                    if any {
-                        for_defs(i, |d| {
-                            if !based[d.0 as usize] {
-                                based[d.0 as usize] = true;
-                                grew = true;
-                            }
-                        });
+        let (based, cap_block) = cache.params[pi].get_or_insert_with(|| {
+            // the vregs based on p: moves and arithmetic on one, and call results when a based-on
+            // pointer went into the call
+            let mut based = vec![false; nv];
+            based[p.0 as usize] = true;
+            let mut grew = true;
+            while grew {
+                grew = false;
+                for b in &f.blocks {
+                    for i in &b.insts {
+                        if matches!(i, Inst::Load(..) | Inst::LoadX(..) | Inst::AtomicLoad(..)) {
+                            continue;
+                        }
+                        let mut any = false;
+                        for_uses(i, |u| any |= based[u.0 as usize]);
+                        if any {
+                            for_defs(i, |d| {
+                                if !based[d.0 as usize] {
+                                    based[d.0 as usize] = true;
+                                    grew = true;
+                                }
+                            });
+                        }
                     }
                 }
             }
-        }
+            // per-block capture check: independent of which loop is being examined
+            let mut cap_block = vec![false; n];
+            for (bi, b) in f.blocks.iter().enumerate() {
+                let mut c = false;
+                for i in &b.insts {
+                    match i {
+                        Inst::Store(_, _, _, src) | Inst::StoreX(_, _, _, _, _, src) | Inst::VStore(_, _, src) | Inst::AtomicStore(_, _, _, src) => c |= based[src.0 as usize],
+                        Inst::AtomicRmw(_, _, _, _, _, src) => c |= based[src.0 as usize],
+                        Inst::AtomicCas(_, _, _, _, _, e, nw) => c |= based[e.0 as usize] || based[nw.0 as usize],
+                        Inst::Call(cl, args, _) => {
+                            c |= args.iter().enumerate().any(|(k, a)| based[a.0 as usize] && !sroa_nocapture(cl, k));
+                            if let Callee::Indirect(v) | Callee::CIndirect(v, _) = cl {
+                                c |= based[v.0 as usize];
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Term::Ret(vs) = &b.term {
+                    c |= vs.iter().any(|v| based[v.0 as usize]);
+                }
+                cap_block[bi] = c;
+            }
+            (based, cap_block)
+        });
         // captured (stored as a value, or given to a call that may keep or return it) before or in
         // the loop: no promotion; only after it (`late`): carried fields only, below
         let (mut captured, mut late) = (false, false);
-        for (b, &bf) in f.blocks.iter().zip(&before) {
-            let mut c = false;
-            for i in &b.insts {
-                match i {
-                    Inst::Store(_, _, _, src) | Inst::StoreX(_, _, _, _, _, src) | Inst::VStore(_, _, src) | Inst::AtomicStore(_, _, _, src) => c |= based[src.0 as usize],
-                    Inst::AtomicRmw(_, _, _, _, _, src) => c |= based[src.0 as usize],
-                    Inst::AtomicCas(_, _, _, _, _, e, nw) => c |= based[e.0 as usize] || based[nw.0 as usize],
-                    Inst::Call(cl, args, _) => {
-                        c |= args.iter().enumerate().any(|(k, a)| based[a.0 as usize] && !sroa_nocapture(cl, k));
-                        if let Callee::Indirect(v) | Callee::CIndirect(v, _) = cl {
-                            c |= based[v.0 as usize];
-                        }
-                    }
-                    _ => {}
+        for (&c, &bf) in cap_block.iter().zip(&before) {
+            if c {
+                if bf {
+                    captured = true;
+                } else {
+                    late = true;
                 }
-            }
-            if let Term::Ret(vs) = &b.term {
-                c |= vs.iter().any(|v| based[v.0 as usize]);
-            }
-            if bf {
-                captured |= c;
-            } else {
-                late |= c;
             }
         }
         if captured {
@@ -12241,6 +12286,141 @@ pub fn dead_slot_stores(f: &mut Func) -> bool {
     dead_slot_stores_with_scan(f, None)
 }
 
+#[inline]
+fn bits_set(s: &mut [u64], a: usize, b: usize) {
+    if a >= b {
+        return;
+    }
+    let wa = a / 64;
+    let wb = (b - 1) / 64;
+    let lo = !0u64 << (a & 63);
+    let hi = !0u64 >> (63 - ((b - 1) & 63));
+    if wa == wb {
+        s[wa] |= lo & hi;
+    } else {
+        s[wa] |= lo;
+        for x in &mut s[wa + 1..wb] {
+            *x = !0u64;
+        }
+        s[wb] |= hi;
+    }
+}
+
+#[inline]
+fn bits_clr(s: &mut [u64], a: usize, b: usize) {
+    if a >= b {
+        return;
+    }
+    let wa = a / 64;
+    let wb = (b - 1) / 64;
+    let lo = !0u64 << (a & 63);
+    let hi = !0u64 >> (63 - ((b - 1) & 63));
+    if wa == wb {
+        s[wa] &= !(lo & hi);
+    } else {
+        s[wa] &= !lo;
+        for x in &mut s[wa + 1..wb] {
+            *x = 0;
+        }
+        s[wb] &= !hi;
+    }
+}
+
+#[inline]
+fn bits_any(s: &[u64], a: usize, b: usize) -> bool {
+    if a >= b {
+        return false;
+    }
+    let wa = a / 64;
+    let wb = (b - 1) / 64;
+    let lo = !0u64 << (a & 63);
+    let hi = !0u64 >> (63 - ((b - 1) & 63));
+    if wa == wb {
+        (s[wa] & (lo & hi)) != 0
+    } else {
+        if (s[wa] & lo) != 0 {
+            return true;
+        }
+        if s[wa + 1..wb].iter().any(|&x| x != 0) {
+            return true;
+        }
+        (s[wb] & hi) != 0
+    }
+}
+
+#[inline]
+fn extract_bits_256(live: &[u64], start: usize, len: usize) -> [u64; 4] {
+    let mut out = [0u64; 4];
+    if len == 0 {
+        return out;
+    }
+    let nwords = (len + 63) / 64;
+    let sw = start / 64;
+    let sh = start & 63;
+    for i in 0..nwords {
+        let lo = live[sw + i] >> sh;
+        let hi = if sh != 0 && sw + i + 1 < live.len() {
+            live[sw + i + 1] << (64 - sh)
+        } else {
+            0
+        };
+        out[i] = lo | hi;
+    }
+    let rem = len & 63;
+    if rem != 0 {
+        out[nwords - 1] &= (1u64 << rem) - 1;
+    }
+    out
+}
+
+#[inline]
+fn or_bits_256(live: &mut [u64], start: usize, len: usize, bits: &[u64; 4]) {
+    if len == 0 {
+        return;
+    }
+    let nwords = (len + 63) / 64;
+    let dw = start / 64;
+    let sh = start & 63;
+    for i in 0..nwords {
+        let w = bits[i];
+        if w == 0 {
+            continue;
+        }
+        live[dw + i] |= w << sh;
+        if sh != 0 && dw + i + 1 < live.len() {
+            live[dw + i + 1] |= w >> (64 - sh);
+        }
+    }
+}
+
+fn compact_block_insts(b: &mut Block, dels_asc: &[usize]) {
+    if dels_asc.is_empty() {
+        return;
+    }
+    let mut di = 0usize;
+    let mut i = 0usize;
+    b.insts.retain(|_| {
+        let drop = di < dels_asc.len() && dels_asc[di] == i;
+        if drop {
+            di += 1;
+        }
+        i += 1;
+        !drop
+    });
+    if !b.pos.is_empty() {
+        let mut di = 0usize;
+        let mut i = 0usize;
+        b.pos.retain(|_| {
+            let drop = di < dels_asc.len() && dels_asc[di] == i;
+            if drop {
+                di += 1;
+            }
+            i += 1;
+            !drop
+        });
+    }
+}
+
 pub fn dead_slot_stores_with_scan(f: &mut Func, initial_scan: Option<&SlotScan>) -> bool {
     let ns = f.slots.len();
     if ns == 0 {
@@ -12273,20 +12453,6 @@ pub fn dead_slot_stores_with_scan(f: &mut Func, initial_scan: Option<&SlotScan>)
     }
     let w = (tot + 63) / 64;
     let sl = |v: VReg| vs[v.0 as usize].0;
-    // bits [a, b) of the bit vector
-    fn set(s: &mut [u64], a: usize, b: usize) {
-        for i in a..b {
-            s[i / 64] |= 1 << (i % 64);
-        }
-    }
-    fn clr(s: &mut [u64], a: usize, b: usize) {
-        for i in a..b {
-            s[i / 64] &= !(1 << (i % 64));
-        }
-    }
-    fn any(s: &[u64], a: usize, b: usize) -> bool {
-        (a..b).any(|i| s[i / 64] >> (i % 64) & 1 != 0)
-    }
     // what an instruction does to a tracked slot: (slot, lo, hi) read and written byte ranges,
     // hi = i64::MAX: unknown offset (the whole slot)
     #[derive(Clone, Copy)]
@@ -12337,21 +12503,21 @@ pub fn dead_slot_stores_with_scan(f: &mut Func, initial_scan: Option<&SlotScan>)
         if let Some((s2, lo, hi)) = a.wr {
             match bits(s2, lo, hi) {
                 Some((over, cov)) => {
-                    dead = !any(live, over.0, over.1);
-                    clr(live, cov.0, cov.1);
+                    dead = !bits_any(live, over.0, over.1);
+                    bits_clr(live, cov.0, cov.1);
                 }
                 None => {
                     let (x, y) = whole(s2);
-                    dead = hi == i64::MAX && !any(live, x, y);
+                    dead = hi == i64::MAX && !bits_any(live, x, y);
                 }
             }
         }
         if let Some((s2, lo, hi)) = a.rd {
             match bits(s2, lo, hi) {
-                Some((over, _)) => set(live, over.0, over.1),
+                Some((over, _)) => bits_set(live, over.0, over.1),
                 None => {
                     let (x, y) = whole(s2);
-                    set(live, x, y);
+                    bits_set(live, x, y);
                 }
             }
         }
@@ -12361,6 +12527,36 @@ pub fn dead_slot_stores_with_scan(f: &mut Func, initial_scan: Option<&SlotScan>)
     let reach = reachable(f);
     let mut order = relax_backend::frame::block_rpo(f);
     order.reverse();
+    // Precompute per-block (gen, kill) so live_in = (live_out & !kill) | gen without rescanning
+    // instructions during the backward fixpoint.
+    let mut gen = vec![0u64; nb * w];
+    let mut kill = vec![0u64; nb * w];
+    let mut has_wr = vec![false; nb];
+    for bi in 0..nb {
+        if !reach[bi] {
+            continue;
+        }
+        let bg = bi * w;
+        let g = &mut gen[bg..bg + w];
+        let k = &mut kill[bg..bg + w];
+        for i in f.blocks[bi].insts.iter().rev() {
+            let a = acc(f, i);
+            if let Some((s2, lo, hi)) = a.wr {
+                has_wr[bi] = true;
+                if let Some((_, cov)) = bits(s2, lo, hi) {
+                    bits_clr(g, cov.0, cov.1);
+                    bits_set(k, cov.0, cov.1);
+                }
+            }
+            if let Some((s2, lo, hi)) = a.rd {
+                let (x, y) = match bits(s2, lo, hi) {
+                    Some((over, _)) => over,
+                    None => whole(s2),
+                };
+                bits_set(g, x, y);
+            }
+        }
+    }
     let mut live_in = vec![0u64; nb * w];
     let mut cur = vec![0u64; w];
     let mut changed = true;
@@ -12371,52 +12567,51 @@ pub fn dead_slot_stores_with_scan(f: &mut Func, initial_scan: Option<&SlotScan>)
             if !reach[bi] {
                 continue;
             }
-            cur.iter_mut().for_each(|x| *x = 0);
+            cur.fill(0);
             for t in f.blocks[bi].term.succs() {
+                let bt = t as usize * w;
                 for j in 0..w {
-                    cur[j] |= live_in[t as usize * w + j];
+                    cur[j] |= live_in[bt + j];
                 }
             }
-            for i in f.blocks[bi].insts.iter().rev() {
-                let a = acc(f, i);
-                xfer(&mut cur, a);
+            let bg = bi * w;
+            for j in 0..w {
+                cur[j] = (cur[j] & !kill[bg + j]) | gen[bg + j];
             }
-            if live_in[bi * w..bi * w + w] != cur[..] {
-                live_in[bi * w..bi * w + w].copy_from_slice(&cur);
+            let dst = &mut live_in[bg..bg + w];
+            if dst != &cur[..] {
+                dst.copy_from_slice(&cur);
                 changed = true;
             }
         }
     }
-    let mut dead: Vec<(usize, usize)> = Vec::new();
+    let mut any_dead = false;
+    let mut block_dead: Vec<usize> = Vec::new();
     for bi in 0..nb {
-        if !reach[bi] {
+        if !reach[bi] || !has_wr[bi] {
             continue;
         }
-        cur.iter_mut().for_each(|x| *x = 0);
+        cur.fill(0);
         for t in f.blocks[bi].term.succs() {
+            let bt = t as usize * w;
             for j in 0..w {
-                cur[j] |= live_in[t as usize * w + j];
+                cur[j] |= live_in[bt + j];
             }
         }
+        block_dead.clear();
         for k in (0..f.blocks[bi].insts.len()).rev() {
             let a = acc(f, &f.blocks[bi].insts[k]);
             if xfer(&mut cur, a) {
-                dead.push((bi, k));
+                block_dead.push(k);
             }
         }
-    }
-    if dead.is_empty() {
-        return false;
-    }
-    // indices were pushed in descending order per block: removal keeps the others valid
-    for (bi, k) in dead {
-        let b = &mut f.blocks[bi];
-        b.insts.remove(k);
-        if k < b.pos.len() {
-            b.pos.remove(k);
+        if !block_dead.is_empty() {
+            block_dead.reverse();
+            compact_block_insts(&mut f.blocks[bi], &block_dead);
+            any_dead = true;
         }
     }
-    true
+    any_dead
 }
 
 /// A branch condition coalesce_slot_copies' liveness follows per value: a drop flag (true: not 0)
@@ -12477,8 +12672,10 @@ fn single_consts(f: &Func) -> Vec<Option<i64>> {
 /// of an address vreg) in the same block, with no write of that slot (`writes`) after the load; the
 /// conditions on the slots copied into such a place are added (a copy carries the value). Per
 /// block: (condition, whether its branch's taken edge is the condition being false).
+const SLOT_COND_MAX: usize = 12;
+
 fn slot_conds(f: &Func, slot_of: &dyn Fn(VReg) -> Option<(u32, i64)>, near: &dyn Fn(usize) -> bool, writes: &dyn Fn(usize, usize) -> Vec<(u32, i64, i64)>) -> (Vec<SlotCond>, Vec<Option<(usize, bool)>>) {
-    const MAX: usize = 12;
+    const MAX: usize = SLOT_COND_MAX;
     let nv = f.vregs.len();
     // 0 no def, 1 constants only, 2 another def; definition sites
     let mut kind = vec![0u8; nv];
@@ -12616,6 +12813,7 @@ pub fn coalesce_slot_copies_with_scan(f: &mut Func, prefix: bool, mut initial_sc
         // a result buffer written by one sret call and accessed otherwise only by loads, stores and
         // copies: tracked, with the call as a whole write
         let mut sret_call: Vec<Option<(usize, usize)>> = vec![None; ns];
+        let mut sret_at: FxHashMap<(usize, usize), u32> = FxHashMap::default();
         for s2 in 0..ns {
             if let Some((bi, ii)) = sc.ret_call[s2] {
                 if bi == usize::MAX {
@@ -12625,6 +12823,7 @@ pub fn coalesce_slot_copies_with_scan(f: &mut Func, prefix: bool, mut initial_sc
                     let ok = f.sret_callees.contains(id) && args.first().map_or(false, |a| vs[a.0 as usize] == (s2 as u32, 0)) && !args[1..].iter().any(|a| sl(*a) == s2 as u32);
                     if ok {
                         sret_call[s2] = Some((bi, ii));
+                        sret_at.insert((bi, ii), s2 as u32);
                     }
                 }
             }
@@ -12697,11 +12896,16 @@ pub fn coalesce_slot_copies_with_scan(f: &mut Func, prefix: bool, mut initial_sc
             }
         }
         if !selfs.is_empty() {
-            for &(bi, ii) in selfs.iter().rev() {
-                f.blocks[bi].insts.remove(ii);
-                if ii < f.blocks[bi].pos.len() {
-                    f.blocks[bi].pos.remove(ii);
+            let mut bdels: Vec<usize> = Vec::new();
+            let mut i = 0;
+            while i < selfs.len() {
+                let bi = selfs[i].0;
+                bdels.clear();
+                while i < selfs.len() && selfs[i].0 == bi {
+                    bdels.push(selfs[i].1);
+                    i += 1;
                 }
+                compact_block_insts(&mut f.blocks[bi], &bdels);
             }
             any = true;
             continue;
@@ -12760,6 +12964,15 @@ pub fn coalesce_slot_copies_with_scan(f: &mut Func, prefix: bool, mut initial_sc
         if cands.is_empty() {
             return any;
         }
+        let mut cand_slot = vec![false; ns];
+        // slot -> candidates it is in
+        let mut of_slot: Vec<Vec<usize>> = vec![Vec::new(); ns];
+        for (k, c) in cands.iter().enumerate() {
+            cand_slot[c.bs as usize] = true;
+            cand_slot[c.cs as usize] = true;
+            of_slot[c.bs as usize].push(k);
+            of_slot[c.cs as usize].push(k);
+        }
         // byte liveness of the candidates' slots (bits of up to 256 per slot, as dead_slot_stores;
         // the other tracked slots get no bits: only the candidates' bytes decide interference)
         let mut base = vec![NONE; ns];
@@ -12770,7 +12983,7 @@ pub fn coalesce_slot_copies_with_scan(f: &mut Func, prefix: bool, mut initial_sc
             if !tracked[s2] {
                 continue;
             }
-            if !cands.iter().any(|c| c.bs as usize == s2 || c.cs as usize == s2) {
+            if !cand_slot[s2] {
                 base[s2] = tot as u32;
                 continue;
             }
@@ -12799,12 +13012,11 @@ pub fn coalesce_slot_copies_with_scan(f: &mut Func, prefix: bool, mut initial_sc
                     if tr(d) { Some((sl(d), at(d), at(d) + n as i64)) } else { None },
                 ),
                 Inst::Call(..) => {
-                    let mut wr = None;
-                    for s2 in 0..ns {
-                        if sret_call[s2] == Some((bi, ii)) {
-                            wr = Some((s2 as u32, 0, f.slots[s2].size as i64));
-                        }
-                    }
+                    let wr = if sret_at.is_empty() {
+                        None
+                    } else {
+                        sret_at.get(&(bi, ii)).map(|&s2| (s2, 0, f.slots[s2 as usize].size as i64))
+                    };
                     (None, wr)
                 }
                 _ => (None, None),
@@ -12826,35 +13038,6 @@ pub fn coalesce_slot_copies_with_scan(f: &mut Func, prefix: bool, mut initial_sc
             Some((over, if cov.0 < cov.1 { cov } else { (0, 0) }))
         };
         let whole = |s2: u32| (base[s2 as usize] as usize, (base[s2 as usize] as i64 + nbits[s2 as usize]) as usize);
-        fn setb(s: &mut [u64], a: usize, b: usize) {
-            for i in a..b {
-                s[i / 64] |= 1 << (i % 64);
-            }
-        }
-        fn clrb(s: &mut [u64], a: usize, b: usize) {
-            for i in a..b {
-                s[i / 64] &= !(1 << (i % 64));
-            }
-        }
-        fn anyb(s: &[u64], a: usize, b: usize) -> bool {
-            (a..b).any(|i| s[i / 64] >> (i % 64) & 1 != 0)
-        }
-        let xfer = |live: &mut [u64], rd: Option<(u32, i64, i64)>, wr: Option<(u32, i64, i64)>| {
-            if let Some((s2, lo, hi)) = wr {
-                if let Some((_, cov)) = bits(s2, lo, hi) {
-                    clrb(live, cov.0, cov.1);
-                }
-            }
-            if let Some((s2, lo, hi)) = rd {
-                match bits(s2, lo, hi) {
-                    Some((over, _)) => setb(live, over.0, over.1),
-                    None => {
-                        let (x, y) = whole(s2);
-                        setb(live, x, y);
-                    }
-                }
-            }
-        };
         let nb = f.blocks.len();
         let reach = reachable(f);
         // Path facts: byte liveness is also computed per known value of a few branch conditions, so
@@ -12875,10 +13058,9 @@ pub fn coalesce_slot_copies_with_scan(f: &mut Func, prefix: bool, mut initial_sc
         let tr_slot = |v: VReg| { let s2 = sl(v); (s2 != NONE && tracked[s2 as usize]).then_some((s2, vs[v.0 as usize].1)) };
         // blocks reading a candidate slot, and whether one is a few blocks after a branch: only
         // branches near such reads are followed (the conditions are capped)
-        let is_cand = |s2: u32| cands.iter().any(|c| c.bs == s2 || c.cs == s2);
         let cand_read: Vec<bool> = f.blocks.iter().enumerate().map(|(bi, b)| (0..b.insts.len()).any(|ii| {
             let (rd, _) = acc(&b.insts[ii], bi, ii);
-            rd.is_some_and(|r| is_cand(r.0)) || nc_rd.get(&(bi, ii)).is_some_and(|v| v.iter().any(|&(s2, _, _)| is_cand(s2)))
+            rd.is_some_and(|r| cand_slot[r.0 as usize]) || nc_rd.get(&(bi, ii)).is_some_and(|v| v.iter().any(|&(s2, _, _)| cand_slot[s2 as usize]))
         })).collect();
         let near = |bi: usize| -> bool {
             let mut todo: Vec<(usize, u32)> = f.blocks[bi].term.succs().map(|t| (t as usize, 0)).collect();
@@ -12900,13 +13082,14 @@ pub fn coalesce_slot_copies_with_scan(f: &mut Func, prefix: bool, mut initial_sc
             ws
         });
         let nf = conds.len();
+        debug_assert!(nf <= SLOT_COND_MAX);
         let nm = 1 + 2 * nf;
         if slotcoal_trace() {
             let at: Vec<String> = branch_cond.iter().enumerate().filter_map(|(bi, c)| c.map(|(j, inv)| format!("b{}:{}{}", bi, if inv { "!" } else { "" }, j))).collect();
             eprintln!("slotcoal {}:   conditions {:?} at {}", f.name, conds, at.join(" "));
         }
         // what instruction (bi, ii) does to condition j after it
-        let effect = |bi: usize, ii: usize, j: usize| -> CondEff {
+        let effect = |bi: usize, ii: usize, wr: Option<(u32, i64, i64)>, ncw: &[(u32, i64, i64)], j: usize| -> CondEff {
             let i = &f.blocks[bi].insts[ii];
             match conds[j] {
                 SlotCond::Flag(v) => {
@@ -12936,27 +13119,167 @@ pub fn coalesce_slot_copies_with_scan(f: &mut Func, prefix: bool, mut initial_sc
                             }
                         }
                         _ => {
-                            let (_, wr) = acc(i, bi, ii);
                             let killed = wr.is_some_and(|(s2, lo, hi)| hit(s2, lo, hi))
-                                || nc_wr.get(&(bi, ii)).is_some_and(|v| v.iter().any(|&(s2, lo, hi)| hit(s2, lo, hi)));
+                                || ncw.iter().any(|&(s2, lo, hi)| hit(s2, lo, hi));
                             if killed { CondEff::Kill } else { CondEff::Same }
                         }
                     }
                 }
             }
         };
+        // Pre-extract compact per-block slot & condition events so both forward/backward
+        // fixed-point iterations and the interference pass skip irrelevant ALU instructions.
+        #[derive(Clone, Copy)]
+        enum CoalMemOp {
+            None,
+            Bits {
+                cov_lo: u32,
+                cov_hi: u32,
+                rd_lo: u32,
+                rd_hi: u32,
+                extra_start: u32,
+                extra_len: u16,
+            },
+            ByteCopy {
+                db: u32,
+                sb: u32,
+                len: u16,
+            },
+        }
+        #[derive(Clone, Copy)]
+        struct CoalEvent {
+            ii: u32,
+            mem: CoalMemOp,
+            cond_idx: u32,
+        }
+        let mut all_events: Vec<CoalEvent> = Vec::new();
+        let mut block_ev: Vec<(usize, usize)> = vec![(0, 0); nb];
+        let mut extra_rd: Vec<(u32, u32)> = Vec::new();
+        // Encoded per-condition effect: 0 = Same, 1 = Kill, 2 = Set(false), 3 = Set(true), 4+i = From(i)
+        let mut cond_effs: Vec<[u8; SLOT_COND_MAX]> = Vec::new();
+        // Candidate-slot writes per block: (inst_idx, slot, lo, hi)
+        let mut all_writes: Vec<(u32, u32, i64, i64)> = Vec::new();
+        let mut block_wr: Vec<(usize, usize)> = vec![(0, 0); nb];
+        for bi in 0..nb {
+            let ev_start = all_events.len();
+            let wr_start = all_writes.len();
+            if reach[bi] {
+                let insts = &f.blocks[bi].insts;
+                for (ii, i) in insts.iter().enumerate() {
+                    let (rd, wr) = acc(i, bi, ii);
+                    let ncw = nc_wr.get(&(bi, ii)).map(|v| v.as_slice()).unwrap_or(&[]);
+                    if let Some((s2, lo, hi)) = wr {
+                        if !of_slot[s2 as usize].is_empty() {
+                            all_writes.push((ii as u32, s2, lo, hi));
+                        }
+                    }
+                    for &(s2, lo, hi) in ncw {
+                        if !of_slot[s2 as usize].is_empty() {
+                            all_writes.push((ii as u32, s2, lo, hi));
+                        }
+                    }
+                    let mut mem = CoalMemOp::None;
+                    let mut done = false;
+                    if let Inst::Copy(d, s2v, n) = *i {
+                        if let (Some((ds, dat)), Some((ss, sat))) = (tr_slot(d), tr_slot(s2v)) {
+                            let n = n as i64;
+                            if gran[ds as usize] == 1 && gran[ss as usize] == 1 && nbits[ds as usize] > 0 && nbits[ss as usize] > 0 && dat >= 0 && sat >= 0
+                                && dat + n <= f.slots[ds as usize].size as i64 && sat + n <= f.slots[ss as usize].size as i64 {
+                                if n > 0 {
+                                    mem = CoalMemOp::ByteCopy {
+                                        db: base[ds as usize] + dat as u32,
+                                        sb: base[ss as usize] + sat as u32,
+                                        len: n as u16,
+                                    };
+                                }
+                                done = true;
+                            }
+                        }
+                    }
+                    if !done {
+                        let (cov_lo, cov_hi) = match wr.and_then(|(s2, lo, hi)| bits(s2, lo, hi)) {
+                            Some((_, (a, b))) if a < b => (a as u32, b as u32),
+                            _ => (0, 0),
+                        };
+                        let (mut rd_lo, mut rd_hi) = match rd {
+                            Some((s2, lo, hi)) => {
+                                let (a, b) = match bits(s2, lo, hi) {
+                                    Some((over, _)) => over,
+                                    None => whole(s2),
+                                };
+                                if a < b { (a as u32, b as u32) } else { (0, 0) }
+                            }
+                            None => (0, 0),
+                        };
+                        let extra_start = extra_rd.len() as u32;
+                        let mut extra_len = 0u16;
+                        if let Some(v) = nc_rd.get(&(bi, ii)) {
+                            for &(s2, lo, hi) in v {
+                                let (a, b) = match bits(s2, lo, hi) {
+                                    Some((over, _)) => over,
+                                    None => whole(s2),
+                                };
+                                if a < b {
+                                    if rd_lo == rd_hi {
+                                        rd_lo = a as u32;
+                                        rd_hi = b as u32;
+                                    } else {
+                                        extra_rd.push((a as u32, b as u32));
+                                        extra_len += 1;
+                                    }
+                                }
+                            }
+                        }
+                        if cov_lo < cov_hi || rd_lo < rd_hi || extra_len > 0 {
+                            mem = CoalMemOp::Bits { cov_lo, cov_hi, rd_lo, rd_hi, extra_start, extra_len };
+                        }
+                    }
+                    let mut cond_idx = NONE;
+                    if nf > 0 {
+                        let mut eff_arr = [0u8; SLOT_COND_MAX];
+                        let mut any_eff = false;
+                        for j in 0..nf {
+                            let code = match effect(bi, ii, wr, ncw, j) {
+                                CondEff::Same => 0,
+                                CondEff::Kill => 1,
+                                CondEff::Set(false) => 2,
+                                CondEff::Set(true) => 3,
+                                CondEff::From(idx) => 4 + idx as u8,
+                            };
+                            if code != 0 {
+                                eff_arr[j] = code;
+                                any_eff = true;
+                            }
+                        }
+                        if any_eff {
+                            cond_idx = cond_effs.len() as u32;
+                            cond_effs.push(eff_arr);
+                        }
+                    }
+                    if !matches!(mem, CoalMemOp::None) || cond_idx != NONE {
+                        all_events.push(CoalEvent { ii: ii as u32, mem, cond_idx });
+                    }
+                }
+            }
+            block_ev[bi] = (ev_start, all_events.len());
+            block_wr[bi] = (wr_start, all_writes.len());
+        }
         // forward: per block entry and condition, its known value (0 unknown, 1 false, 2 true,
         // 3 not reached yet)
         let order_f = relax_backend::frame::block_rpo(f);
-        let mut fin = vec![3u8; nb * nf.max(1)];
-        let apply = |st: &mut Vec<u8>, bi: usize, ii: usize| {
-            let before = st.clone();
+        let mut fin: Vec<[u8; SLOT_COND_MAX]> = if nf > 0 { vec![[3u8; SLOT_COND_MAX]; nb] } else { Vec::new() };
+        let apply_eff = |st: &mut [u8; SLOT_COND_MAX], eff_arr: &[u8; SLOT_COND_MAX]| {
+            let before = *st;
             for j in 0..nf {
-                st[j] = match effect(bi, ii, j) {
-                    CondEff::Same => before[j],
-                    CondEff::Kill => 0,
-                    CondEff::Set(b) => if b { 2 } else { 1 },
-                    CondEff::From(i) => if before[i] == 3 { 0 } else { before[i] },
+                st[j] = match eff_arr[j] {
+                    0 => before[j],
+                    1 => 0,
+                    2 => 1,
+                    3 => 2,
+                    x => {
+                        let idx = (x - 4) as usize;
+                        if before[idx] == 3 { 0 } else { before[idx] }
+                    }
                 };
             }
         };
@@ -12967,16 +13290,16 @@ pub fn coalesce_slot_copies_with_scan(f: &mut Func, prefix: bool, mut initial_sc
                     preds[t as usize].push(bi);
                 }
             }
-            let mut exits: Vec<Option<Vec<u8>>> = vec![None; nb];
+            let mut exits: Vec<Option<[u8; SLOT_COND_MAX]>> = vec![None; nb];
             let mut changed = true;
             while changed {
                 changed = false;
                 for &b in &order_f {
                     let bi = b as usize;
-                    let mut st: Vec<u8> = if bi == 0 { vec![0; nf] } else { vec![3; nf] };
+                    let mut st = if bi == 0 { [0u8; SLOT_COND_MAX] } else { [3u8; SLOT_COND_MAX] };
                     for &p in &preds[bi] {
-                        let Some(ex) = &exits[p] else { continue };
-                        let mut e = ex.clone();
+                        let Some(ex) = exits[p] else { continue };
+                        let mut e = ex;
                         if let (Some((j, inv)), Term::Branch(_, t, el)) = (branch_cond[p], &f.blocks[p].term) {
                             if t != el {
                                 // the value this edge says (2 true, 1 false); the other one makes it unreachable
@@ -12988,17 +13311,20 @@ pub fn coalesce_slot_copies_with_scan(f: &mut Func, prefix: bool, mut initial_sc
                             st[j] = match (st[j], e[j]) { (3, x) | (x, 3) => x, (x, y) if x == y => x, _ => 0 };
                         }
                     }
-                    if bi != 0 && st.iter().all(|&x| x == 3) && preds[bi].iter().all(|&p| exits[p].is_none()) {
+                    if bi != 0 && st[..nf].iter().all(|&x| x == 3) && preds[bi].iter().all(|&p| exits[p].is_none()) {
                         continue;
                     }
-                    let entry_changed = fin[bi * nf..bi * nf + nf] != st[..];
+                    let entry_changed = fin[bi][..nf] != st[..nf];
                     if entry_changed {
-                        fin[bi * nf..bi * nf + nf].copy_from_slice(&st);
+                        fin[bi] = st;
                     }
                     if entry_changed || exits[bi].is_none() {
-                        let mut ex = st.clone();
-                        for ii in 0..f.blocks[bi].insts.len() {
-                            apply(&mut ex, bi, ii);
+                        let mut ex = st;
+                        let (es, ee) = block_ev[bi];
+                        for ev in &all_events[es..ee] {
+                            if ev.cond_idx != NONE {
+                                apply_eff(&mut ex, &cond_effs[ev.cond_idx as usize]);
+                            }
                         }
                         exits[bi] = Some(ex);
                         changed = true;
@@ -13008,9 +13334,12 @@ pub fn coalesce_slot_copies_with_scan(f: &mut Func, prefix: bool, mut initial_sc
         }
         // a block's live-out per mode from its successors' live-in (`li`: nb * nm * w)
         let live_out = |li: &[u64], bi: usize, out: &mut [u64]| {
-            out.iter_mut().for_each(|x| *x = 0);
+            out.fill(0);
             let term = &f.blocks[bi].term;
-            let fl = match (*term).clone() { Term::Branch(_, t, e) if t != e => branch_cond[bi].map(|(j, inv)| if inv { (j, e as usize, t as usize) } else { (j, t as usize, e as usize) }), _ => None };
+            let fl = match term {
+                Term::Branch(_, t, e) if t != e => branch_cond[bi].map(|(j, inv)| if inv { (j, *e as usize, *t as usize) } else { (j, *t as usize, *e as usize) }),
+                _ => None,
+            };
             for m in 0..nm {
                 let o = &mut out[m * w..m * w + w];
                 match fl {
@@ -13018,93 +13347,93 @@ pub fn coalesce_slot_copies_with_scan(f: &mut Func, prefix: bool, mut initial_sc
                         // the true edge says the condition is true, the other that it is false
                         let (from_t, from_e) = if m == 0 { (2 + 2 * j, 1 + 2 * j) } else if m == 1 + 2 * j { (usize::MAX, m) } else if m == 2 + 2 * j { (m, usize::MAX) } else { (m, m) };
                         if from_t != usize::MAX {
-                            for x in 0..w { o[x] |= li[(t * nm + from_t) * w + x]; }
+                            let base_t = (t * nm + from_t) * w;
+                            for x in 0..w { o[x] |= li[base_t + x]; }
                         }
                         if from_e != usize::MAX {
-                            for x in 0..w { o[x] |= li[(e * nm + from_e) * w + x]; }
+                            let base_e = (e * nm + from_e) * w;
+                            for x in 0..w { o[x] |= li[base_e + x]; }
                         }
                     }
                     None => {
                         for t in term.succs() {
-                            for x in 0..w { o[x] |= li[(t as usize * nm + m) * w + x]; }
+                            let base_t = (t as usize * nm + m) * w;
+                            for x in 0..w { o[x] |= li[base_t + x]; }
                         }
                     }
                 }
             }
         };
-        // one instruction backwards on one live set (a copy reads the source bytes whose
-        // destination bytes are live after it, when both are tracked at known offsets, byte
-        // granular)
-        let xfer_inst = |live: &mut [u64], i: &Inst, bi: usize, ii: usize| {
-            let (rd, wr) = acc(i, bi, ii);
-            let mut done = false;
-            if let Inst::Copy(d, s2v, n) = *i {
-                if let (Some((ds, dat)), Some((ss, sat))) = (tr_slot(d), tr_slot(s2v)) {
-                    let n = n as i64;
-                    if gran[ds as usize] == 1 && gran[ss as usize] == 1 && nbits[ds as usize] > 0 && nbits[ss as usize] > 0 && dat >= 0 && sat >= 0
-                        && dat + n <= f.slots[ds as usize].size as i64 && sat + n <= f.slots[ss as usize].size as i64 {
-                        let (db, sb) = (base[ds as usize] as usize + dat as usize, base[ss as usize] as usize + sat as usize);
-                        let mask: Vec<bool> = (0..n as usize).map(|x| live[(db + x) / 64] >> ((db + x) % 64) & 1 != 0).collect();
-                        clrb(live, db, db + n as usize);
-                        for (x, &m) in mask.iter().enumerate() {
-                            if m { live[(sb + x) / 64] |= 1 << ((sb + x) % 64); }
+        // one pre-extracted event backwards on one live set
+        #[inline]
+        fn xfer_mem(live: &mut [u64], mem: CoalMemOp, extra_rd: &[(u32, u32)]) {
+            match mem {
+                CoalMemOp::None => {}
+                CoalMemOp::ByteCopy { db, sb, len } => {
+                    let (db, sb, len) = (db as usize, sb as usize, len as usize);
+                    let mask = extract_bits_256(live, db, len);
+                    bits_clr(live, db, db + len);
+                    or_bits_256(live, sb, len, &mask);
+                }
+                CoalMemOp::Bits { cov_lo, cov_hi, rd_lo, rd_hi, extra_start, extra_len } => {
+                    if cov_lo < cov_hi {
+                        bits_clr(live, cov_lo as usize, cov_hi as usize);
+                    }
+                    if rd_lo < rd_hi {
+                        bits_set(live, rd_lo as usize, rd_hi as usize);
+                    }
+                    if extra_len > 0 {
+                        let es = extra_start as usize;
+                        for &(a, b) in &extra_rd[es..es + extra_len as usize] {
+                            bits_set(live, a as usize, b as usize);
                         }
-                        done = true;
                     }
                 }
             }
-            if !done {
-                xfer(live, rd, wr);
-            }
-            if let Some(v) = nc_rd.get(&(bi, ii)) {
-                for &r in v {
-                    xfer(live, Some(r), None);
-                }
-            }
-        };
-        // one instruction backwards in every mode: before it in mode m (nothing known, or
+        }
+        // one event backwards in every mode: before it in mode m (nothing known, or
         // condition c has value v) the live set after it is the plain one cut by every
         // condition whose value after it follows from m and the instruction
         let mut tmp = vec![0u64; nm * w];
-        let mut effs: Vec<CondEff> = vec![CondEff::Same; nf];
-        let mut step = |cur: &mut [u64], i: &Inst, bi: usize, ii: usize| {
+        let mut step_event = |cur: &mut [u64], ev: &CoalEvent| {
             if nf == 0 {
-                xfer_inst(cur, i, bi, ii);
+                xfer_mem(cur, ev.mem, &extra_rd);
                 return;
             }
-            for j in 0..nf { effs[j] = effect(bi, ii, j); }
-            // (the usual case: the instruction leaves every condition as it is; each mode then
-            // goes on from its own after-state)
-            if effs.iter().all(|e| matches!(e, CondEff::Same)) {
+            if ev.cond_idx == NONE {
                 for m in 0..nm {
-                    xfer_inst(&mut cur[m * w..m * w + w], i, bi, ii);
+                    xfer_mem(&mut cur[m * w..m * w + w], ev.mem, &extra_rd);
                 }
                 return;
             }
+            let eff_arr = &cond_effs[ev.cond_idx as usize];
             for m in 0..nm {
                 let (mc, mv) = if m == 0 { (usize::MAX, false) } else { ((m - 1) / 2, (m - 1) % 2 == 1) };
                 let t = &mut tmp[m * w..m * w + w];
                 t.copy_from_slice(&cur[0..w]);
                 for j in 0..nf {
-                    let val = match effs[j] {
-                        CondEff::Set(b) => Some(b),
-                        CondEff::From(c) if c == mc => Some(mv),
-                        CondEff::Same if j == mc => Some(mv),
+                    let val = match eff_arr[j] {
+                        2 => Some(false),
+                        3 => Some(true),
+                        x if x >= 4 && (x - 4) as usize == mc => Some(mv),
+                        0 if j == mc => Some(mv),
                         _ => None,
                     };
                     if let Some(v) = val {
                         let mm = if v { 2 + 2 * j } else { 1 + 2 * j };
-                        for x in 0..w { t[x] &= cur[mm * w + x]; }
+                        let base_m = mm * w;
+                        for x in 0..w { t[x] &= cur[base_m + x]; }
                     }
                 }
             }
-            for m in 0..nm {
-                let t = &mut tmp[m * w..m * w + w];
-                xfer_inst(t, i, bi, ii);
+            if !matches!(ev.mem, CoalMemOp::None) {
+                for m in 0..nm {
+                    xfer_mem(&mut tmp[m * w..m * w + w], ev.mem, &extra_rd);
+                }
             }
             cur.copy_from_slice(&tmp);
         };
-        let mut order = order_f.clone();
+        let mut order = order_f;
         order.reverse();
         let mut live_in = vec![0u64; nb * nm * w];
         let mut cur = vec![0u64; nm * w];
@@ -13117,11 +13446,14 @@ pub fn coalesce_slot_copies_with_scan(f: &mut Func, prefix: bool, mut initial_sc
                     continue;
                 }
                 live_out(&live_in, bi, &mut cur);
-                for (ii, i) in f.blocks[bi].insts.iter().enumerate().rev() {
-                    step(&mut cur, i, bi, ii);
+                let (es, ee) = block_ev[bi];
+                for ev in all_events[es..ee].iter().rev() {
+                    step_event(&mut cur, ev);
                 }
-                if live_in[bi * nm * w..(bi + 1) * nm * w] != cur[..] {
-                    live_in[bi * nm * w..(bi + 1) * nm * w].copy_from_slice(&cur);
+                let base_li = bi * nm * w;
+                let dst = &mut live_in[base_li..base_li + nm * w];
+                if dst != &cur[..] {
+                    dst.copy_from_slice(&cur);
                     changed = true;
                 }
             }
@@ -13136,12 +13468,11 @@ pub fn coalesce_slot_copies_with_scan(f: &mut Func, prefix: bool, mut initial_sc
         for (bi, b) in f.blocks.iter().enumerate() {
             for (ii, i) in b.insts.iter().enumerate() {
                 let (_, wr) = acc(i, bi, ii);
-                let mut ws: Vec<(u32, i64, i64)> = wr.into_iter().collect();
-                if let Some(v) = nc_wr.get(&(bi, ii)) { ws.extend(v.iter().copied()); }
-                for (s2, lo, hi) in ws {
+                let ncw = nc_wr.get(&(bi, ii)).map(|v| v.as_slice()).unwrap_or(&[]);
+                for (s2, lo, hi) in wr.into_iter().chain(ncw.iter().copied()) {
                     match bits(s2, lo, hi) {
-                        Some((over, _)) => setb(&mut written, over.0, over.1),
-                        None => { let (x, y) = whole(s2); setb(&mut written, x, y); }
+                        Some((over, _)) => bits_set(&mut written, over.0, over.1),
+                        None => { let (x, y) = whole(s2); bits_set(&mut written, x, y); }
                     }
                 }
             }
@@ -13150,77 +13481,86 @@ pub fn coalesce_slot_copies_with_scan(f: &mut Func, prefix: bool, mut initial_sc
         let mut bad = vec![false; cands.len()];
         // (trace: where each candidate first interfered)
         let mut bad_at: Vec<String> = vec![String::new(); cands.len()];
-        // slot -> candidates it is in
-        let mut of_slot: Vec<Vec<usize>> = vec![Vec::new(); ns];
-        for (k, c) in cands.iter().enumerate() {
-            of_slot[c.bs as usize].push(k);
-            of_slot[c.cs as usize].push(k);
-        }
+        let mut cond_states: Vec<(u32, [u8; SLOT_COND_MAX])> = Vec::new();
         for bi in 0..nb {
-            if !reach[bi] {
+            let (ws, we) = block_wr[bi];
+            if !reach[bi] || ws == we {
                 continue;
             }
             live_out(&live_in, bi, &mut cur);
-            // the conditions' known values after each instruction
-            let mut facts: Vec<Vec<u8>> = Vec::new();
+            let (es, ee) = block_ev[bi];
+            let evs = &all_events[es..ee];
             if nf > 0 {
-                let mut st = fin[bi * nf..bi * nf + nf].to_vec();
-                for ii in 0..f.blocks[bi].insts.len() {
-                    apply(&mut st, bi, ii);
-                    facts.push(st.clone());
+                cond_states.clear();
+                let mut st = fin[bi];
+                for ev in evs {
+                    if ev.cond_idx != NONE {
+                        apply_eff(&mut st, &cond_effs[ev.cond_idx as usize]);
+                        cond_states.push((ev.ii, st));
+                    }
                 }
             }
-            for ii in (0..f.blocks[bi].insts.len()).rev() {
-                eff.copy_from_slice(&cur[0..w]);
-                for x in 0..w { eff[x] &= written[x]; }
-                if nf > 0 {
-                    for (j, &k) in facts[ii].iter().enumerate() {
-                        let m = match k { 1 => 1 + 2 * j, 2 => 2 + 2 * j, _ => continue };
-                        for x in 0..w { eff[x] &= cur[m * w + x]; }
+            let mut ev_cursor = evs.len();
+            let mut cs_cursor = cond_states.len();
+            let mut prev_ii = u32::MAX;
+            for &(ii_u32, s2, lo, hi) in all_writes[ws..we].iter().rev() {
+                if ii_u32 != prev_ii {
+                    while ev_cursor > 0 && evs[ev_cursor - 1].ii > ii_u32 {
+                        ev_cursor -= 1;
+                        step_event(&mut cur, &evs[ev_cursor]);
                     }
+                    eff.copy_from_slice(&cur[0..w]);
+                    for x in 0..w { eff[x] &= written[x]; }
+                    if nf > 0 {
+                        while cs_cursor > 0 && cond_states[cs_cursor - 1].0 > ii_u32 {
+                            cs_cursor -= 1;
+                        }
+                        let st = if cs_cursor > 0 { &cond_states[cs_cursor - 1].1 } else { &fin[bi] };
+                        for j in 0..nf {
+                            let m = match st[j] { 1 => 1 + 2 * j, 2 => 2 + 2 * j, _ => continue };
+                            let base_m = m * w;
+                            for x in 0..w { eff[x] &= cur[base_m + x]; }
+                        }
+                    }
+                    prev_ii = ii_u32;
                 }
-                let (_, wr) = acc(&f.blocks[bi].insts[ii], bi, ii);
-                // a nocapture call may write any byte of its extent in the slots it is passed
-                let ncw: Vec<(u32, i64, i64)> = nc_wr.get(&(bi, ii)).cloned().unwrap_or_default();
+                let ii = ii_u32 as usize;
                 // `cur` is live after this instruction: a write of one candidate slot needs the
                 // partner's same bytes dead here
-                for (s2, lo, hi) in wr.into_iter().chain(ncw.iter().copied()) {
-                    for &k in &of_slot[s2 as usize] {
-                        let c = cands[k];
-                        if (c.bi, c.ii) == (bi, ii) || bad[k] {
-                            continue;
-                        }
-                        // Project the write into the partner's byte coordinates before rounding
-                        // to its liveness buckets. A tag outside the payload cannot clobber it.
-                        let small_size = i64::from(f.slots[c.small as usize].size);
-                        let (other, range) = if s2 == c.small {
-                            let range = if hi == i64::MAX { Some((c.off, c.off + small_size)) }
-                                else if lo < 0 || hi > small_size || lo >= hi { None }
-                                else { Some((lo + c.off, hi + c.off)) };
-                            (c.large, range)
+                for &k in &of_slot[s2 as usize] {
+                    let c = cands[k];
+                    if (c.bi, c.ii) == (bi, ii) || bad[k] {
+                        continue;
+                    }
+                    // Project the write into the partner's byte coordinates before rounding
+                    // to its liveness buckets. A tag outside the payload cannot clobber it.
+                    let small_size = i64::from(f.slots[c.small as usize].size);
+                    let (other, range) = if s2 == c.small {
+                        let range = if hi == i64::MAX { Some((c.off, c.off + small_size)) }
+                            else if lo < 0 || hi > small_size || lo >= hi { None }
+                            else { Some((lo + c.off, hi + c.off)) };
+                        (c.large, range)
+                    } else {
+                        let range = if hi == i64::MAX || lo < 0 || hi > i64::from(f.slots[c.large as usize].size) || lo >= hi {
+                            None
                         } else {
-                            let range = if hi == i64::MAX || lo < 0 || hi > i64::from(f.slots[c.large as usize].size) || lo >= hi {
-                                None
-                            } else {
-                                let (start, end) = (lo.max(c.off), hi.min(c.off + small_size));
-                                if start >= end { continue; }
-                                Some((start - c.off, end - c.off))
-                            };
-                            (c.small, range)
+                            let (start, end) = (lo.max(c.off), hi.min(c.off + small_size));
+                            if start >= end { continue; }
+                            Some((start - c.off, end - c.off))
                         };
-                        let (start, end) = range.and_then(|(lo, hi)| bits(other, lo, hi)).map_or_else(|| whole(other), |(over, _)| over);
-                        let hit = anyb(&eff, start, end);
-                        if hit {
-                            bad[k] = true;
-                            if slotcoal_trace() {
-                                let (x, y) = whole(other);
-                                let live: Vec<usize> = (x..y).filter(|&q| eff[q / 64] >> (q % 64) & 1 != 0).map(|q| (q - x) * gran[other as usize] as usize).collect();
-                                bad_at[k] = format!(" at b{}#{} (write of {} [{}..{}) by {:?}{}); {} live bytes of {} there: {:?}", bi, ii, s2, lo, if hi == i64::MAX { -1 } else { hi }, f.blocks[bi].insts[ii], if nc_wr.contains_key(&(bi, ii)) { ", a nocapture call" } else { "" }, live.len(), other, &live[..live.len().min(24)]);
-                            }
+                        (c.small, range)
+                    };
+                    let (start, end) = range.and_then(|(lo, hi)| bits(other, lo, hi)).map_or_else(|| whole(other), |(over, _)| over);
+                    let hit = bits_any(&eff, start, end);
+                    if hit {
+                        bad[k] = true;
+                        if slotcoal_trace() {
+                            let (x, y) = whole(other);
+                            let live: Vec<usize> = (x..y).filter(|&q| eff[q / 64] >> (q % 64) & 1 != 0).map(|q| (q - x) * gran[other as usize] as usize).collect();
+                            bad_at[k] = format!(" at b{}#{} (write of {} [{}..{}) by {:?}{}); {} live bytes of {} there: {:?}", bi, ii, s2, lo, if hi == i64::MAX { -1 } else { hi }, f.blocks[bi].insts[ii], if nc_wr.contains_key(&(bi, ii)) { ", a nocapture call" } else { "" }, live.len(), other, &live[..live.len().min(24)]);
                         }
                     }
                 }
-                step(&mut cur, &f.blocks[bi].insts[ii], bi, ii);
             }
         }
         // One instruction reading one slot of a pair and writing the other: liveness after it says
@@ -13243,16 +13583,14 @@ pub fn coalesce_slot_copies_with_scan(f: &mut Func, prefix: bool, mut initial_sc
             }
             for (ii, i) in b.insts.iter().enumerate() {
                 let (rd, wr) = acc(i, bi, ii);
-                let mut rds: Vec<(u32, i64, i64)> = rd.into_iter().collect();
-                let mut wrs: Vec<(u32, i64, i64)> = wr.into_iter().collect();
-                if let Some(v) = nc_rd.get(&(bi, ii)) { rds.extend(v.iter().copied()); }
-                if let Some(v) = nc_wr.get(&(bi, ii)) { wrs.extend(v.iter().copied()); }
-                if rds.is_empty() || wrs.is_empty() {
+                let ncr = nc_rd.get(&(bi, ii)).map(|v| v.as_slice()).unwrap_or(&[]);
+                let ncw = nc_wr.get(&(bi, ii)).map(|v| v.as_slice()).unwrap_or(&[]);
+                if (rd.is_none() && ncr.is_empty()) || (wr.is_none() && ncw.is_empty()) {
                     continue;
                 }
                 let is_copy = matches!(i, Inst::Copy(..));
-                for &(rs, rlo, rhi) in &rds {
-                    for &(ws, wlo, whi) in &wrs {
+                for (rs, rlo, rhi) in rd.into_iter().chain(ncr.iter().copied()) {
+                    for (ws, wlo, whi) in wr.into_iter().chain(ncw.iter().copied()) {
                         if rs == ws {
                             continue;
                         }
@@ -13327,12 +13665,17 @@ pub fn coalesce_slot_copies_with_scan(f: &mut Func, prefix: bool, mut initial_sc
         if dels.is_empty() {
             return any;
         }
-        dels.sort_unstable_by(|x, y| y.cmp(x));
-        for (cb, ci) in dels {
-            f.blocks[cb].insts.remove(ci);
-            if ci < f.blocks[cb].pos.len() {
-                f.blocks[cb].pos.remove(ci);
+        dels.sort_unstable();
+        let mut bdels: Vec<usize> = Vec::new();
+        let mut di = 0;
+        while di < dels.len() {
+            let cb = dels[di].0;
+            bdels.clear();
+            while di < dels.len() && dels[di].0 == cb {
+                bdels.push(dels[di].1);
+                di += 1;
             }
+            compact_block_insts(&mut f.blocks[cb], &bdels);
         }
         for d in &mut f.dbg {
             if let DbgLoc::Slot(slot, off) = &mut d.loc {
@@ -13347,24 +13690,54 @@ pub fn coalesce_slot_copies_with_scan(f: &mut Func, prefix: bool, mut initial_sc
             }
         }
         for bi in 0..nb {
-            let mut k = 0;
-            while k < f.blocks[bi].insts.len() {
-                if let Inst::SlotAddr(d, s) = f.blocks[bi].insts[k] {
+            let has_insert = f.blocks[bi].insts.iter().any(|inst| {
+                matches!(*inst, Inst::SlotAddr(_, s) if to[s as usize].1 != 0)
+            });
+            if !has_insert {
+                for inst in &mut f.blocks[bi].insts {
+                    if let Inst::SlotAddr(d, s) = *inst {
+                        let (into, _) = to[s as usize];
+                        if s != into {
+                            *inst = Inst::SlotAddr(d, into);
+                        }
+                    }
+                }
+                continue;
+            }
+            let old_insts = std::mem::take(&mut f.blocks[bi].insts);
+            let has_pos = f.blocks[bi].pos.len() == old_insts.len();
+            let old_pos = if has_pos { std::mem::take(&mut f.blocks[bi].pos) } else { Vec::new() };
+            let mut new_insts = Vec::with_capacity(old_insts.len() + 4);
+            let mut new_pos = if has_pos { Vec::with_capacity(old_pos.len() + 4) } else { Vec::new() };
+            for (k, inst) in old_insts.into_iter().enumerate() {
+                if let Inst::SlotAddr(d, s) = inst {
                     let (into, off) = to[s as usize];
                     if off != 0 {
                         let t = f.vreg(Cls::I);
-                        let b = &mut f.blocks[bi];
-                        b.insts[k] = Inst::SlotAddr(t, into);
-                        b.insts.insert(k + 1, Inst::IBinI(IOp::Add, IntTy { bits: 64, signed: false }, d, t, off));
-                        if b.pos.len() + 1 == b.insts.len() {
-                            b.pos.insert(k + 1, b.pos[k]);
+                        new_insts.push(Inst::SlotAddr(t, into));
+                        new_insts.push(Inst::IBinI(IOp::Add, IntTy { bits: 64, signed: false }, d, t, off));
+                        if has_pos {
+                            let p = old_pos[k];
+                            new_pos.push(p);
+                            new_pos.push(p);
                         }
-                        k += 1;
+                        continue;
                     } else if s != into {
-                        f.blocks[bi].insts[k] = Inst::SlotAddr(d, into);
+                        new_insts.push(Inst::SlotAddr(d, into));
+                        if has_pos {
+                            new_pos.push(old_pos[k]);
+                        }
+                        continue;
                     }
                 }
-                k += 1;
+                new_insts.push(inst);
+                if has_pos {
+                    new_pos.push(old_pos[k]);
+                }
+            }
+            f.blocks[bi].insts = new_insts;
+            if has_pos {
+                f.blocks[bi].pos = new_pos;
             }
         }
         any = true;

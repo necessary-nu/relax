@@ -726,11 +726,12 @@ impl Flat<'_> {
                 read.extend(inlined.iter().map(|x| x.0));
                 relax_backend::passes::simplify(options, &mut f, ro, true, true);
                 for _ in 0..3 {
-                    let changed = relax_codegen::opt::forward_const_slots(&mut f, ro)
-                        | relax_codegen::opt::forward_slot_copies(&mut f)
-                        | relax_codegen::opt::forward_slot_dests(&mut f)
-                        | relax_codegen::opt::forward_slot_loads(&mut f)
-                        | relax_backend::passes::sroa(&mut f);
+                    let mut changed = relax_codegen::opt::forward_const_slots(&mut f, ro);
+                    let mut scan = None;
+                    changed |= run_with_scan(&mut f, &mut scan, relax_codegen::opt::forward_slot_copies_with_scan);
+                    changed |= run_with_scan(&mut f, &mut scan, relax_codegen::opt::forward_slot_dests_with_scan);
+                    changed |= run_with_scan(&mut f, &mut scan, relax_codegen::opt::forward_slot_loads_with_scan);
+                    changed |= relax_backend::passes::sroa(&mut f);
                     if !changed {
                         break;
                     }
@@ -1690,9 +1691,10 @@ pub(super) fn baseline_rir(options: &crate::options::Options, func: &mut relax_b
     }
     relax_backend::passes::simplify(options, func, ro, true, false);
     for _ in 0..3 {
-        let mut changed = relax_codegen::opt::forward_slot_dests(func);
-        changed |= relax_codegen::opt::forward_slot_dests_x(options, func, BIG_SLOT);
-        changed |= relax_codegen::opt::forward_slot_copies(func);
+        let mut scan = None;
+        let mut changed = run_with_scan(func, &mut scan, relax_codegen::opt::forward_slot_dests_with_scan);
+        changed |= run_with_scan(func, &mut scan, |f, sc| relax_codegen::opt::forward_slot_dests_x_with_scan(options, f, BIG_SLOT, sc));
+        changed |= run_with_scan(func, &mut scan, relax_codegen::opt::forward_slot_copies_with_scan);
         if !changed { break; }
         relax_backend::passes::simplify(options, func, ro, true, false);
     }
@@ -1740,9 +1742,10 @@ pub(super) fn opt_pipeline_inner(options: &crate::options::Options, func: &mut r
         // SROA on the lowered code first: one simplify (with CSE) then sees the scalars
         let t = relax_backend::stats::pass_clock();
         if full && cfg.sroa {
-            relax_codegen::opt::forward_slot_copies(func);
+            let mut scan = None;
+            run_with_scan(func, &mut scan, relax_codegen::opt::forward_slot_copies_with_scan);
             verify_pass(func, "forward_slot_copies");
-            relax_codegen::opt::forward_slot_loads(func);
+            run_with_scan(func, &mut scan, relax_codegen::opt::forward_slot_loads_with_scan);
             verify_pass(func, "forward_slot_loads");
         }
         let s1 = cfg.sroa && relax_backend::passes::sroa(func);
@@ -1771,12 +1774,13 @@ pub(super) fn opt_pipeline_inner(options: &crate::options::Options, func: &mut r
             if !(cfg.sroa && func.slots.iter().any(|s| s.size >= dests_min)) {
                 break;
             }
-            let mut ch = relax_codegen::opt::forward_slot_dests(func);
+            let mut scan = None;
+            let mut ch = run_with_scan(func, &mut scan, relax_codegen::opt::forward_slot_dests_with_scan);
             verify_pass(func, "forward_slot_dests");
-            ch |= relax_codegen::opt::forward_slot_dests_x(options, func, dests_min);
+            ch |= run_with_scan(func, &mut scan, |f, sc| relax_codegen::opt::forward_slot_dests_x_with_scan(options, f, dests_min, sc));
             verify_pass(func, "forward_slot_dests_x");
             if !full {
-                ch |= relax_codegen::opt::forward_slot_copies(func);
+                ch |= run_with_scan(func, &mut scan, relax_codegen::opt::forward_slot_copies_with_scan);
                 verify_pass(func, "forward_slot_copies");
             }
             if !ch {
@@ -1791,9 +1795,10 @@ pub(super) fn opt_pipeline_inner(options: &crate::options::Options, func: &mut r
         let mut fw = cfg.sroa && relax_codegen::opt::forward_const_slots(func, ro);
         verify_pass(func, "forward_const_slots");
         if full && cfg.sroa {
-            fw |= relax_codegen::opt::forward_slot_copies(func);
+            let mut scan = None;
+            fw |= run_with_scan(func, &mut scan, relax_codegen::opt::forward_slot_copies_with_scan);
             verify_pass(func, "forward_slot_copies");
-            fw |= relax_codegen::opt::forward_slot_loads(func);
+            fw |= run_with_scan(func, &mut scan, relax_codegen::opt::forward_slot_loads_with_scan);
             verify_pass(func, "forward_slot_loads");
         }
         let s2 = full && cfg.sroa && relax_backend::passes::sroa(func);
@@ -2367,15 +2372,18 @@ fn tier1_optimize_body_with(options: &crate::options::Options, func: &mut relax_
         if mask.allows(func, Mask::HAS_BYTE_STORE) { relax_codegen::loops::merge_stores(options, func); }
         // unrolled reads at constant offsets: the slots they read can now go to registers (a
         // write-through counter's stores nobody reads go first, then the copy chains)
-        if cfg.sroa && mask.allows(func, Mask::HAS_SLOTS) && relax_codegen::opt::dead_slot_stores(func) {
-            relax_codegen::opt::forward_slot_copies(func);
-        }
         // a store and its load that the unrolled loop sat between are one block now: forward
         // (`data[i..i + 8].try_into().unwrap_or([0; 8])`: the Result's tag stored, the default's
         // fill loop, the tag loaded -- the always-Ok branch and the payload's slot chain stayed)
-        if cfg.sroa && mask.allows(func, Mask::HAS_SLOTS) && relax_codegen::opt::forward_slot_loads(func) {
-            relax_backend::passes::simplify(options, func, ro, cfg.imm, cfg.cse);
-            relax_codegen::opt::dead_slot_stores(func);
+        if cfg.sroa && mask.allows(func, Mask::HAS_SLOTS) {
+            let mut scan = None;
+            if run_with_scan(func, &mut scan, relax_codegen::opt::dead_slot_stores_with_scan) {
+                run_with_scan(func, &mut scan, relax_codegen::opt::forward_slot_copies_with_scan);
+            }
+            if run_with_scan(func, &mut scan, relax_codegen::opt::forward_slot_loads_with_scan) {
+                relax_backend::passes::simplify(options, func, ro, cfg.imm, cfg.cse);
+                relax_codegen::opt::dead_slot_stores(func);
+            }
         }
         if cfg.sroa && relax_backend::passes::sroa(func) {
             relax_backend::passes::live_dce(func);
@@ -2487,8 +2495,8 @@ fn tier1_optimize_body_with(options: &crate::options::Options, func: &mut relax_
     if mask.allows(func, Mask::HAS_LOOP) && relax_codegen::loops::unroll_loops(options, func) {
         mask = Mask::scan(func);
     }
-    // byte stores of one value's bytes -> one wide store (before address modes)
-    if mask.allows(func, Mask::HAS_BYTE_STORE) { relax_codegen::loops::merge_stores(options, func); }
+    // contiguous narrow/constant stores (including 8B/float -> 16B VStore) -> wide stores (before address modes)
+    relax_codegen::loops::merge_stores(options, func);
     // contiguous narrow loads assembled via shifts/ORs -> one wide load (before address modes)
     if mask.allows(func, Mask::HAS_NARROW_LOAD) { relax_codegen::loops::merge_loads(options, func); }
     // f32 lane stores of one 16 bytes -> one vector store
@@ -3672,12 +3680,21 @@ pub(super) fn tier1_simplify(options: &crate::options::Options, func: &mut relax
             }
             relax_backend::passes::simplify(options, func, ro, cfg.imm, cfg.cse);
             // simplify merges the blocks a copy and its reads were split over: forward again
-            for _ in 0..2 {
-                compile_checkpoint();
-                if !(cfg.sroa && (relax_codegen::opt::forward_const_slots(func, ro) | relax_codegen::opt::forward_slot_copies(func) | relax_codegen::opt::forward_slot_dests(func) | relax_codegen::opt::forward_slot_dests_x(options, func, if !t1.shared_prep || export_o3_mode() { EXPORT_DEST_SLOT } else { BIG_SLOT }) | relax_codegen::opt::forward_slot_loads(func))) {
-                    break;
+            if cfg.sroa {
+                let dests_min = if !t1.shared_prep || export_o3_mode() { EXPORT_DEST_SLOT } else { BIG_SLOT };
+                for _ in 0..2 {
+                    compile_checkpoint();
+                    let mut changed = relax_codegen::opt::forward_const_slots(func, ro);
+                    let mut scan = None;
+                    changed |= run_with_scan(func, &mut scan, relax_codegen::opt::forward_slot_copies_with_scan);
+                    changed |= run_with_scan(func, &mut scan, relax_codegen::opt::forward_slot_dests_with_scan);
+                    changed |= run_with_scan(func, &mut scan, |f, sc| relax_codegen::opt::forward_slot_dests_x_with_scan(options, f, dests_min, sc));
+                    changed |= run_with_scan(func, &mut scan, relax_codegen::opt::forward_slot_loads_with_scan);
+                    if !changed {
+                        break;
+                    }
+                    relax_backend::passes::simplify_fold_dce(func, ro, cfg.imm);
                 }
-                relax_backend::passes::simplify_fold_dce(func, ro, cfg.imm);
             }
         }
     }
@@ -3694,43 +3711,50 @@ pub(super) fn tier1_simplify(options: &crate::options::Options, func: &mut relax
     inlined
 }
 
+fn run_with_scan(
+    f: &mut relax_backend::rir::Func,
+    scan: &mut Option<relax_backend::passes::SlotScan>,
+    pass: impl FnOnce(&mut relax_backend::rir::Func, Option<&relax_backend::passes::SlotScan>) -> bool,
+) -> bool {
+    if f.slots.is_empty() {
+        return false;
+    }
+    let sc = scan.get_or_insert_with(|| relax_backend::passes::slot_scan(f));
+    let changed = pass(f, Some(sc));
+    if changed {
+        *scan = None;
+    }
+    changed
+}
+
 /// Post-inline cleanup (codegen2's copy-elimination finding + LLVM SROA's whole-slot slicing):
 /// small aggregate temporaries the inlined bodies copy through (Option payloads, sret results)
 /// are forwarded from 32 bytes up, then groups copied in and out are tiled into registers;
 /// later wider loads of narrower stores otherwise fail store forwarding (layout_widgets). Runs
 /// after inlining and again after full unrolling.
 pub(super) fn slot_cleanup(options: &crate::options::Options, func: &mut relax_backend::rir::Func, ro: Option<relax_backend::passes::RoReader>, cfg: &relax_codegen::opt::OptCfg) {
-    use relax_backend::passes::{slot_scan, SlotScan};
     use relax_codegen::opt;
-
-    fn run(f: &mut relax_backend::rir::Func, scan: &mut Option<SlotScan>,
-           pass: impl FnOnce(&mut relax_backend::rir::Func, Option<&SlotScan>) -> bool) -> bool {
-        let sc = scan.get_or_insert_with(|| slot_scan(f));
-        let changed = pass(f, Some(sc));
-        if changed { *scan = None; }
-        changed
-    }
 
     for _ in 0..3 {
         compile_checkpoint();
         // merge_copy_runs can scan a sanitized copy of the input. Share only subsequent scans.
         let mut changed = !relax_backend::stats::opt_off(options, "-copyruns") && opt::merge_copy_runs(func);
         let mut scan = None;
-        changed |= run(func, &mut scan, opt::dead_slot_stores_with_scan);
-        changed |= run(func, &mut scan, opt::forward_slot_dests_with_scan);
-        changed |= run(func, &mut scan, |f, sc| opt::forward_slot_dests_x_with_scan(options, f, 32, sc));
+        changed |= run_with_scan(func, &mut scan, opt::dead_slot_stores_with_scan);
+        changed |= run_with_scan(func, &mut scan, opt::forward_slot_dests_with_scan);
+        changed |= run_with_scan(func, &mut scan, |f, sc| opt::forward_slot_dests_x_with_scan(options, f, 32, sc));
         if !relax_backend::stats::opt_off(options, "-slotcoal") {
             let prefix = !relax_backend::stats::opt_off(options, "-slotprefix");
-            changed |= run(func, &mut scan, |f, sc| opt::coalesce_slot_copies_with_scan(f, prefix, sc));
+            changed |= run_with_scan(func, &mut scan, |f, sc| opt::coalesce_slot_copies_with_scan(f, prefix, sc));
         }
-        changed |= run(func, &mut scan, opt::split_wide_slot_accesses_with_scan);
+        changed |= run_with_scan(func, &mut scan, opt::split_wide_slot_accesses_with_scan);
         if opt::sroa_post_inline(func) {
             scan = None;
             changed = true;
         }
         if !changed { break; }
-        run(func, &mut scan, opt::forward_slot_copies_with_scan);
-        run(func, &mut scan, opt::forward_slot_loads_with_scan);
+        run_with_scan(func, &mut scan, opt::forward_slot_copies_with_scan);
+        run_with_scan(func, &mut scan, opt::forward_slot_loads_with_scan);
         relax_backend::passes::simplify(options, func, ro, cfg.imm, false);
     }
 }

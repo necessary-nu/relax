@@ -837,6 +837,13 @@ pub fn vectorize_reductions(options: &relax_session::Options, f: &mut Func) -> b
     changed |= vectorize_lane_accumulators(options, f);
     if fast { changed |= crate::opt::contract_fast_products(options, f); }
     let nb0 = f.blocks.len();
+    // Skip reachability and def/use scans when no block has a single-block self-loop.
+    if !(1..nb0).any(|bi| matches!(
+        f.blocks[bi].term,
+        Term::Branch(_, t, e) if (t as usize == bi) != (e as usize == bi)
+    )) {
+        return changed;
+    }
     let mut ndef = vec![0u32; f.vregs.len()];
     let mut nuse = vec![0u32; f.vregs.len()];
     // uses in blocks nothing reaches (a bounds check's panic call once the check folded) count
@@ -1386,38 +1393,175 @@ pub fn merge_stores(options: &relax_session::Options, f: &mut Func) -> bool {
     if !merge_stores_on(options) {
         return false;
     }
+    let cstores_on = !relax_backend::stats::opt_off(options, "-cstores");
+    let can_vstore = vectorize_on(options)
+        && (options.target.starts_with("aarch64-") || options.target.starts_with("x86_64-"))
+        && !relax_backend::stats::opt_off(options, "-vstoremerge");
+    if !f.blocks.iter().any(|b| {
+        b.insts.len() >= 2
+            && b.insts
+                .iter()
+                .filter(|i| matches!(i, Inst::Store(..)))
+                .take(2)
+                .count()
+                == 2
+    }) {
+        return false;
+    }
     let nv = f.vregs.len();
     let mut nuse = vec![0u32; nv];
     let mut ndef = vec![0u32; nv];
+    for p in &f.params {
+        ndef[p.0 as usize] += 1;
+    }
+    let mut tu = Vec::new();
     for b in &f.blocks {
         for i in &b.insts {
             for_uses(i, |u| nuse[u.0 as usize] += 1);
             for_defs(i, |d| ndef[d.0 as usize] += 1);
         }
-        match &b.term {
-            Term::Branch(c, _, _) => nuse[c.0 as usize] += 1,
-            Term::Ret(vs) => vs.iter().for_each(|v| nuse[v.0 as usize] += 1),
-            _ => {}
+        tu.clear();
+        relax_backend::regalloc::term_uses(&b.term, &mut tu);
+        for &v in &tu {
+            nuse[v.0 as usize] += 1;
         }
     }
-    // single-definition integer constants (stored bytes of a fill)
-    let mut kconst: Vec<Option<i64>> = vec![None; nv];
-    for b in &f.blocks {
-        for i in &b.insts {
-            if let Inst::Iconst(d, k) = *i {
-                if ndef[d.0 as usize] == 1 {
-                    kconst[d.0 as usize] = Some(k);
+    // Single-definition integer/float constants: (raw little-endian bits, tag)
+    // tag: 0 = Iconst, 1 = Fconst(f32), 2 = Fconst(f64)
+    let mut cbits: Vec<Option<(u64, u8)>> = vec![None; nv];
+    if cstores_on {
+        for b in &f.blocks {
+            for i in &b.insts {
+                match *i {
+                    Inst::Iconst(d, k) if ndef[d.0 as usize] == 1 => {
+                        cbits[d.0 as usize] = Some((k as u64, 0));
+                    }
+                    Inst::Fconst(d, bits, wide) if ndef[d.0 as usize] == 1 => {
+                        let (b, tag) = if wide { (bits, 2) } else { (bits as u32 as u64, 1) };
+                        cbits[d.0 as usize] = Some((b, tag));
+                    }
+                    _ => {}
                 }
             }
         }
     }
+    // Track stack slots read by scalar loads so we avoid emitting 16B VStores (which
+    // inhibit SROA and cause 16B->scalar store-forwarding stalls) or turning float stores
+    // into integer stores on float-loaded slots.
+    let mut vslot: Vec<u32> = Vec::new();
+    let mut slot_scalar_load: Vec<bool> = Vec::new();
+    let mut slot_float_load: Vec<bool> = Vec::new();
+    if cstores_on && !f.slots.is_empty() {
+        vslot.resize(nv, u32::MAX);
+        slot_scalar_load.resize(f.slots.len(), false);
+        slot_float_load.resize(f.slots.len(), false);
+        for b in &f.blocks {
+            for i in &b.insts {
+                if let Inst::SlotAddr(d, s) = *i {
+                    if ndef[d.0 as usize] == 1 {
+                        vslot[d.0 as usize] = s;
+                    }
+                }
+            }
+        }
+        for b in &f.blocks {
+            for i in &b.insts {
+                match *i {
+                    Inst::Mov(d, a) | Inst::IBinI(IOp::Add | IOp::Sub, _, d, a, _)
+                        if ndef[d.0 as usize] == 1 && vslot[a.0 as usize] != u32::MAX =>
+                    {
+                        vslot[d.0 as usize] = vslot[a.0 as usize];
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for b in &f.blocks {
+            for i in &b.insts {
+                match *i {
+                    Inst::Load(m, _, b_reg, _) | Inst::LoadX(m, _, b_reg, ..) => {
+                        let s = vslot[b_reg.0 as usize];
+                        if s != u32::MAX {
+                            slot_scalar_load[s as usize] = true;
+                            if matches!(m, Mem::F32 | Mem::F64) {
+                                slot_float_load[s as usize] = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let slot_of = |p: VReg| -> Option<usize> {
+        let s = vslot.get(p.0 as usize).copied().unwrap_or(u32::MAX);
+        (s != u32::MAX).then_some(s as usize)
+    };
+    let allow_vstore = |p: VReg| -> bool {
+        can_vstore && !slot_of(p).is_some_and(|s| slot_scalar_load[s])
+    };
+    let allow_float_cstore = |p: VReg| -> bool {
+        !slot_of(p).is_some_and(|s| slot_float_load[s])
+    };
     // merged constants: one definition each, at the top of the entry block
     let mut consts: FxHashMap<i64, VReg> = FxHashMap::default();
-    let mut new_consts: Vec<(VReg, i64)> = Vec::new();
+    let mut vconsts: FxHashMap<u32, VReg> = FxHashMap::default();
+    let mut new_consts: Vec<Inst> = Vec::new();
     let mut changed = false;
+    // Constant store entry inside a barrier-free window: (inst_idx, off, width, le_bytes)
+    type CStore = (usize, i32, u8, [u8; 8]);
+    let flush_cwin = |cwin_base: &mut Option<VReg>,
+                      cwin: &mut Vec<CStore>,
+                      cwin_other: &mut Vec<(i64, i64)>,
+                      cgroups: &mut Vec<(Vec<usize>, VReg, i32, Vec<u8>)>| {
+        cwin_other.clear();
+        let Some(bp) = cwin_base.take() else {
+            cwin.clear();
+            return;
+        };
+        if cwin.len() < 2 {
+            cwin.clear();
+            return;
+        }
+        cwin.sort_unstable_by_key(|e| e.1);
+        let (k0, off0, w0, b0) = cwin[0];
+        let mut run_start = off0;
+        let mut run_end = off0 as i64 + w0 as i64;
+        let mut ks = vec![k0; w0 as usize];
+        let mut bytes = b0[..w0 as usize].to_vec();
+        for &(k, off, w, b) in &cwin[1..] {
+            if off as i64 == run_end {
+                ks.resize(ks.len() + w as usize, k);
+                bytes.extend_from_slice(&b[..w as usize]);
+                run_end += w as i64;
+            } else {
+                if ks.first() != ks.last() {
+                    cgroups.push((ks, bp, run_start, bytes));
+                }
+                run_start = off;
+                run_end = off as i64 + w as i64;
+                ks = vec![k; w as usize];
+                bytes = b[..w as usize].to_vec();
+            }
+        }
+        if ks.first() != ks.last() {
+            cgroups.push((ks, bp, run_start, bytes));
+        }
+        cwin.clear();
+    };
     for bi in 0..f.blocks.len() {
         let n = f.blocks[bi].insts.len();
-        if n < 2 || !f.blocks[bi].insts.iter().any(|i| matches!(i, Inst::Store(Mem::Int(1, _), ..)) || matches!(*i, Inst::Store(Mem::Int(2 | 4, _), _, _, v) if kconst[v.0 as usize].is_some())) {
+        if n < 2
+            || !f.blocks[bi].insts.iter().any(|i| {
+                matches!(i, Inst::Store(Mem::Int(1, _), ..))
+                    || (cstores_on
+                        && matches!(
+                            *i,
+                            Inst::Store(Mem::Int(2 | 4 | 8, _) | Mem::F32 | Mem::F64, _, _, v)
+                                if cbits[v.0 as usize].is_some()
+                        ))
+            })
+        {
             continue;
         }
         // single-def values defined in this block: index of their def
@@ -1449,53 +1593,70 @@ pub fn merge_stores(options: &relax_session::Options, f: &mut Func) -> bool {
         // groups: (store indices, base, start offset, x)
         let mut groups: Vec<(Vec<usize>, VReg, i32, VReg)> = Vec::new();
         let mut cur: Option<(Vec<usize>, VReg, i32, VReg)> = None;
-        // runs of constant byte stores: (store indices, base, start offset, bytes)
+        // runs of constant stores: (per-byte store indices, base, start offset, bytes)
         let mut cgroups: Vec<(Vec<usize>, VReg, i32, Vec<u8>)> = Vec::new();
-        let mut ccur: Option<(Vec<usize>, VReg, i32, Vec<u8>)> = None;
+        let mut cwin_base: Option<VReg> = None;
+        let mut cwin: Vec<CStore> = Vec::new();
+        let mut cwin_other: Vec<(i64, i64)> = Vec::new();
         for (k, i) in insts.iter().enumerate() {
-            let touches = matches!(i, Inst::Load(..) | Inst::LoadX(..) | Inst::VLoad(..) | Inst::VGather(..) | Inst::VTbl(..)) || crate::opt::is_mem_effect_pub(i);
-            // 2- and 4-byte stores of constants join a run of constant stores too (two zeroed
-            // u32 fields are one 8-byte store of 0: LLVM MergeConsecutiveStores)
-            if let Inst::Store(Mem::Int(w @ (2 | 4), _), p, off, v) = *i {
-                if let Some(c) = kconst[v.0 as usize].filter(|_| !relax_backend::stats::opt_off(options, "-cstores")) {
-                    if let Some(g) = cur.take() {
-                        groups.push(g);
-                    }
-                    let cont = matches!(&ccur, Some((ks, bp, st, _)) if *bp == p && off == st + ks.len() as i32);
-                    if !cont {
-                        if let Some(g) = ccur.take() {
-                            cgroups.push(g);
+            // Constant integer (1/2/4/8B) or float (4/8B) stores join the barrier-free window
+            // for their base so out-of-order fields (`#[repr(Rust)]`) merge after sorting.
+            let cstore = if cstores_on {
+                match *i {
+                    Inst::Store(Mem::Int(w @ (1 | 2 | 4 | 8), _), p, off, v) => {
+                        match cbits[v.0 as usize] {
+                            Some((bits, 0)) => Some((p, off, w, bits)),
+                            _ => None,
                         }
-                        ccur = Some((Vec::new(), p, off, Vec::new()));
                     }
-                    let g = ccur.as_mut().unwrap();
-                    for b in 0..w as usize {
-                        g.0.push(k);
-                        g.3.push((c as u64 >> (8 * b)) as u8);
+                    Inst::Store(Mem::F32, p, off, v) if allow_float_cstore(p) => {
+                        match cbits[v.0 as usize] {
+                            Some((bits, 1)) => Some((p, off, 4, bits)),
+                            _ => None,
+                        }
                     }
+                    Inst::Store(Mem::F64, p, off, v) if allow_float_cstore(p) => {
+                        match cbits[v.0 as usize] {
+                            Some((bits, 2)) => Some((p, off, 8, bits)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some((p, off, w, bits)) = cstore {
+                if let Some(g) = cur.take() {
+                    groups.push(g);
+                }
+                if off.checked_add(w as i32).is_none() {
+                    flush_cwin(&mut cwin_base, &mut cwin, &mut cwin_other, &mut cgroups);
                     continue;
                 }
+                let (lo, hi) = (off as i64, off as i64 + w as i64);
+                let fits = cwin_base == Some(p)
+                    && cwin.len() < 64
+                    && !cwin.iter().any(|&(_, eo, ew, _)| lo < eo as i64 + ew as i64 && (eo as i64) < hi)
+                    && !cwin_other.iter().any(|&(olo, ohi)| lo < ohi && olo < hi);
+                if !fits {
+                    flush_cwin(&mut cwin_base, &mut cwin, &mut cwin_other, &mut cgroups);
+                    cwin_base = Some(p);
+                }
+                cwin.push((k, off, w, bits.to_le_bytes()));
+                continue;
             }
             if let Inst::Store(Mem::Int(1, _), p, off, v) = *i {
-                if let Some(c) = kconst[v.0 as usize].filter(|_| !relax_backend::stats::opt_off(options, "-cstores")) {
-                    if let Some(g) = cur.take() {
-                        groups.push(g);
-                    }
-                    let cont = matches!(&ccur, Some((ks, bp, st, _)) if *bp == p && off == st + ks.len() as i32);
-                    if cont {
-                        let g = ccur.as_mut().unwrap();
-                        g.0.push(k);
-                        g.3.push(c as u8);
-                    } else {
-                        if let Some(g) = ccur.take() {
-                            cgroups.push(g);
-                        }
-                        ccur = Some((vec![k], p, off, vec![c as u8]));
-                    }
-                    continue;
-                }
-                if let Some(g) = ccur.take() {
-                    cgroups.push(g);
+                // Non-constant 1-byte store: may stay interleaved with `cwin` if on the same base
+                // at a disjoint offset; otherwise flushes `cwin`.
+                let (lo, hi) = (off as i64, off as i64 + 1);
+                if cwin_base == Some(p)
+                    && cwin_other.len() < 32
+                    && !cwin.iter().any(|&(_, eo, ew, _)| lo < eo as i64 + ew as i64 && (eo as i64) < hi)
+                {
+                    cwin_other.push((lo, hi));
+                } else {
+                    flush_cwin(&mut cwin_base, &mut cwin, &mut cwin_other, &mut cgroups);
                 }
                 let (x, sh) = source(v);
                 let cont = match &cur {
@@ -1515,13 +1676,54 @@ pub fn merge_stores(options: &relax_session::Options, f: &mut Func) -> bool {
                 }
                 continue;
             }
+            // Non-constant direct store to the same base at a disjoint offset commutes with
+            // independent constant stores (e.g., `#[repr(Rust)]` struct literal with dynamic
+            // fields interleaved between zeroed fields).
+            if let Inst::Store(m, p, off, _) = *i {
+                if let Some(g) = cur.take() {
+                    groups.push(g);
+                }
+                let mw = match m {
+                    Mem::Int(w, _) => w as i64,
+                    Mem::F32 => 4,
+                    Mem::F64 => 8,
+                };
+                let (lo, hi) = (off as i64, off as i64 + mw);
+                if cwin_base == Some(p)
+                    && cwin_other.len() < 32
+                    && !cwin.iter().any(|&(_, eo, ew, _)| lo < eo as i64 + ew as i64 && (eo as i64) < hi)
+                {
+                    cwin_other.push((lo, hi));
+                } else {
+                    flush_cwin(&mut cwin_base, &mut cwin, &mut cwin_other, &mut cgroups);
+                }
+                continue;
+            }
+            if let Inst::VStore(p, off, v) = *i {
+                if let Some(g) = cur.take() {
+                    groups.push(g);
+                }
+                let vw = if f.vregs[v.0 as usize] == Cls::V256 { 32 } else { 16 };
+                let (lo, hi) = (off as i64, off as i64 + vw);
+                if cwin_base == Some(p)
+                    && cwin_other.len() < 32
+                    && !cwin.iter().any(|&(_, eo, ew, _)| lo < eo as i64 + ew as i64 && (eo as i64) < hi)
+                {
+                    cwin_other.push((lo, hi));
+                } else {
+                    flush_cwin(&mut cwin_base, &mut cwin, &mut cwin_other, &mut cgroups);
+                }
+                continue;
+            }
+            let touches = matches!(
+                i,
+                Inst::Load(..) | Inst::LoadX(..) | Inst::VLoad(..) | Inst::VLoadX(..) | Inst::VGather(..) | Inst::VTbl(..)
+            ) || crate::opt::is_mem_effect_pub(i);
             if touches {
                 if let Some(g) = cur.take() {
                     groups.push(g);
                 }
-                if let Some(g) = ccur.take() {
-                    cgroups.push(g);
-                }
+                flush_cwin(&mut cwin_base, &mut cwin, &mut cwin_other, &mut cgroups);
             } else {
                 // the base or x redefined in between: the group ends
                 let mut redef = false;
@@ -1531,21 +1733,19 @@ pub fn merge_stores(options: &relax_session::Options, f: &mut Func) -> bool {
                 if redef {
                     groups.push(cur.take().unwrap());
                 }
-                let mut redef = false;
-                if let Some((_, bp, _, _)) = &ccur {
-                    for_defs(i, |d| redef |= d == *bp);
-                }
-                if redef {
-                    cgroups.push(ccur.take().unwrap());
+                if let Some(bp) = cwin_base {
+                    let mut credef = false;
+                    for_defs(i, |d| credef |= d == bp);
+                    if credef {
+                        flush_cwin(&mut cwin_base, &mut cwin, &mut cwin_other, &mut cgroups);
+                    }
                 }
             }
         }
         if let Some(g) = cur.take() {
             groups.push(g);
         }
-        if let Some(g) = ccur.take() {
-            cgroups.push(g);
-        }
+        flush_cwin(&mut cwin_base, &mut cwin, &mut cwin_other, &mut cgroups);
         let mut remove: Vec<usize> = Vec::new();
         let mut replace: Vec<(usize, Inst)> = Vec::new();
         for (ks, p, st, x) in groups {
@@ -1557,8 +1757,37 @@ pub fn merge_stores(options: &relax_session::Options, f: &mut Func) -> bool {
         for (ks, p, st, bytes) in cgroups {
             // ks: per byte, the store that writes it; a wide store covers whole stores only
             let boundary = |q: usize| q == 0 || q == ks.len() || ks[q] != ks[q - 1];
+            let vstore_ok = allow_vstore(p);
             let mut j = 0;
             while ks.len() - j >= 2 {
+                // 16-byte VStore for repeated 32-bit patterns (zeros, -1, f32/u32 splats)
+                if vstore_ok && ks.len() - j >= 16 && boundary(j + 16) && ks[j] != ks[j + 15] {
+                    let p0 = u32::from_le_bytes(bytes[j..j + 4].try_into().unwrap());
+                    let p1 = u32::from_le_bytes(bytes[j + 4..j + 8].try_into().unwrap());
+                    let p2 = u32::from_le_bytes(bytes[j + 8..j + 12].try_into().unwrap());
+                    let p3 = u32::from_le_bytes(bytes[j + 12..j + 16].try_into().unwrap());
+                    if p0 == p1 && p0 == p2 && p0 == p3 {
+                        let kv = match vconsts.get(&p0) {
+                            Some(&v) => v,
+                            None => {
+                                let v = f.vreg(Cls::V128);
+                                nuse.push(0);
+                                ndef.push(1);
+                                new_consts.push(Inst::VConst(v, p0));
+                                vconsts.insert(p0, v);
+                                v
+                            }
+                        };
+                        let anchor = *ks[j..j + 16].iter().max().unwrap();
+                        replace.push((anchor, Inst::VStore(p, st + j as i32, kv)));
+                        let mut gone: Vec<usize> = ks[j..j + 16].iter().copied().filter(|&x| x != anchor).collect();
+                        gone.sort_unstable();
+                        gone.dedup();
+                        remove.extend_from_slice(&gone);
+                        j += 16;
+                        continue;
+                    }
+                }
                 let Some(w) = [8usize, 4, 2].into_iter().find(|&w| ks.len() - j >= w && boundary(j + w) && ks[j] != ks[j + w - 1]) else {
                     // no wider store starts here: step over this store's bytes
                     let mut e = j + 1;
@@ -1580,13 +1809,15 @@ pub fn merge_stores(options: &relax_session::Options, f: &mut Func) -> bool {
                         let v = f.vreg(Cls::I);
                         nuse.push(0);
                         ndef.push(1);
-                        new_consts.push((v, val));
+                        new_consts.push(Inst::Iconst(v, val));
                         consts.insert(val, v);
                         v
                     }
                 };
-                replace.push((ks[j + w - 1], Inst::Store(Mem::Int(w as u8, false), p, st + j as i32, kv)));
-                let mut gone: Vec<usize> = ks[j..j + w - 1].iter().copied().filter(|&x| x != ks[j + w - 1]).collect();
+                let anchor = *ks[j..j + w].iter().max().unwrap();
+                replace.push((anchor, Inst::Store(Mem::Int(w as u8, false), p, st + j as i32, kv)));
+                let mut gone: Vec<usize> = ks[j..j + w].iter().copied().filter(|&x| x != anchor).collect();
+                gone.sort_unstable();
                 gone.dedup();
                 remove.extend_from_slice(&gone);
                 j += w;
@@ -1642,11 +1873,10 @@ pub fn merge_stores(options: &relax_session::Options, f: &mut Func) -> bool {
         let b0 = &mut f.blocks[0];
         let has_pos = b0.pos.len() == b0.insts.len();
         let p0 = b0.pos.first().copied().unwrap_or(b0.term_pos);
-        for (k, (v, val)) in new_consts.into_iter().enumerate() {
-            b0.insts.insert(k, Inst::Iconst(v, val));
-            if has_pos {
-                b0.pos.insert(k, p0);
-            }
+        let n_new = new_consts.len();
+        b0.insts.splice(0..0, new_consts);
+        if has_pos {
+            b0.pos.splice(0..0, std::iter::repeat(p0).take(n_new));
         }
     }
     changed
@@ -3958,5 +4188,327 @@ mod slot_init_tests {
         for disp in [0, 4, -68] {
             assert!(!removes_fill(&mut schedule(64, disp)), "uninitialized read at displacement {disp}");
         }
+    }
+
+    #[test]
+    fn merge_stores_out_of_order_fields_and_interleaved_dynamic() {
+        let mut f = Func::new("ooo".into(), 0);
+        let p = f.vreg(Cls::I);
+        let dyn_v = f.vreg(Cls::I);
+        f.params.extend([p, dyn_v]);
+        let k1 = f.vreg(Cls::I);
+        let k2 = f.vreg(Cls::I);
+        let k3 = f.vreg(Cls::I);
+        let k4 = f.vreg(Cls::I);
+        // Out-of-order fields: [4..8]=k2, [8..16]=dyn_v (disjoint), [0..4]=k1, [17..18]=k4, [16..17]=k3
+        block(
+            &mut f,
+            vec![
+                Inst::Iconst(k1, 0x0403_0201),
+                Inst::Iconst(k2, 0x0807_0605),
+                Inst::Iconst(k3, 0x11),
+                Inst::Iconst(k4, 0x22),
+                Inst::Store(Mem::Int(4, false), p, 4, k2),
+                Inst::Store(Mem::Int(8, false), p, 8, dyn_v),
+                Inst::Store(Mem::Int(4, false), p, 0, k1),
+                Inst::Store(Mem::Int(1, false), p, 17, k4),
+                Inst::Store(Mem::Int(1, false), p, 16, k3),
+            ],
+            Term::Ret(vec![]),
+        );
+        let opts = relax_session::Options::default();
+        assert!(merge_stores(&opts, &mut f));
+        f.verify().unwrap();
+        let mut kv = FxHashMap::default();
+        for i in &f.blocks[0].insts {
+            if let Inst::Iconst(d, k) = *i {
+                kv.insert(d.0, k);
+            }
+        }
+        let int_stores: Vec<(u8, i32, Option<i64>)> = f.blocks[0]
+            .insts
+            .iter()
+            .filter_map(|i| match *i {
+                Inst::Store(Mem::Int(w, _), _, off, v) => Some((w, off, kv.get(&v.0).copied())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            int_stores,
+            vec![
+                (8, 8, None),
+                (8, 0, Some(0x0807_0605_0403_0201)),
+                (2, 16, Some(0x2211)),
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_stores_respects_aliasing_and_overlap_barriers() {
+        let opts = relax_session::Options::default();
+        // 1. Store to a potentially aliasing base p2 in between must block merging.
+        let mut f = Func::new("alias".into(), 0);
+        let p = f.vreg(Cls::I);
+        let p2 = f.vreg(Cls::I);
+        let k0 = f.vreg(Cls::I);
+        f.params.extend([p, p2]);
+        block(
+            &mut f,
+            vec![
+                Inst::Iconst(k0, 0),
+                Inst::Store(Mem::Int(4, false), p, 4, k0),
+                Inst::Store(Mem::Int(4, false), p2, 0, k0),
+                Inst::Store(Mem::Int(4, false), p, 0, k0),
+            ],
+            Term::Ret(vec![]),
+        );
+        assert!(!merge_stores(&opts, &mut f), "store to aliasing base must end window");
+
+        // 2. Overlapping dynamic store to the same base must prevent reordering across it.
+        let mut f = Func::new("overlap_dyn".into(), 0);
+        let p = f.vreg(Cls::I);
+        let x = f.vreg(Cls::I);
+        let k0 = f.vreg(Cls::I);
+        f.params.extend([p, x]);
+        block(
+            &mut f,
+            vec![
+                Inst::Iconst(k0, 0),
+                Inst::Store(Mem::Int(4, false), p, 0, k0),
+                Inst::Store(Mem::Int(4, false), p, 0, x),
+                Inst::Store(Mem::Int(4, false), p, 4, k0),
+            ],
+            Term::Ret(vec![]),
+        );
+        assert!(!merge_stores(&opts, &mut f), "overlapping dynamic store must flush window");
+
+        // 3. Overlapping constant overwrite flushes the prior store, then merges subsequent ones.
+        let mut f = Func::new("overlap_const".into(), 0);
+        let p = f.vreg(Cls::I);
+        let k1 = f.vreg(Cls::I);
+        let k2 = f.vreg(Cls::I);
+        let k3 = f.vreg(Cls::I);
+        f.params.push(p);
+        block(
+            &mut f,
+            vec![
+                Inst::Iconst(k1, 1),
+                Inst::Iconst(k2, 2),
+                Inst::Iconst(k3, 3),
+                Inst::Store(Mem::Int(4, false), p, 0, k1),
+                Inst::Store(Mem::Int(4, false), p, 0, k2),
+                Inst::Store(Mem::Int(4, false), p, 4, k3),
+            ],
+            Term::Ret(vec![]),
+        );
+        assert!(merge_stores(&opts, &mut f));
+        f.verify().unwrap();
+        let mut kv = FxHashMap::default();
+        for i in &f.blocks[0].insts {
+            if let Inst::Iconst(d, k) = *i {
+                kv.insert(d.0, k);
+            }
+        }
+        let int_stores: Vec<(u8, i32, i64)> = f.blocks[0]
+            .insts
+            .iter()
+            .filter_map(|i| match *i {
+                Inst::Store(Mem::Int(w, _), _, off, v) => Some((w, off, kv[&v.0])),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(int_stores, vec![(4, 0, 1), (8, 0, 0x0000_0003_0000_0002)]);
+    }
+
+    #[test]
+    fn merge_stores_float_and_16b_vstore_splat() {
+        let mut opts = relax_session::Options::default();
+        opts.target = "aarch64-apple-darwin".into();
+
+        // 1. Two out-of-order 8-byte zero stores -> one 16B VStore(VConst(0))
+        let mut f = Func::new("zero16".into(), 0);
+        let p = f.vreg(Cls::I);
+        let k0 = f.vreg(Cls::I);
+        f.params.push(p);
+        block(
+            &mut f,
+            vec![
+                Inst::Iconst(k0, 0),
+                Inst::Store(Mem::Int(8, false), p, 8, k0),
+                Inst::Store(Mem::Int(8, false), p, 0, k0),
+            ],
+            Term::Ret(vec![]),
+        );
+        assert!(merge_stores(&opts, &mut f));
+        f.verify().unwrap();
+        let mut vkv = FxHashMap::default();
+        for i in &f.blocks[0].insts {
+            if let Inst::VConst(d, pat) = *i {
+                vkv.insert(d.0, pat);
+            }
+        }
+        let vstores: Vec<(i32, u32)> = f.blocks[0]
+            .insts
+            .iter()
+            .filter_map(|i| match *i {
+                Inst::VStore(_, off, v) => Some((off, vkv[&v.0])),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(vstores, vec![(0, 0)]);
+        assert!(!f.blocks[0].insts.iter().any(|i| matches!(i, Inst::Store(..))));
+
+        // 2. Four out-of-order F32 1.0 constants -> one 16B VStore(VConst(0x3f80_0000))
+        let mut f = Func::new("f32_splat".into(), 0);
+        let p = f.vreg(Cls::I);
+        let f1 = f.vreg(Cls::F32);
+        f.params.push(p);
+        block(
+            &mut f,
+            vec![
+                Inst::Fconst(f1, 1.0f32.to_bits() as u64, false),
+                Inst::Store(Mem::F32, p, 12, f1),
+                Inst::Store(Mem::F32, p, 0, f1),
+                Inst::Store(Mem::F32, p, 8, f1),
+                Inst::Store(Mem::F32, p, 4, f1),
+            ],
+            Term::Ret(vec![]),
+        );
+        assert!(merge_stores(&opts, &mut f));
+        f.verify().unwrap();
+        let mut vkv = FxHashMap::default();
+        for i in &f.blocks[0].insts {
+            if let Inst::VConst(d, pat) = *i {
+                vkv.insert(d.0, pat);
+            }
+        }
+        let vstores: Vec<(i32, u32)> = f.blocks[0]
+            .insts
+            .iter()
+            .filter_map(|i| match *i {
+                Inst::VStore(_, off, v) => Some((off, vkv[&v.0])),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(vstores, vec![(0, 1.0f32.to_bits())]);
+
+        // 3. Two F64 0.0 constants -> one 16B VStore(VConst(0)); two non-splat F64 -> unchanged
+        let mut f = Func::new("f64_zero".into(), 0);
+        let p = f.vreg(Cls::I);
+        let z = f.vreg(Cls::F64);
+        f.params.push(p);
+        block(
+            &mut f,
+            vec![
+                Inst::Fconst(z, 0.0f64.to_bits(), true),
+                Inst::Store(Mem::F64, p, 0, z),
+                Inst::Store(Mem::F64, p, 8, z),
+            ],
+            Term::Ret(vec![]),
+        );
+        assert!(merge_stores(&opts, &mut f));
+        f.verify().unwrap();
+        assert_eq!(f.blocks[0].insts.iter().filter(|i| matches!(i, Inst::VStore(..))).count(), 1);
+
+        let mut f = Func::new("f64_one".into(), 0);
+        let p = f.vreg(Cls::I);
+        let one = f.vreg(Cls::F64);
+        f.params.push(p);
+        block(
+            &mut f,
+            vec![
+                Inst::Fconst(one, 1.0f64.to_bits(), true),
+                Inst::Store(Mem::F64, p, 0, one),
+                Inst::Store(Mem::F64, p, 8, one),
+            ],
+            Term::Ret(vec![]),
+        );
+        assert!(!merge_stores(&opts, &mut f), "non-32-bit-splat 8B+8B must stay scalar");
+
+        // 4. Two F32 distinct constants -> one 8B integer store
+        let mut f = Func::new("f32_pair".into(), 0);
+        let p = f.vreg(Cls::I);
+        let a = f.vreg(Cls::F32);
+        let b = f.vreg(Cls::F32);
+        f.params.push(p);
+        block(
+            &mut f,
+            vec![
+                Inst::Fconst(a, 1.0f32.to_bits() as u64, false),
+                Inst::Fconst(b, 2.0f32.to_bits() as u64, false),
+                Inst::Store(Mem::F32, p, 4, b),
+                Inst::Store(Mem::F32, p, 0, a),
+            ],
+            Term::Ret(vec![]),
+        );
+        assert!(merge_stores(&opts, &mut f));
+        f.verify().unwrap();
+        let expected = ((2.0f32.to_bits() as u64) << 32 | (1.0f32.to_bits() as u64)) as i64;
+        let mut kv = FxHashMap::default();
+        for i in &f.blocks[0].insts {
+            if let Inst::Iconst(d, k) = *i {
+                kv.insert(d.0, k);
+            }
+        }
+        let int_stores: Vec<(u8, i32, i64)> = f.blocks[0]
+            .insts
+            .iter()
+            .filter_map(|i| match *i {
+                Inst::Store(Mem::Int(w, _), _, off, v) => Some((w, off, kv[&v.0])),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(int_stores, vec![(8, 0, expected)]);
+
+        // 5. no_vectorize and x86_64-unknown-none must not emit VStore
+        for (no_vec, triple) in [(true, "x86_64-unknown-linux-gnu"), (false, "x86_64-unknown-none")] {
+            let mut o2 = relax_session::Options::default();
+            o2.no_vectorize = no_vec;
+            o2.target = triple.into();
+            let mut f = Func::new("no_vstore".into(), 0);
+            let p = f.vreg(Cls::I);
+            let k = f.vreg(Cls::I);
+            f.params.push(p);
+            block(
+                &mut f,
+                vec![
+                    Inst::Iconst(k, -1),
+                    Inst::Store(Mem::Int(4, false), p, 0, k),
+                    Inst::Store(Mem::Int(4, false), p, 4, k),
+                    Inst::Store(Mem::Int(4, false), p, 8, k),
+                    Inst::Store(Mem::Int(4, false), p, 12, k),
+                ],
+                Term::Ret(vec![]),
+            );
+            assert!(merge_stores(&o2, &mut f));
+            f.verify().unwrap();
+            assert!(!f.blocks[0].insts.iter().any(|i| matches!(i, Inst::VStore(..) | Inst::VConst(..))));
+            assert_eq!(f.blocks[0].insts.iter().filter(|i| matches!(i, Inst::Store(Mem::Int(8, _), ..))).count(), 2);
+        }
+
+        // 6. Stack slot with scalar loads stays at 8B stores (preserves SROA)
+        let mut f = Func::new("slot_scalar_read".into(), 0);
+        f.rets.push(Cls::I);
+        let s = f.slot(16, 8);
+        let p = f.vreg(Cls::I);
+        let k0 = f.vreg(Cls::I);
+        let r = f.vreg(Cls::I);
+        block(
+            &mut f,
+            vec![
+                Inst::SlotAddr(p, s),
+                Inst::Iconst(k0, 0),
+                Inst::Store(Mem::Int(4, false), p, 0, k0),
+                Inst::Store(Mem::Int(4, false), p, 4, k0),
+                Inst::Store(Mem::Int(4, false), p, 8, k0),
+                Inst::Store(Mem::Int(4, false), p, 12, k0),
+                Inst::Load(Mem::Int(8, false), r, p, 0),
+            ],
+            Term::Ret(vec![r]),
+        );
+        assert!(merge_stores(&opts, &mut f));
+        f.verify().unwrap();
+        assert!(!f.blocks[0].insts.iter().any(|i| matches!(i, Inst::VStore(..))));
+        assert_eq!(f.blocks[0].insts.iter().filter(|i| matches!(i, Inst::Store(Mem::Int(8, _), ..))).count(), 2);
     }
 }
