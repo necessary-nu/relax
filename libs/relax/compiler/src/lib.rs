@@ -425,7 +425,8 @@ pub fn rustc_answer(args: &[String], input: &[u8]) -> (i32, Vec<u8>, Vec<u8>) {
     };
     let out = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["--version"] | ["-V"] => format!("rustc {} (Relax {})\n", RUSTC_VERSION, PROVENANCE),
-        ["-vV"] | ["--version", "--verbose"] | ["--verbose", "--version"] | ["-V", "--verbose"] | ["--verbose", "-V"] => format!(
+        ["-vV"] | ["-Vv"] | ["-v", "-V"] | ["-V", "-v"] | ["-v", "--version"] | ["--version", "-v"]
+        | ["--version", "--verbose"] | ["--verbose", "--version"] | ["-V", "--verbose"] | ["--verbose", "-V"] => format!(
             "rustc {v} (Relax {p})\nbinary: rustc\ncommit-hash: unknown\ncommit-date: unknown\nhost: {h}\nrelease: {v}\n",
             v = RUSTC_VERSION,
             p = PROVENANCE,
@@ -447,12 +448,19 @@ pub fn rustc_answer(args: &[String], input: &[u8]) -> (i32, Vec<u8>, Vec<u8>) {
 /// (the target's supported kinds), `host-tuple`. Err for anything else: any option outside those and
 /// lint levels, an input whose crate attributes would matter, an unknown target.
 pub fn print_as_rustc(sess: &std::sync::Arc<crate::Session>, args: &[String], input: &[u8]) -> Result<String, String> {
-    let (mut prints, mut crate_types, mut cfgs) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut prints, mut crate_types, mut cfgs, mut target_feature_mods) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut target, mut crate_name, mut inputs): (Option<String>, Option<String>, Vec<String>) = (None, None, Vec::new());
+    let mut record_codegen = |opt: &str| {
+        if let Some(rest) = opt.strip_prefix("target-feature=") {
+            for item in rest.split(',').filter(|s| !s.is_empty()) {
+                target_feature_mods.push(item.to_string());
+            }
+        }
+    };
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
-        // `--opt=value`, `--opt value`, and `-Xvalue` / `-X value` for the one-letter lint options
+        // `--opt=value`, `--opt value`, and `-Xvalue` / `-X value` for one-letter options
         let (name, inline) = match a.split_once('=') {
             Some((n, v)) if n.starts_with("--") => (n, Some(v.to_string())),
             _ => (a, None),
@@ -470,14 +478,19 @@ pub fn print_as_rustc(sess: &std::sync::Arc<crate::Session>, args: &[String], in
             "--crate-type" => crate_types.extend(value(&mut i)?.split(',').map(str::to_string)),
             "--crate-name" => crate_name = Some(value(&mut i)?),
             "--cfg" => cfgs.push(value(&mut i)?),
-            // lint levels change no print
-            "--cap-lints" | "--check-cfg" => {
+            "-C" => {
+                let opt = value(&mut i)?;
+                record_codegen(&opt);
+            }
+            _ if a.len() > 2 && a.starts_with("-C") => record_codegen(&a[2..]),
+            // lint / formatting / path options that do not turn a print probe into a compile
+            "--cap-lints" | "--check-cfg" | "--edition" | "--color" | "--error-format" | "--json" | "--out-dir" | "--sysroot" => {
                 value(&mut i)?;
             }
-            "-W" | "-A" | "-D" | "-F" => {
+            "-W" | "-A" | "-D" | "-F" | "-L" => {
                 i += 1;
             }
-            _ if a.len() > 2 && (a.starts_with("-W") || a.starts_with("-A") || a.starts_with("-D") || a.starts_with("-F")) => {}
+            _ if a.len() > 2 && (a.starts_with("-W") || a.starts_with("-A") || a.starts_with("-D") || a.starts_with("-F") || a.starts_with("-L")) => {}
             "-" => inputs.push(a.to_string()),
             _ if !a.starts_with('-') => inputs.push(a.to_string()),
             _ => return Err(format!("`{a}` is not a print request")),
@@ -487,8 +500,85 @@ pub fn print_as_rustc(sess: &std::sync::Arc<crate::Session>, args: &[String], in
     if prints.is_empty() {
         return Err("no `--print` request".to_string());
     }
+    let format_target_features = |triple: &str| -> Result<String, String> {
+        use relax_front::target_features::{rust_target_features, Arch, Stability};
+        let arch = if triple.starts_with("x86_64-") || triple.starts_with("i686-") || triple.starts_with("i586-") {
+            Arch::X86_64
+        } else if triple.starts_with("aarch64-") {
+            Arch::AArch64
+        } else {
+            return Err(format!("could not find specification for target \"{triple}\""));
+        };
+        let mut names: Vec<&'static str> = rust_target_features(arch)
+            .iter()
+            .filter_map(|&(name, stab, _)| (!matches!(stab, Stability::InternalOnly { .. })).then_some(name))
+            .collect();
+        names.push("crt-static");
+        names.sort_unstable();
+        names.dedup();
+        let mut s = String::from("Features supported by rustc for this target:\n");
+        for name in names {
+            s.push_str("    ");
+            s.push_str(name);
+            s.push_str(" - supported by Relax.\n");
+        }
+        s.push_str("\nUse +feature to enable a feature, or -feature to disable it.\n");
+        Ok(s)
+    };
+    let format_target_cpus = |triple: &str| -> Result<String, String> {
+        let cpus: &[&str] = if triple.starts_with("x86_64-") || triple.starts_with("i686-") || triple.starts_with("i586-") {
+            &["x86-64", "x86-64-v2", "x86-64-v3", "x86-64-v4", "haswell", "skylake", "znver2", "znver3", "znver4"]
+        } else if triple.starts_with("aarch64-") {
+            &["generic", "apple-m1", "apple-m2", "apple-m3", "apple-m4", "neoverse-n1", "neoverse-v1", "cortex-a72"]
+        } else if triple.starts_with("wasm32-") || triple.starts_with("wasm64-") {
+            &["generic", "mvp", "bleeding-edge"]
+        } else {
+            return Err(format!("could not find specification for target \"{triple}\""));
+        };
+        let mut s = String::from("Available CPUs for this target:\n    native          - Select the CPU of the current host.\n");
+        for cpu in cpus {
+            s.push_str("    ");
+            s.push_str(cpu);
+            s.push('\n');
+        }
+        Ok(s)
+    };
+    let format_target_list = || -> String {
+        let mut list: Vec<&str> = crate::options::CheckTarget::supported_triples()
+            .chain(["aarch64-unknown-linux-gnu", "i686-unknown-linux-gnu", "x86_64-apple-darwin", "x86_64-pc-windows-msvc", "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"])
+            .collect();
+        list.sort_unstable();
+        list.dedup();
+        let mut s = String::new();
+        for t in list {
+            s.push_str(t);
+            s.push('\n');
+        }
+        s
+    };
+    if prints.iter().all(|p| matches!(p.as_str(), "target-features" | "target-cpus" | "target-list")) {
+        let host_triple;
+        let triple = match target.as_deref() {
+            Some(t) => t,
+            None => {
+                host_triple = crate::cfg::CfgSet::machine(sess, &[]).triple();
+                host_triple
+            }
+        };
+        let mut out = String::new();
+        for p in &prints {
+            match p.as_str() {
+                "target-features" => out.push_str(&format_target_features(triple)?),
+                "target-cpus" => out.push_str(&format_target_cpus(triple)?),
+                "target-list" => out.push_str(&format_target_list()),
+                _ => unreachable!(),
+            }
+        }
+        return Ok(out);
+    }
     let cs = match &target {
         None => crate::cfg::CfgSet::machine(sess, &[]),
+        Some(t) if t == "aarch64-unknown-linux-gnu" => crate::cfg::CfgSet::linux_arm64(sess, &[]),
         Some(t) => {
             use crate::options::CheckTarget as C;
             match C::from_triple(t).ok_or_else(|| format!("could not find specification for target \"{t}\""))? {
@@ -516,7 +606,7 @@ pub fn print_as_rustc(sess: &std::sync::Arc<crate::Session>, args: &[String], in
     // split-debuginfo kinds, only_cdylib)
     let (dll_pre, dll_suf, exe_suf, st_pre, st_suf, split, only_cdylib): (&str, &str, &str, &str, &str, &[&str], bool) = match triple {
         "aarch64-apple-darwin" | "aarch64-apple-ios" => ("lib", ".dylib", "", "lib", ".a", &["off", "packed", "unpacked"], false),
-        "x86_64-unknown-linux-gnu" | "aarch64-linux-android" => ("lib", ".so", "", "lib", ".a", &["off", "packed", "unpacked"], false),
+        "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" | "aarch64-linux-android" => ("lib", ".so", "", "lib", ".a", &["off", "packed", "unpacked"], false),
         "x86_64-pc-windows-gnu" => ("", ".dll", ".exe", "lib", ".a", &["off"], false),
         "wasm32-unknown-unknown" | "wasm64-unknown-unknown" => ("", ".wasm", ".wasm", "lib", ".a", &["off"], true),
         t => return Err(format!("no target model for {t}")),
@@ -529,6 +619,14 @@ pub fn print_as_rustc(sess: &std::sync::Arc<crate::Session>, args: &[String], in
                     Some((k, val)) => format!("{k}=\"{}\"", val.trim_matches('"')),
                     None => e.clone(),
                 }).collect();
+                for m in &target_feature_mods {
+                    if let Some(feat) = m.strip_prefix('+') {
+                        v.push(format!("target_feature=\"{feat}\""));
+                    } else if let Some(feat) = m.strip_prefix('-') {
+                        let pat = format!("target_feature=\"{feat}\"");
+                        v.retain(|e| e != &pat);
+                    }
+                }
                 v.sort();
                 v.dedup();
                 for c in v {
@@ -561,6 +659,9 @@ pub fn print_as_rustc(sess: &std::sync::Arc<crate::Session>, args: &[String], in
                 out.push_str(&std_dir());
                 out.push('\n');
             }
+            "target-libdir" => {
+                out.push_str(&format!("{}/lib/rustlib/{triple}/lib\n", std_dir()));
+            }
             "split-debuginfo" => {
                 for k in split {
                     out.push_str(k);
@@ -571,6 +672,27 @@ pub fn print_as_rustc(sess: &std::sync::Arc<crate::Session>, args: &[String], in
                 out.push_str(crate::cfg::CfgSet::machine(sess, &[]).triple());
                 out.push('\n');
             }
+            "target-features" => {
+                out.push_str(&format_target_features(triple)?);
+            }
+            "target-cpus" => {
+                out.push_str(&format_target_cpus(triple)?);
+            }
+            "target-list" => {
+                out.push_str(&format_target_list());
+            }
+            "native-static-libs" => {}
+            "deployment-target" => match triple {
+                "aarch64-apple-darwin" => {
+                    let ver = std::env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| "11.0".to_string());
+                    out.push_str(&format!("MACOSX_DEPLOYMENT_TARGET={ver}\n"));
+                }
+                "aarch64-apple-ios" => {
+                    let ver = std::env::var("IPHONEOS_DEPLOYMENT_TARGET").unwrap_or_else(|_| "10.0".to_string());
+                    out.push_str(&format!("IPHONEOS_DEPLOYMENT_TARGET={ver}\n"));
+                }
+                _ => return Err(format!("`--print deployment-target` is not supported for target `{triple}`")),
+            },
             other => return Err(format!("`--print {other}`")),
         }
     }
@@ -705,6 +827,83 @@ fn session_from_env_and_rustc_answer_refuse_unknown_check_target() {
     } else {
         let error = error.expect("wasm32 check accepted without the web runtime");
         assert!(error.contains(refusal), "{error}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn print_as_rustc_supports_target_features_and_common_flags() {
+    let sess = std::sync::Arc::new(session_of(Default::default(), Default::default()));
+    for (triple, present, absent) in [
+        ("x86_64-unknown-linux-gnu", &["avx2", "aes", "bmi2", "crt-static", "sse4.2"][..], &["avx512er", "soft-float"][..]),
+        ("aarch64-unknown-linux-gnu", &["aes", "crc", "crt-static", "neon", "sha2"][..], &["fpmr", "fp-armv8"][..]),
+        ("aarch64-apple-darwin", &["aes", "crt-static", "neon"][..], &["fpmr"][..]),
+    ] {
+        let out = print_as_rustc(&sess, &["--print".into(), "target-features".into(), "--target".into(), triple.into()], &[]).unwrap();
+        let known: Vec<&str> = out.lines().skip(1).take_while(|l| !l.trim().is_empty()).filter_map(|l| l.split_whitespace().next()).collect();
+        for f in present {
+            assert!(known.contains(f), "{triple} missing feature {f}");
+        }
+        for f in absent {
+            assert!(!known.contains(f), "{triple} unexpectedly listed {f}");
+        }
+    }
+    assert!(print_as_rustc(&sess, &["--print".into(), "target-features".into(), "--target".into(), "sparc-unknown-none".into()], &[]).is_err());
+
+    // Common flags alongside --print cfg (including -C target-feature overrides and aarch64-unknown-linux-gnu)
+    let cfg_out = print_as_rustc(
+        &sess,
+        &[
+            "--edition=2021".into(),
+            "--color=never".into(),
+            "--error-format=json".into(),
+            "--json=diagnostic-rendered-ansi".into(),
+            "--out-dir".into(),
+            "/tmp".into(),
+            "--sysroot".into(),
+            "/sys".into(),
+            "-L".into(),
+            "/lib".into(),
+            "-C".into(),
+            "target-cpu=native".into(),
+            "-Ctarget-feature=+avx2,-sse2".into(),
+            "--target".into(),
+            "x86_64-unknown-linux-gnu".into(),
+            "--print".into(),
+            "cfg".into(),
+        ],
+        &[],
+    )
+    .unwrap();
+    assert!(cfg_out.lines().any(|l| l == "target_feature=\"avx2\""), "missing +avx2 in {cfg_out}");
+    assert!(!cfg_out.lines().any(|l| l == "target_feature=\"sse2\""), "unexpected -sse2 in {cfg_out}");
+
+    let arm_cfg = print_as_rustc(&sess, &["--print".into(), "cfg".into(), "--target".into(), "aarch64-unknown-linux-gnu".into()], &[]).unwrap();
+    assert!(arm_cfg.lines().any(|l| l == "target_arch=\"aarch64\""), "{arm_cfg}");
+    assert!(arm_cfg.lines().any(|l| l == "target_os=\"linux\""), "{arm_cfg}");
+
+    // Additional --print requests
+    let list = print_as_rustc(&sess, &["--print".into(), "target-list".into()], &[]).unwrap();
+    assert!(list.lines().any(|l| l == "x86_64-unknown-linux-gnu"));
+    assert!(list.lines().any(|l| l == "aarch64-unknown-linux-gnu"));
+    assert!(list.lines().any(|l| l == "aarch64-apple-darwin"));
+
+    let libdir = print_as_rustc(&sess, &["--print".into(), "target-libdir".into(), "--target".into(), "x86_64-unknown-linux-gnu".into()], &[]).unwrap();
+    assert!(libdir.trim_end().ends_with("/lib/rustlib/x86_64-unknown-linux-gnu/lib"), "{libdir}");
+
+    let cpus = print_as_rustc(&sess, &["--print".into(), "target-cpus".into(), "--target".into(), "x86_64-unknown-linux-gnu".into()], &[]).unwrap();
+    assert!(cpus.contains("Available CPUs for this target:") && cpus.contains("x86-64"));
+
+    let deploy = print_as_rustc(&sess, &["--print".into(), "deployment-target".into(), "--target".into(), "aarch64-apple-darwin".into()], &[]).unwrap();
+    assert!(deploy.starts_with("MACOSX_DEPLOYMENT_TARGET="), "{deploy}");
+
+    // Version flag combinations
+    for flags in [vec!["-Vv"], vec!["-v", "-V"], vec!["-V", "-v"], vec!["-v", "--version"], vec!["--version", "-v"]] {
+        let args: Vec<String> = flags.into_iter().map(String::from).collect();
+        let (code, out, err) = rustc_answer(&args, &[]);
+        assert_eq!(code, 0, "failed for {args:?}: {}", String::from_utf8_lossy(&err));
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("host:") && text.contains("release:"), "{text}");
     }
 }
 
