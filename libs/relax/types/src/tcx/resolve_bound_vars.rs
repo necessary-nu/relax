@@ -63,7 +63,7 @@ pub struct ResolveBoundVars {
     pub(crate) generic_indices: GenericIndices,
 }
 
-static TRIVIAL: relax_session::sync::Mutex<Option<std::collections::HashMap<crate::types::variance::GenericIndices, std::sync::Arc<ResolveBoundVars>>>> = relax_session::sync::Mutex::new(None);
+static TRIVIAL: relax_session::sync::Mutex<Option<crate::fxhash::HashMap<crate::types::variance::GenericIndices, std::sync::Arc<ResolveBoundVars>>>> = relax_session::sync::Mutex::new(None);
 
 /// Drops the shared trivial answers (a settle rebuild: they are made again on demand).
 pub(crate) fn drop_trivial() {
@@ -79,6 +79,21 @@ impl ResolveBoundVars {
             && self.named_variable_map.is_empty() && self.opaque_captured_lifetimes.is_empty() && self.early_indices.is_empty()
             && self.late_bound_vars_map.len() == 1 && self.late_bound_vars_map.get(&BinderId::Item).is_some_and(|v| v.is_empty());
         if !trivial { return std::sync::Arc::new(self); }
+        if self.generic_indices.is_empty() {
+            static EMPTY: std::sync::OnceLock<std::sync::Arc<ResolveBoundVars>> = std::sync::OnceLock::new();
+            return EMPTY.get_or_init(|| crate::zone_alloc::kept_with(|| {
+                let mut late_bound_vars_map = HashMap::default();
+                late_bound_vars_map.insert(BinderId::Item, Vec::new());
+                std::sync::Arc::new(ResolveBoundVars {
+                    names: LifetimeResolution::default().share(),
+                    named_variable_map: HashMap::default(),
+                    late_bound_vars_map,
+                    opaque_captured_lifetimes: HashMap::default(),
+                    early_indices: HashMap::default(),
+                    generic_indices: GenericIndices::EMPTY,
+                })
+            })).clone();
+        }
         let mut table = TRIVIAL.lock().unwrap_or_else(|e| e.into_inner());
         table.get_or_insert_with(Default::default).entry(self.generic_indices.clone()).or_insert_with(|| std::sync::Arc::new(self)).clone()
     }

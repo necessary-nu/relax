@@ -3,8 +3,6 @@
 // ported from N:rustc_middle/src/ty/consts/int.rs @8d1a764
 use crate::program::DefId;
 use crate::types::{BoundVar, DebruijnIndex, RegionId, TyId, Types, UniverseIndex};
-use crate::CachePadded;
-use relax_session::sync::Mutex;
 use std::num::NonZeroU8;
 use std::sync::Arc;
 
@@ -181,53 +179,35 @@ pub struct Value { pub ty: TyId, pub valtree: ValTree }
 /// Const storage is separate from TyKind: u128 payloads do not enlarge type entries.
 /// Branches contain typed constants (const_kind.rs:223), not untyped child valtrees.
 ///
-/// Shared by every thread that type-checks or lowers, like the type interner: the kinds live in
-/// an append-only arena of fixed-size chunks read without a lock (an id is handed out only after
-/// its entry is written); an insert takes the shard of its kind's hash, then `grow` for the id.
-/// (One mutex over the whole table, taken by every `const_kind` read too, was the most contended
-/// lock of makepad run's parallel app check: a third of ~1M acquisitions waited.)
+/// Shared by every thread that type-checks or lowers, like the type and region interners: the
+/// kinds live in an append-only `AppendVec` read without a lock, and lookups probe a lock-free
+/// open-addressing `Index<u64>` (slot: high 32 hash bits | (id + 1)). Inserts take the index lock
+/// only on a miss, keeping ids dense and avoiding duplicate `ConstKind` storage.
 pub(crate) struct ConstInterner {
-    chunks: Box<[std::sync::atomic::AtomicPtr<ConstKind>]>,
-    len: CachePadded<std::sync::atomic::AtomicU32>,
-    ids: Box<[CachePadded<Mutex<crate::fxhash::HashMap<ConstKind, Const>>>]>,
-    /// serialises chunk allocation and id assignment (ids stay dense)
-    grow: CachePadded<Mutex<()>>,
-    valtrees: CachePadded<Mutex<crate::fxhash::HashMap<ValTreeKind, ValTree>>>,
+    items: crate::conc::AppendVec<ConstKind, CONST_CHUNK>,
+    ids: crate::types::index::Index<u64>,
+    valtrees: crate::conc::AppendVec<ValTree, CONST_CHUNK>,
+    valtree_ids: crate::types::index::Index<u64>,
 }
 
-const CONST_CHUNK_BITS: u32 = 12;
-const CONST_CHUNK: usize = 1 << CONST_CHUNK_BITS;
-const CONST_MAX_CHUNKS: usize = 1 << 13;
-const CONST_SHARDS: usize = 32;
+const CONST_CHUNK: usize = 1024;
+const CONST_CAP: usize = 1 << 24;
 
-// The arena's chunks are owned by the interner; entries are written once before their id is
-// handed out and never mutated after.
-unsafe impl Send for ConstInterner {}
-unsafe impl Sync for ConstInterner {}
+#[inline]
+fn const_hash<T: std::hash::Hash>(v: &T) -> u32 {
+    use std::hash::Hasher;
+    let mut h = crate::fxhash::FxHasher::default();
+    v.hash(&mut h);
+    (h.finish() >> 32) as u32
+}
 
 impl Default for ConstInterner {
     fn default() -> Self {
         ConstInterner {
-            chunks: (0..CONST_MAX_CHUNKS).map(|_| std::sync::atomic::AtomicPtr::new(std::ptr::null_mut())).collect(),
-            len: CachePadded::new(std::sync::atomic::AtomicU32::new(0)),
-            ids: (0..CONST_SHARDS).map(|_| CachePadded::new(Mutex::new(Default::default()))).collect(),
-            grow: CachePadded::new(Mutex::new(())),
-            valtrees: CachePadded::new(Mutex::new(Default::default())),
-        }
-    }
-}
-
-impl Drop for ConstInterner {
-    fn drop(&mut self) {
-        let n = *self.len.get_mut() as usize;
-        for (ci, c) in self.chunks.iter_mut().enumerate() {
-            let p = *c.get_mut();
-            if p.is_null() { continue; }
-            let live = n.saturating_sub(ci * CONST_CHUNK).min(CONST_CHUNK);
-            unsafe {
-                for i in 0..live { std::ptr::drop_in_place(p.add(i)); }
-                std::alloc::dealloc(p as *mut u8, std::alloc::Layout::array::<ConstKind>(CONST_CHUNK).unwrap());
-            }
+            items: crate::conc::AppendVec::with_capacity(CONST_CAP),
+            ids: crate::types::index::Index::new(),
+            valtrees: crate::conc::AppendVec::with_capacity(CONST_CAP),
+            valtree_ids: crate::types::index::Index::new(),
         }
     }
 }
@@ -241,7 +221,7 @@ impl ConstInterner {
     }
 
     fn len(&self) -> usize {
-        self.len.load(std::sync::atomic::Ordering::Acquire) as usize
+        self.items.len()
     }
 
     /// The argument lists of every interned `ConstKind::Alias` (a restored image checks they are
@@ -250,40 +230,55 @@ impl ConstInterner {
         (0..self.len() as u32).filter_map(|i| match self.kind(Const(i)) { ConstKind::Alias(_, alias) => Some(alias.args), _ => None })
     }
 
+    #[inline]
     fn kind(&self, ct: Const) -> &ConstKind {
-        let i = ct.0 as usize;
-        // Acquire: pairs with the chunk's publication (whoever holds `ct` got it after its entry
-        // was written)
-        let c = self.chunks[i >> CONST_CHUNK_BITS].load(std::sync::atomic::Ordering::Acquire);
-        assert!(!c.is_null(), "relax: constant {} not interned", i);
-        unsafe { &*c.add(i & (CONST_CHUNK - 1)) }
+        &self.items[ct.0 as usize]
+    }
+
+    #[inline]
+    fn find(&self, h: u32, kind: &ConstKind) -> Option<Const> {
+        let s = self.ids.find(h, |s| (s >> 32) as u32 == h && self.items[(s as u32 - 1) as usize] == *kind)?;
+        Some(Const(s as u32 - 1))
     }
 
     fn intern(&self, kind: ConstKind) -> Const {
         debug_assert!(!matches!(&kind, ConstKind::Alias(_, alias) if alias.args.is_scratch()), "relax: scratch alias arguments in the permanent const interner");
-        use std::hash::{Hash, Hasher};
-        let mut h = crate::fxhash::FxHasher::default();
-        kind.hash(&mut h);
-        let mut shard = self.ids[(h.finish() >> 40) as usize % CONST_SHARDS].lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&id) = shard.get(&kind) { return id; }
-        let id = {
-            let _g = self.grow.lock().unwrap_or_else(|e| e.into_inner());
-            let i = self.len.load(std::sync::atomic::Ordering::Relaxed) as usize;
-            let ci = i >> CONST_CHUNK_BITS;
-            assert!(ci < CONST_MAX_CHUNKS, "relax: too many constants");
-            let mut c = self.chunks[ci].load(std::sync::atomic::Ordering::Relaxed);
-            if c.is_null() {
-                let layout = std::alloc::Layout::array::<ConstKind>(CONST_CHUNK).unwrap();
-                c = unsafe { std::alloc::alloc(layout) as *mut ConstKind };
-                if c.is_null() { std::alloc::handle_alloc_error(layout); }
-                self.chunks[ci].store(c, std::sync::atomic::Ordering::Release);
-            }
-            unsafe { c.add(i & (CONST_CHUNK - 1)).write(kind.clone()) };
-            self.len.store(i as u32 + 1, std::sync::atomic::Ordering::Release);
-            Const(i as u32)
-        };
-        shard.insert(kind, id);
-        id
+        let h = const_hash(&kind);
+        if let Some(id) = self.find(h, &kind) { return id; }
+        let mut g = self.ids.lock();
+        if let Some(id) = self.find(h, &kind) { return id; }
+        let i = self.items.push(kind) as u32;
+        let slot = (h as u64) << 32 | (i as u64 + 1);
+        self.ids.claim(&mut g, h, slot, || self.ids.table().filled().map(|s| ((s >> 32) as u32, s)).chain(std::iter::once((h, slot))));
+        Const(i)
+    }
+
+    #[inline]
+    fn find_valtree(&self, h: u32, kind: &ValTreeKind) -> Option<ValTree> {
+        let s = self.valtree_ids.find(h, |s| (s >> 32) as u32 == h && *self.valtrees[(s as u32 - 1) as usize].kind() == *kind)?;
+        Some(self.valtrees[(s as u32 - 1) as usize].clone())
+    }
+
+    fn intern_valtree(&self, kind: ValTreeKind) -> ValTree {
+        let h = const_hash(&kind);
+        if let Some(value) = self.find_valtree(h, &kind) { return value; }
+        let mut g = self.valtree_ids.lock();
+        if let Some(value) = self.find_valtree(h, &kind) { return value; }
+        let value = ValTree(Arc::new(kind));
+        let i = self.valtrees.push(value.clone()) as u32;
+        let slot = (h as u64) << 32 | (i as u64 + 1);
+        self.valtree_ids.claim(&mut g, h, slot, || self.valtree_ids.table().filled().map(|s| ((s >> 32) as u32, s)).chain(std::iter::once((h, slot))));
+        value
+    }
+
+    fn insert_valtree(&self, value: ValTree) {
+        let h = const_hash(value.kind());
+        if self.find_valtree(h, value.kind()).is_some() { return; }
+        let mut g = self.valtree_ids.lock();
+        if self.find_valtree(h, value.kind()).is_some() { return; }
+        let i = self.valtrees.push(value) as u32;
+        let slot = (h as u64) << 32 | (i as u64 + 1);
+        self.valtree_ids.claim(&mut g, h, slot, || self.valtree_ids.table().filled().map(|s| ((s >> 32) as u32, s)).chain(std::iter::once((h, slot))));
     }
 }
 
@@ -343,11 +338,7 @@ impl Types {
         if matches!(&kind, ValTreeKind::Branch(b) if b.iter().any(|c| c.is_scratch() || (self.scratch_active() && c.has_non_region_infer(self)))) {
             return ValTree(Arc::new(kind));
         }
-        let mut table = self.consts.valtrees.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(value) = table.get(&kind) { return value.clone(); }
-        let value = ValTree(Arc::new(kind.clone()));
-        table.insert(kind, value.clone());
-        value
+        self.consts.intern_valtree(kind)
     }
 }
 
@@ -460,6 +451,28 @@ mod tests {
         let ConstKind::Alias(_, alias) = tys.const_kind(a) else { panic!() };
         assert_eq!(alias.args(&tys)[0], GenericArg::Lifetime(region));
         assert_eq!(alias.args(&tys)[2], GenericArg::Const(n));
+    }
+
+    #[test]
+    fn concurrent_const_and_valtree_interning_deduplicates() {
+        let tys = Types::new();
+        let barrier = std::sync::Barrier::new(8);
+        let results = std::thread::scope(|scope| {
+            let tys = &tys;
+            let barrier = &barrier;
+            let handles: Vec<_> = (0..8).map(|_| scope.spawn(move || {
+                barrier.wait();
+                (0..1500u64).map(|i| tys.const_usize(i)).collect::<Vec<_>>()
+            })).collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>()
+        });
+        for worker in &results[1..] {
+            assert_eq!(worker, &results[0]);
+        }
+        assert_eq!(tys.const_count(), 1500);
+        for (i, &c) in results[0].iter().enumerate() {
+            assert_eq!(c.try_to_target_usize(&tys), Some(i as u64));
+        }
     }
 }
 
@@ -640,7 +653,7 @@ mod collected {
             let kinds = Vec::<ConstKind>::get(r)?;
             let table = Self::default();
             for (i, kind) in kinds.into_iter().enumerate() {
-                if let ConstKind::Value(v) = &kind { table.valtrees.lock().unwrap_or_else(|e| e.into_inner()).insert(v.valtree.kind().clone(), v.valtree.clone()); }
+                if let ConstKind::Value(v) = &kind { table.insert_valtree(v.valtree.clone()); }
                 if table.intern(kind) != Const(i as u32) { return None; }
             }
             Some(table)

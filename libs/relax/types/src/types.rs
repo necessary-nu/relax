@@ -1044,12 +1044,64 @@ impl Types {
         self.subst_at_depth(t, args, 0)
     }
 
+    fn map_ty_list(&self, list: TyList, mut f: impl FnMut(TyId) -> TyId) -> TyList {
+        let items = self.list(list);
+        if items.is_empty() { return list; }
+        if items.len() <= 16 {
+            let mut buf = [TyId(0); 16];
+            let mut changed = false;
+            for (dst, &x) in buf.iter_mut().zip(items) {
+                let y = f(x);
+                changed |= y != x;
+                *dst = y;
+            }
+            return if changed { self.mk_list(&buf[..items.len()]) } else { list };
+        }
+        for (i, &x) in items.iter().enumerate() {
+            let y = f(x);
+            if y != x {
+                let mut out = Vec::with_capacity(items.len());
+                out.extend_from_slice(&items[..i]);
+                out.push(y);
+                out.extend(items[i + 1..].iter().map(|&x| f(x)));
+                return self.mk_list(&out);
+            }
+        }
+        list
+    }
+
+    fn map_dyn_bindings(&self, bs: List<(DefId, TyId, u32)>, mut f: impl FnMut(TyId) -> TyId) -> List<(DefId, TyId, u32)> {
+        let items = self.list(bs);
+        if items.is_empty() { return bs; }
+        if items.len() <= 8 {
+            let mut buf = [(DefId(0), TyId(0), 0u32); 8];
+            let mut changed = false;
+            for (dst, &(a, x, n)) in buf.iter_mut().zip(items) {
+                let y = f(x);
+                changed |= y != x;
+                *dst = (a, y, n);
+            }
+            return if changed { self.mk_list(&buf[..items.len()]) } else { bs };
+        }
+        for (i, &(a, x, n)) in items.iter().enumerate() {
+            let y = f(x);
+            if y != x {
+                let mut out = Vec::with_capacity(items.len());
+                out.extend_from_slice(&items[..i]);
+                out.push((a, y, n));
+                out.extend(items[i + 1..].iter().map(|&(a, x, n)| (a, f(x), n)));
+                return self.mk_list(&out);
+            }
+        }
+        bs
+    }
+
     /// Substitute a payload whose enclosing binders have already been skipped.
     pub(crate) fn subst_at_depth(&self, t: TyId, args: &[TyId], depth: u32) -> TyId {
         if args.is_empty() || self.fl(t) & F_PARAM == 0 {
             return t;
         }
-        let sv = |v: &TyList| -> TyList { self.mk_list(&self.list(*v).iter().map(|x| self.subst_at_depth(*x, args, depth)).collect::<Vec<_>>()) };
+        let sv = |v: TyList, d: u32| -> TyList { self.map_ty_list(v, |x| self.subst_at_depth(x, args, d)) };
         match self.kind(t) {
             TyKind::Param(i) => {
                 if (*i as usize) < args.len() {
@@ -1059,40 +1111,63 @@ impl Types {
                     t
                 }
             }
-            TyKind::Tuple(v) => self.intern(TyKind::Tuple(sv(v))),
-            TyKind::Const(ct) => self.intern(TyKind::Const(self.subst_const(*ct, args, depth))),
-            TyKind::Array(e, len) => self.intern(TyKind::Array(self.subst_at_depth(*e, args, depth), self.subst_const(*len, args, depth))),
-            TyKind::Alias(rigid, alias) => self.intern(TyKind::Alias(*rigid, AliasTy { kind: alias.kind, args: sv(&alias.args), regions: alias.regions })),
+            TyKind::Tuple(v) => {
+                let v2 = sv(*v, depth);
+                if v2 == *v { t } else { self.intern(TyKind::Tuple(v2)) }
+            }
+            TyKind::Const(ct) => {
+                let ct2 = self.subst_const(*ct, args, depth);
+                if ct2 == *ct { t } else { self.intern(TyKind::Const(ct2)) }
+            }
+            TyKind::Array(e, len) => {
+                let e2 = self.subst_at_depth(*e, args, depth);
+                let len2 = self.subst_const(*len, args, depth);
+                if e2 == *e && len2 == *len { t } else { self.intern(TyKind::Array(e2, len2)) }
+            }
+            TyKind::Alias(rigid, alias) => {
+                let a2 = sv(alias.args, depth);
+                if a2 == alias.args { t } else { self.intern(TyKind::Alias(*rigid, AliasTy { kind: alias.kind, args: a2, regions: alias.regions })) }
+            }
             TyKind::Slice(e) => {
                 let e2 = self.subst_at_depth(*e, args, depth);
-                self.intern(TyKind::Slice(e2))
+                if e2 == *e { t } else { self.intern(TyKind::Slice(e2)) }
             }
             TyKind::Ref(m, e, region) => {
                 let e2 = self.subst_at_depth(*e, args, depth);
-                self.intern(TyKind::Ref(*m, e2, *region))
+                if e2 == *e { t } else { self.intern(TyKind::Ref(*m, e2, *region)) }
             }
             TyKind::Ptr(m, e) => {
                 let e2 = self.subst_at_depth(*e, args, depth);
-                self.intern(TyKind::Ptr(*m, e2))
+                if e2 == *e { t } else { self.intern(TyKind::Ptr(*m, e2)) }
             }
-            TyKind::Adt(d, v, regions) => self.intern(TyKind::Adt(*d, sv(v), *regions)),
+            TyKind::Adt(d, v, regions) => {
+                let v2 = sv(*v, depth);
+                if v2 == *v { t } else { self.intern(TyKind::Adt(*d, v2, *regions)) }
+            }
             TyKind::FnPtr(ps, r, c, bound) => {
-                let n: Vec<_> = self.list(*ps).iter().map(|t| self.subst_at_depth(*t, args, depth + 1)).collect();
+                let ps2 = sv(*ps, depth + 1);
                 let r2 = self.subst_at_depth(*r, args, depth + 1);
-                self.intern(TyKind::FnPtr(self.mk_list(&n), r2, *c, *bound))
+                if ps2 == *ps && r2 == *r { t } else { self.intern(TyKind::FnPtr(ps2, r2, *c, *bound)) }
             }
-            TyKind::FnDef(d, v, regions) => self.intern(TyKind::FnDef(*d, sv(v), *regions)),
+            TyKind::FnDef(d, v, regions) => {
+                let v2 = sv(*v, depth);
+                if v2 == *v { t } else { self.intern(TyKind::FnDef(*d, v2, *regions)) }
+            }
             TyKind::Dyn(d, v, bs, regions, region, bound, autos) => {
-                let n: Vec<_> = self.list(*v).iter().map(|t| self.subst_at_depth(*t, args, depth + 1)).collect();
-                let nb: Vec<_> = self.list(*bs).iter().map(|(a, x, n)| (*a, self.subst_at_depth(*x, args, depth + 1), *n)).collect();
-                self.intern(TyKind::Dyn(*d, self.mk_list(&n), self.mk_list(&nb), *regions, *region, *bound, *autos))
+                let v2 = sv(*v, depth + 1);
+                let bs2 = self.map_dyn_bindings(*bs, |x| self.subst_at_depth(x, args, depth + 1));
+                if v2 == *v && bs2 == *bs { t } else { self.intern(TyKind::Dyn(*d, v2, bs2, *regions, *region, *bound, *autos)) }
             }
             TyKind::Closure(f, e, crate::types::ClosureArgs { parent_args: owner, closure_kind_ty, closure_sig_as_fn_ptr_ty: sig, tupled_upvars_ty: up }) => {
                 let kind = self.subst_at_depth(*closure_kind_ty, args, depth);
-                let sig = self.subst_at_depth(*sig, args, depth);
-                let up = self.subst_at_depth(*up, args, depth);
-                let owner = self.subst_at_depth(*owner, args, depth);
-                self.intern(TyKind::Closure(*f, *e, crate::types::ClosureArgs { parent_args: owner, closure_kind_ty: kind, closure_sig_as_fn_ptr_ty: sig, tupled_upvars_ty: up }))
+                let sig2 = self.subst_at_depth(*sig, args, depth);
+                let up2 = self.subst_at_depth(*up, args, depth);
+                let owner2 = self.subst_at_depth(*owner, args, depth);
+                if kind == *closure_kind_ty && sig2 == *sig && up2 == *up && owner2 == *owner {
+                    t
+                } else {
+                    self.intern(TyKind::Closure(*f, *e, crate::types::ClosureArgs { parent_args: owner2, closure_kind_ty: kind, closure_sig_as_fn_ptr_ty: sig2, tupled_upvars_ty: up2 }))
+                }
             }
             _ => t,
         }
@@ -1206,49 +1281,73 @@ impl Types {
 
     /// `t` with each `from` type replaced by its `to` (structurally, outermost match first).
     pub fn replace(&self, t: TyId, pairs: &[(TyId, TyId)]) -> TyId {
+        if pairs.is_empty() {
+            return t;
+        }
         if let Some(p) = pairs.iter().find(|p| p.0 == t) {
             return p.1;
         }
         let k = *self.kind(t);
         let r = |s: &Types, x: TyId| s.replace(x, pairs);
-        let rl = |v: TyList| self.mk_list(&self.list(v).iter().map(|x| r(self, *x)).collect::<Vec<_>>());
+        let rl = |v: TyList| self.map_ty_list(v, |x| r(self, x));
         match k {
-            TyKind::Tuple(v) => self.intern(TyKind::Tuple(rl(v))),
-            TyKind::Adt(d, v, regions) => self.intern(TyKind::Adt(d, rl(v), regions)),
-            TyKind::FnDef(d, v, regions) => self.intern(TyKind::FnDef(d, rl(v), regions)),
-            TyKind::Alias(rigid, mut alias) => {
-                alias.args = rl(alias.args);
-                self.intern(TyKind::Alias(rigid, alias))
+            TyKind::Tuple(v) => {
+                let v2 = rl(v);
+                if v2 == v { t } else { self.intern(TyKind::Tuple(v2)) }
             }
-            TyKind::Const(ct) => self.intern(TyKind::Const(self.replace_const(ct, pairs))),
-            TyKind::Array(e, l) => self.intern(TyKind::Array(r(self, e), self.replace_const(l, pairs))),
+            TyKind::Adt(d, v, regions) => {
+                let v2 = rl(v);
+                if v2 == v { t } else { self.intern(TyKind::Adt(d, v2, regions)) }
+            }
+            TyKind::FnDef(d, v, regions) => {
+                let v2 = rl(v);
+                if v2 == v { t } else { self.intern(TyKind::FnDef(d, v2, regions)) }
+            }
+            TyKind::Alias(rigid, mut alias) => {
+                let a2 = rl(alias.args);
+                if a2 == alias.args { t } else { alias.args = a2; self.intern(TyKind::Alias(rigid, alias)) }
+            }
+            TyKind::Const(ct) => {
+                let ct2 = self.replace_const(ct, pairs);
+                if ct2 == ct { t } else { self.intern(TyKind::Const(ct2)) }
+            }
+            TyKind::Array(e, l) => {
+                let e2 = r(self, e);
+                let l2 = self.replace_const(l, pairs);
+                if e2 == e && l2 == l { t } else { self.intern(TyKind::Array(e2, l2)) }
+            }
             TyKind::Slice(e) => {
-                let e = r(self, e);
-                self.intern(TyKind::Slice(e))
+                let e2 = r(self, e);
+                if e2 == e { t } else { self.intern(TyKind::Slice(e2)) }
             }
             TyKind::Ref(m, e, region) => {
-                let e = r(self, e);
-                self.intern(TyKind::Ref(m, e, region))
+                let e2 = r(self, e);
+                if e2 == e { t } else { self.intern(TyKind::Ref(m, e2, region)) }
             }
             TyKind::Ptr(m, e) => {
-                let e = r(self, e);
-                self.intern(TyKind::Ptr(m, e))
+                let e2 = r(self, e);
+                if e2 == e { t } else { self.intern(TyKind::Ptr(m, e2)) }
             }
             TyKind::FnPtr(ps, ret, c, bound) => {
-                let n = rl(ps);
-                let ret = r(self, ret);
-                self.intern(TyKind::FnPtr(n, ret, c, bound))
+                let ps2 = rl(ps);
+                let ret2 = r(self, ret);
+                if ps2 == ps && ret2 == ret { t } else { self.intern(TyKind::FnPtr(ps2, ret2, c, bound)) }
             }
             TyKind::Dyn(d, v, bs, regions, region, bound, autos) => {
-                let nb: Vec<_> = self.list(bs).iter().map(|(a, x, n)| (*a, r(self, *x), *n)).collect();
-                self.intern(TyKind::Dyn(d, rl(v), self.mk_list(&nb), regions, region, bound, autos))
+                let v2 = rl(v);
+                let bs2 = self.map_dyn_bindings(bs, |x| r(self, x));
+                if v2 == v && bs2 == bs { t } else { self.intern(TyKind::Dyn(d, v2, bs2, regions, region, bound, autos)) }
             }
             TyKind::Closure(f, e, crate::types::ClosureArgs { parent_args: owner, closure_kind_ty, closure_sig_as_fn_ptr_ty: sig, tupled_upvars_ty: up }) => {
                 let kind = r(self, closure_kind_ty);
-                let sig = r(self, sig);
-                let up = r(self, up);
-                let owner = r(self, owner);
-                self.intern(TyKind::Closure(f, e, crate::types::ClosureArgs { parent_args: owner, closure_kind_ty: kind, closure_sig_as_fn_ptr_ty: sig, tupled_upvars_ty: up }))
+                let sig2 = r(self, sig);
+                let up2 = r(self, up);
+                let owner2 = r(self, owner);
+                if kind == closure_kind_ty && sig2 == sig && up2 == up && owner2 == owner {
+                    t
+                } else {
+                    self.intern(TyKind::Closure(f, e, crate::types::ClosureArgs { parent_args: owner2, closure_kind_ty: kind, closure_sig_as_fn_ptr_ty: sig2, tupled_upvars_ty: up2 }))
+                }
             }
             _ => t,
         }
@@ -1349,6 +1448,16 @@ impl Types {
         // already erased (every monomorphic key's arguments): the same interned list, no
         // allocation and no lookup. (A scratch list always holds a region variable, which erases
         // to another region: it never takes this path.)
+        if args.len() <= 16 {
+            let mut buf = [RegionId::ERASED; 16];
+            let mut changed = false;
+            for (dst, &r) in buf.iter_mut().zip(args) {
+                let e = self.erase_region(r);
+                changed |= e != r;
+                *dst = e;
+            }
+            return if changed { self.intern_region_args(&buf[..args.len()]) } else { rs };
+        }
         if args.iter().all(|r| self.erase_region(*r) == *r) { return rs; }
         let args: Vec<_> = args.iter().map(|r| self.erase_region(*r)).collect();
         // rustc_middle/src/ty/erase_regions.rs: erasure changes region values,
@@ -1357,48 +1466,82 @@ impl Types {
     }
 
     fn erased_kind(&self, k: &TyKind) -> Option<TyKind> {
-        let changed = |t: &TyId| self.erase_regions(*t) != *t;
-        let list = |v: &TyList| self.list(*v).iter().any(changed);
-        let needs = match k {
-            TyKind::Ref(_, t, r) => changed(t) || self.erase_region(*r) != *r,
-            TyKind::Adt(_, v, rs) | TyKind::FnDef(_, v, rs) | TyKind::Alias(_, AliasTy { args: v, regions: rs, .. }) => {
-                list(v) || self.erase_region_args(*rs) != *rs
+        let list = |v: TyList| self.map_ty_list(v, |t| self.erase_regions(t));
+        match *k {
+            TyKind::Ref(m, t, r) => {
+                let t2 = self.erase_regions(t);
+                let r2 = self.erase_region(r);
+                (t2 != t || r2 != r).then_some(TyKind::Ref(m, t2, r2))
             }
-            TyKind::Tuple(v) => list(v),
-            TyKind::Const(n) => self.erase_const_regions(*n, false) != *n,
-            TyKind::Array(t, n) => changed(t) || self.erase_const_regions(*n, false) != *n,
-            TyKind::Slice(t) | TyKind::Ptr(_, t) => changed(t),
-            TyKind::FnPtr(ps, r, _, _) => list(ps) || changed(r),
-            TyKind::Closure(_, _, crate::types::ClosureArgs { parent_args: o, closure_kind_ty, closure_sig_as_fn_ptr_ty: s, tupled_upvars_ty: u }) => changed(s) || changed(u) || changed(o) || changed(closure_kind_ty),
-            TyKind::Dyn(_, v, bs, rs, r, _, _) => list(v) || self.list(*bs).iter().any(|b| changed(&b.1)) || self.erase_region_args(*rs) != *rs || self.erase_region(*r) != *r,
-            _ => false,
-        };
-        if !needs { return None; }
-        let mut k = *k;
-        let ty = |t: &mut TyId| *t = self.erase_regions(*t);
-        let list = |v: &mut TyList| *v = self.mk_list(&self.list(*v).iter().map(|t| self.erase_regions(*t)).collect::<Vec<_>>());
-        match &mut k {
-            TyKind::Ref(_, t, r) => { ty(t); *r = self.erase_region(*r); }
-            TyKind::Adt(_, v, rs) | TyKind::FnDef(_, v, rs) | TyKind::Alias(_, AliasTy { args: v, regions: rs, .. }) => {
-                list(v); *rs = self.erase_region_args(*rs);
+            TyKind::Adt(d, v, rs) => {
+                let v2 = list(v);
+                let rs2 = self.erase_region_args(rs);
+                (v2 != v || rs2 != rs).then_some(TyKind::Adt(d, v2, rs2))
             }
-            TyKind::Tuple(v) => list(v),
+            TyKind::FnDef(d, v, rs) => {
+                let v2 = list(v);
+                let rs2 = self.erase_region_args(rs);
+                (v2 != v || rs2 != rs).then_some(TyKind::FnDef(d, v2, rs2))
+            }
+            TyKind::Alias(rigid, alias) => {
+                let args2 = list(alias.args);
+                let rs2 = self.erase_region_args(alias.regions);
+                (args2 != alias.args || rs2 != alias.regions).then_some(TyKind::Alias(rigid, AliasTy { kind: alias.kind, args: args2, regions: rs2 }))
+            }
+            TyKind::Tuple(v) => {
+                let v2 = list(v);
+                (v2 != v).then_some(TyKind::Tuple(v2))
+            }
+            TyKind::Const(n) => {
+                let n2 = self.erase_const_regions(n, false);
+                (n2 != n).then_some(TyKind::Const(n2))
+            }
             TyKind::Array(t, n) => {
-                ty(t);
-                *n = self.erase_const_regions(*n, false);
+                let t2 = self.erase_regions(t);
+                let n2 = self.erase_const_regions(n, false);
+                (t2 != t || n2 != n).then_some(TyKind::Array(t2, n2))
             }
-            TyKind::Const(n) => *n = self.erase_const_regions(*n, false),
-            TyKind::Slice(t) | TyKind::Ptr(_, t) => ty(t),
-            TyKind::FnPtr(ps, r, _, _) => { list(ps); ty(r); }
-            TyKind::Closure(_, _, crate::types::ClosureArgs { parent_args: o, closure_kind_ty, closure_sig_as_fn_ptr_ty: s, tupled_upvars_ty: u }) => { ty(s); ty(u); ty(o); ty(closure_kind_ty); }
-            TyKind::Dyn(_, v, bs, rs, r, _, _) => {
-                list(v);
-                *bs = self.mk_list(&self.list(*bs).iter().map(|b| (b.0, self.erase_regions(b.1), b.2)).collect::<Vec<_>>());
-                *rs = self.erase_region_args(*rs); *r = self.erase_region(*r);
+            TyKind::Slice(t) => {
+                let t2 = self.erase_regions(t);
+                (t2 != t).then_some(TyKind::Slice(t2))
             }
-            _ => {}
+            TyKind::Ptr(m, t) => {
+                let t2 = self.erase_regions(t);
+                (t2 != t).then_some(TyKind::Ptr(m, t2))
+            }
+            TyKind::FnPtr(ps, r, c, bound) => {
+                let ps2 = list(ps);
+                let r2 = self.erase_regions(r);
+                (ps2 != ps || r2 != r).then_some(TyKind::FnPtr(ps2, r2, c, bound))
+            }
+            TyKind::Closure(fi, e, crate::types::ClosureArgs { parent_args: o, closure_kind_ty, closure_sig_as_fn_ptr_ty: s, tupled_upvars_ty: u }) => {
+                let o2 = self.erase_regions(o);
+                let k2 = self.erase_regions(closure_kind_ty);
+                let s2 = self.erase_regions(s);
+                let u2 = self.erase_regions(u);
+                (o2 != o || k2 != closure_kind_ty || s2 != s || u2 != u).then_some(
+                    TyKind::Closure(fi, e, crate::types::ClosureArgs { parent_args: o2, closure_kind_ty: k2, closure_sig_as_fn_ptr_ty: s2, tupled_upvars_ty: u2 })
+                )
+            }
+            TyKind::Dyn(d, v, bs, rs, r, bound, autos) => {
+                let v2 = list(v);
+                let bs2 = self.map_dyn_bindings(bs, |t| self.erase_regions(t));
+                let rs2 = self.erase_region_args(rs);
+                let r2 = self.erase_region(r);
+                (v2 != v || bs2 != bs || rs2 != rs || r2 != r).then_some(TyKind::Dyn(d, v2, bs2, rs2, r2, bound, autos))
+            }
+            _ => None,
         }
-        Some(k)
+    }
+
+    fn erased_all_region_args(&self, rs: RegionArgsId) -> RegionArgsId {
+        let len = self.region_args(rs).len();
+        if len == 0 { return RegionArgsId::EMPTY; }
+        if len <= 16 {
+            self.intern_region_args(&[RegionId::ERASED; 16][..len])
+        } else {
+            self.intern_region_args(&vec![RegionId::ERASED; len])
+        }
     }
 
     /// A lifetime-insensitive key (every region erased, binders dropped) for the
@@ -1409,11 +1552,11 @@ impl Types {
         if !f.contains(TypeFlags::HAS_FREE_REGIONS) && !f.contains(TypeFlags::HAS_RE_BOUND) { return t; }
         let mut k = *self.kind(t);
         let ty = |t: &mut TyId| *t = self.erase_all_regions(*t);
-        let list = |v: &mut TyList| *v = self.mk_list(&self.list(*v).iter().map(|t| self.erase_all_regions(*t)).collect::<Vec<_>>());
+        let list = |v: &mut TyList| *v = self.map_ty_list(*v, |t| self.erase_all_regions(t));
         match &mut k {
             TyKind::Ref(_, t, r) => { ty(t); *r = RegionId::ERASED; }
             TyKind::Adt(_, v, rs) | TyKind::FnDef(_, v, rs) | TyKind::Alias(_, AliasTy { args: v, regions: rs, .. }) => {
-                list(v); *rs = self.intern_region_args(&vec![RegionId::ERASED; self.region_args(*rs).len()]);
+                list(v); *rs = self.erased_all_region_args(*rs);
             }
             TyKind::Tuple(v) => list(v),
             TyKind::Array(t, n) => {
@@ -1426,9 +1569,17 @@ impl Types {
             TyKind::Closure(_, _, crate::types::ClosureArgs { parent_args: o, closure_kind_ty, closure_sig_as_fn_ptr_ty: s, tupled_upvars_ty: u }) => { ty(s); ty(u); ty(o); ty(closure_kind_ty); }
             TyKind::Dyn(_, v, bs, rs, r, bound, _) => {
                 list(v);
-                *bs = self.mk_list(&self.list(*bs).iter().map(|b| (b.0, self.erase_all_regions(b.1), 0)).collect::<Vec<_>>());
+                let old = self.list(*bs);
+                if old.len() <= 8 {
+                    let mut buf = [(DefId(0), TyId(0), 0u32); 8];
+                    for (dst, b) in buf.iter_mut().zip(old) { *dst = (b.0, self.erase_all_regions(b.1), 0); }
+                    *bs = self.mk_list(&buf[..old.len()]);
+                } else {
+                    let nb: Vec<_> = old.iter().map(|b| (b.0, self.erase_all_regions(b.1), 0)).collect();
+                    *bs = self.mk_list(&nb);
+                }
                 *bound = 0;
-                *rs = self.intern_region_args(&vec![RegionId::ERASED; self.region_args(*rs).len()]); *r = RegionId::ERASED;
+                *rs = self.erased_all_region_args(*rs); *r = RegionId::ERASED;
             }
             _ => {}
         }

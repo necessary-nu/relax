@@ -222,6 +222,7 @@ pub(crate) struct CanonicalParamEnvCacheEntry {
     param_env: ParamEnvId,
     variables: Vec<GenericArg>,
     var_kinds: Vec<PackedCanonicalVarKind>,
+    var_kinds_list: List<PackedCanonicalVarKind>,
     variable_lookup_table: HashMap<GenericArg, usize>,
 }
 
@@ -422,6 +423,8 @@ pub fn canonicalize_goal(infcx: &InferCtxt<'_>, goal: &Goal, opaque_types: &[(Op
         crate::solver_work::add(crate::solver_work::ENV_RESOLVE_CLAUSES, tcx.param_env_by_id(resolved).clauses.len() as u64);
         resolved = super::fold::fold_param_env(tcx, resolved, &mut DeepVariableResolver { infcx });
     }
+    let pred_flags = goal.predicate.flags(tys);
+    let pred_needs_canon = pred_flags & TypeFlags::NEEDS_CANONICAL.bits() != 0;
     let flags = tcx.param_env_flags(resolved);
     let param_env = if flags & TypeFlags::NEEDS_CANONICAL.bits() == 0 {
         crate::solver_work::count(crate::solver_work::CANON_ENV_SKIPPED);
@@ -433,19 +436,34 @@ pub fn canonicalize_goal(infcx: &InferCtxt<'_>, goal: &Goal, opaque_types: &[(Op
         if cell.get().is_none() {
             crate::solver_work::add(crate::solver_work::ENV_CANON_CLAUSES, tcx.param_env_by_id(resolved).clauses.len() as u64);
             let param_env = super::fold::fold_param_env(tcx, resolved, &mut c);
+            let var_kinds_list = tys.mk_list(&c.state.var_kinds);
             let entry = CanonicalParamEnvCacheEntry {
                 param_env,
                 variables: std::mem::take(&mut c.state.variables),
                 var_kinds: std::mem::take(&mut c.state.var_kinds),
+                var_kinds_list,
                 variable_lookup_table: std::mem::take(&mut c.state.variable_lookup_table),
             };
             // Compute without holding a lock. Races produce the same deterministic entry.
             let _ = cell.set(entry);
         }
         let entry = cell.get().unwrap();
+        if !pred_needs_canon && opaque_types.is_empty() {
+            crate::solver_work::count(crate::solver_work::CANON_PRED_SKIPPED);
+            c.state.clear();
+            *infcx.canonicalizer_state.borrow_mut() = c.state;
+            let impl_view = infcx.impl_view.filter(|_| pred_flags & TypeFlags::HAS_NON_REGION_INFER.bits() != 0);
+            let value = QueryInput { goal: Goal { param_env: entry.param_env, predicate: goal.predicate }, predefined_opaques_in_body: List::EMPTY };
+            return (entry.variables.clone(), CanonicalQueryInput::new(
+                Canonical { value, max_universe: UniverseIndex::ROOT, var_kinds: entry.var_kinds_list },
+                TypingModeEqWrapper(typing_mode), infcx.coherence_crate, impl_view,
+            ));
+        }
         c.state.variables.extend_from_slice(&entry.variables);
         c.state.var_kinds.extend_from_slice(&entry.var_kinds);
-        c.state.variable_lookup_table.extend(entry.variable_lookup_table.iter().map(|(&k, &v)| (k, v)));
+        if !entry.variable_lookup_table.is_empty() {
+            c.state.variable_lookup_table.extend(entry.variable_lookup_table.iter().map(|(&k, &v)| (k, v)));
+        }
         entry.param_env
     } else {
         crate::solver_work::add(crate::solver_work::ENV_CANON_CLAUSES, tcx.param_env_by_id(resolved).clauses.len() as u64);
@@ -453,7 +471,7 @@ pub fn canonicalize_goal(infcx: &InferCtxt<'_>, goal: &Goal, opaque_types: &[(Op
     };
     c.state.cache.clear();
     c.mode = CanonicalizeMode::Input { in_param_env: false };
-    let predicate = if goal.predicate.flags(tys) & TypeFlags::NEEDS_CANONICAL.bits() == 0 {
+    let predicate = if !pred_needs_canon {
         crate::solver_work::count(crate::solver_work::CANON_PRED_SKIPPED);
         goal.predicate
     } else { fold_predicate(tys, &goal.predicate, &mut c) };
@@ -465,7 +483,7 @@ pub fn canonicalize_goal(infcx: &InferCtxt<'_>, goal: &Goal, opaque_types: &[(Op
         }
         tys.mk_list(&opaques)
     };
-    let impl_view = infcx.impl_view.filter(|_| goal.predicate.flags(tys) & TypeFlags::HAS_NON_REGION_INFER.bits() != 0);
+    let impl_view = infcx.impl_view.filter(|_| pred_flags & TypeFlags::HAS_NON_REGION_INFER.bits() != 0);
     let value = QueryInput { goal: Goal { param_env, predicate }, predefined_opaques_in_body };
     let (max_universe, originals, var_kinds) = c.finalize();
     (originals, CanonicalQueryInput::new(Canonical { value, max_universe, var_kinds }, TypingModeEqWrapper(typing_mode), infcx.coherence_crate, impl_view))
@@ -481,17 +499,37 @@ pub fn canonicalize_response(infcx: &InferCtxt<'_>, max_input_universe: Universe
 }
 
 pub fn instantiate_canonical_vars(infcx: &InferCtxt<'_>, max_universe: UniverseIndex, kinds: &[PackedCanonicalVarKind]) -> Vec<GenericArg> {
-    let mut universes = vec![infcx.universe()];
-    for _ in 0..max_universe.0 { universes.push(infcx.create_next_universe()); }
+    let root_universe = infcx.universe();
+    let mut stack_universes = [root_universe; 8];
+    let mut heap_universes = Vec::new();
+    let universes: &[UniverseIndex] = if max_universe == UniverseIndex::ROOT {
+        &stack_universes[..1]
+    } else if (max_universe.0 as usize) < stack_universes.len() {
+        for u in &mut stack_universes[1..=max_universe.0 as usize] {
+            *u = infcx.create_next_universe();
+        }
+        &stack_universes[..=max_universe.0 as usize]
+    } else {
+        heap_universes.reserve(max_universe.0 as usize + 1);
+        heap_universes.push(root_universe);
+        for _ in 0..max_universe.0 {
+            heap_universes.push(infcx.create_next_universe());
+        }
+        &heap_universes
+    };
+    if kinds.is_empty() {
+        return Vec::new();
+    }
     let tys = &infcx.tcx.tys;
     let mut values = Vec::with_capacity(kinds.len());
+    let mut has_ty_var = false;
     for &kind in kinds {
         let kind = kind.unpack();
         let universe = universes[kind.universe().0 as usize];
         values.push(match kind {
             CanonicalVarKind::Int => GenericArg::Type(infcx.next_int_var()),
             CanonicalVarKind::Float => GenericArg::Type(infcx.next_float_var()),
-            CanonicalVarKind::Ty { .. } => GenericArg::Type(infcx.next_ty_var_in_universe(universe)),
+            CanonicalVarKind::Ty { .. } => { has_ty_var = true; GenericArg::Type(infcx.next_ty_var_in_universe(universe)) }
             CanonicalVarKind::Region(_) => GenericArg::Lifetime(infcx.next_region_var_in_universe(universe)),
             CanonicalVarKind::Const(_) => GenericArg::Const(infcx.next_const_var_in_universe(universe)),
             CanonicalVarKind::PlaceholderTy(p) => GenericArg::Type(tys.intern(TyKind::Placeholder(PlaceholderType { universe, ..p }))),
@@ -499,12 +537,14 @@ pub fn instantiate_canonical_vars(infcx: &InferCtxt<'_>, max_universe: UniverseI
             CanonicalVarKind::PlaceholderConst(p) => GenericArg::Const(tys.intern_const(ConstKind::Placeholder(PlaceholderConst { universe, ..p }))),
         });
     }
-    for (index, kind) in kinds.iter().enumerate() {
-        if let CanonicalVarKind::Ty { sub_root, .. } = kind.unpack() {
-            let GenericArg::Type(a) = values[index] else { unreachable!() };
-            let GenericArg::Type(b) = values[sub_root.0 as usize] else { panic!("invalid sub-root") };
-            let (TyKind::Infer(a), TyKind::Infer(b)) = (tys.kind(a), tys.kind(b)) else { unreachable!() };
-            infcx.inner.borrow_mut().type_variables().sub_unify(*a, *b);
+    if has_ty_var {
+        for (index, kind) in kinds.iter().enumerate() {
+            if let CanonicalVarKind::Ty { sub_root, .. } = kind.unpack() {
+                let GenericArg::Type(a) = values[index] else { unreachable!() };
+                let GenericArg::Type(b) = values[sub_root.0 as usize] else { panic!("invalid sub-root") };
+                let (TyKind::Infer(a), TyKind::Infer(b)) = (tys.kind(a), tys.kind(b)) else { unreachable!() };
+                infcx.inner.borrow_mut().type_variables().sub_unify(*a, *b);
+            }
         }
     }
     values
