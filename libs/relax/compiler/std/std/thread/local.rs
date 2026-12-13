@@ -26,9 +26,11 @@ pub struct LocalKey<T: 'static> {
 }
 
 /// One key's cache on the calling thread (a `#[thread_local]` static the expansion makes beside
-/// the key, zero on every new thread): `tag` is the inverted base of the domain whose slot
-/// `value` points into (0: empty -- no domain's base is all ones). `LazyKey::get` fills it; the
-/// slot's destructor empties it first (`key_dtor`), so later access fails as before.
+/// the key, zero on every new thread): `tag` is the address of the running domain's `LazyKey`
+/// static (`self as *const Self as usize`, always non-zero; 0: empty). Because `LazyKey` is a
+/// domain static (`dom_base + off`), `self` uniquely identifies the running domain without a
+/// separate `tls_block()` lookup on the hot path. `LazyKey::get` fills it; the slot's destructor
+/// empties it first (`key_dtor`), so later access fails as before.
 pub struct KeyCache {
     tag: Cell<usize>,
     value: Cell<*const u8>,
@@ -71,6 +73,7 @@ impl<T: 'static> LazyKey<T> {
     pub const fn new() -> Self {
         Self { value: core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()), state: Cell::new(0) }
     }
+    #[inline]
     pub fn get(&'static self, _cache: *const KeyCache, init: fn() -> T) -> *const T {
         if self.state.get() != 1 {
             let value = init();
@@ -205,7 +208,7 @@ impl<T: 'static> LazyKey<T> {
     pub fn get(&'static self, cache: *const KeyCache, init: fn() -> T) -> *const T {
         #[cfg(not(target_family = "wasm"))]
         unsafe {
-            if (*cache).tag.get() == !*core::intrinsics_rt::tls_block() {
+            if (*cache).tag.get() == self as *const Self as usize {
                 return (*cache).value.get() as *const T;
             }
         }
@@ -217,13 +220,14 @@ impl<T: 'static> LazyKey<T> {
     #[cold]
     #[inline(never)]
     fn get_slow(&'static self, cache: *const KeyCache, init: fn() -> T) -> *const T {
+        let tag = self as *const Self as usize;
         let key = self.os_key();
         let p = key_value(key);
         if p == DESTROYED {
             return core::ptr::null();
         }
         if p != 0 {
-            return unsafe { fill(cache, p as *mut Slot<T>) };
+            return unsafe { fill(cache, tag, p as *mut Slot<T>) };
         }
         let value = init();
         // init may have initialized this key itself (init-on-init): as std's lazy storage,
@@ -239,7 +243,7 @@ impl<T: 'static> LazyKey<T> {
                 let slot = again as *mut Slot<T>;
                 let old = core::mem::replace(&mut (*slot).value, value);
                 drop(old);
-                return fill(cache, slot);
+                return fill(cache, tag, slot);
             }
         }
         let layout = Layout::new::<Slot<T>>();
@@ -250,7 +254,7 @@ impl<T: 'static> LazyKey<T> {
         unsafe {
             slot.write(Slot { drop_slot: drop_slot::<T>, key, cache, value });
             sys::key_set(key, slot as *const c_void);
-            fill(cache, slot)
+            fill(cache, tag, slot)
         }
     }
 }
@@ -258,28 +262,39 @@ impl<T: 'static> LazyKey<T> {
 /// `slot` is the calling thread's value of its key in the running domain: the thread's `cache`
 /// holds it from now on (and the slot's destructor empties that cache). The value's address.
 #[cfg(not(all(target_family = "wasm", not(target_feature = "atomics"))))]
-unsafe fn fill<T>(cache: *const KeyCache, slot: *mut Slot<T>) -> *const T {
+unsafe fn fill<T>(cache: *const KeyCache, tag: usize, slot: *mut Slot<T>) -> *const T {
     let value = &(*slot).value as *const T;
     (*slot).cache = cache;
     #[cfg(not(target_family = "wasm"))]
     {
         (*cache).value.set(value as *const u8);
-        (*cache).tag.set(!*core::intrinsics_rt::tls_block());
+        (*cache).tag.set(tag);
     }
+    #[cfg(target_family = "wasm")]
+    let _ = tag;
     value
+}
+
+#[cold]
+#[inline(never)]
+fn access_error() -> ! {
+    panic!("cannot access a Thread Local Storage value during or after destruction: AccessError");
 }
 
 impl<T: 'static> LocalKey<T> {
     /// `inner` returns the calling thread's value (null: destroyed); the expansion's.
+    #[inline]
     pub const fn new(inner: fn() -> *const T) -> LocalKey<T> {
         LocalKey { inner }
     }
 
+    #[inline]
     pub fn with<F: FnOnce(&T) -> R, R>(&'static self, f: F) -> R {
-        match self.try_with(f) {
-            Ok(r) => r,
-            Err(_) => panic!("cannot access a Thread Local Storage value during or after destruction: AccessError"),
+        let p = (self.inner)();
+        if p.is_null() {
+            access_error();
         }
+        f(unsafe { &*p })
     }
 
     #[inline]
@@ -294,50 +309,60 @@ impl<T: 'static> LocalKey<T> {
 
 impl<T: 'static> LocalKey<Cell<T>> {
     /// rustc 1.99.0 (local_key_cell_update): updates the current thread's cell using its copied value.
+    #[inline]
     pub fn update(&'static self, f: impl FnOnce(T) -> T)
     where
         T: Copy,
     {
         self.with(|cell| cell.update(f))
     }
+    #[inline]
     pub fn set(&'static self, value: T) {
         self.with(|cell| cell.set(value))
     }
+    #[inline]
     pub fn get(&'static self) -> T
     where
         T: Copy,
     {
         self.with(|cell| cell.get())
     }
+    #[inline]
     pub fn take(&'static self) -> T
     where
         T: Default,
     {
         self.with(|cell| cell.take())
     }
+    #[inline]
     pub fn replace(&'static self, value: T) -> T {
         self.with(|cell| cell.replace(value))
     }
 }
 
 impl<T: 'static> LocalKey<RefCell<T>> {
+    #[inline]
     pub fn with_borrow<F: FnOnce(&T) -> R, R>(&'static self, f: F) -> R {
         self.with(|cell| f(&cell.borrow()))
     }
+    #[inline]
     pub fn with_borrow_mut<F: FnOnce(&mut T) -> R, R>(&'static self, f: F) -> R {
         self.with(|cell| f(&mut cell.borrow_mut()))
     }
+    #[inline]
     pub fn set(&'static self, value: T) {
         self.with(|cell| {
             *cell.borrow_mut() = value;
         })
     }
+    #[inline]
     pub fn take(&'static self) -> T
     where
         T: Default,
     {
         self.with(|cell| cell.take())
     }
+    #[inline]
     pub fn replace(&'static self, value: T) -> T {
         self.with(|cell| cell.replace(value))
     }

@@ -223,6 +223,9 @@ mod fixed {
     }
     static BASE: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
     static NEXT: AtomicU32 = AtomicU32::new(0);
+    /// High-water mark of bytes ever handed out from `PROGRAM_TLS` in this process (not reset on
+    /// `run_end`), so `static_tls_clear` zeroes only words a thread could ever have written.
+    static USED: AtomicU32 = AtomicU32::new(0);
 
     fn reserve() -> *const Cell<u64> {
         PROGRAM_TLS.with(|r| r.0.as_ptr())
@@ -249,17 +252,22 @@ mod fixed {
 
     pub fn static_tls_alloc(size: u32, align: u32) -> Option<i32> {
         let base = static_tls_base()?;
-        if align > 64 {
+        if align == 0 || align > 64 {
             return None;
         }
+        let pow2 = align.is_power_of_two();
         let mut cur = NEXT.load(Ordering::Relaxed);
         loop {
-            let at = (cur + align - 1) / align * align;
+            let at = if pow2 { (cur + align - 1) & !(align - 1) } else { (cur + align - 1) / align * align };
             if at as usize + size as usize > RESERVE {
                 return None;
             }
-            match NEXT.compare_exchange(cur, at + size, Ordering::AcqRel, Ordering::Relaxed) {
-                Ok(_) => return Some(base + at as i32),
+            let end = at + size;
+            match NEXT.compare_exchange(cur, end, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => {
+                    USED.fetch_max(end, Ordering::Release);
+                    return Some(base + at as i32);
+                }
                 Err(c) => cur = c,
             }
         }
@@ -269,16 +277,23 @@ mod fixed {
     pub(crate) unsafe fn reset_statics() {
         use relax_session::reset_static as reset;
         // the offsets start over; jit.rs `fresh_thread` gives a thread that stays a clean reserve
+        // (`USED` stays monotonic across runs so staying threads clear every byte a prior run used)
         reset(&BASE, std::sync::OnceLock::new());
         reset(&NEXT, AtomicU32::new(0));
     }
 
     /// The calling thread's words are the ended run's: they go.
     pub fn static_tls_clear() {
-        let r = reserve();
-        for k in 0..RESERVE / 8 {
-            unsafe { (*r.add(k)).set(0) };
+        let used = USED.load(Ordering::Acquire) as usize;
+        if used == 0 {
+            return;
         }
+        let words = (used + 7) / 8;
+        PROGRAM_TLS.with(|r| {
+            for cell in &r.0[..words] {
+                cell.set(0);
+            }
+        });
     }
 
     /// Exchanges the calling thread's static TLS words in use with `saved` (empty: zeros), so a
@@ -289,13 +304,23 @@ mod fixed {
             return;
         }
         let n = (NEXT.load(Ordering::Acquire) as usize + 7) / 8;
-        saved.resize(n, 0);
-        let r = reserve();
-        for (k, w) in saved.iter_mut().enumerate() {
-            *w = unsafe { (*r.add(k)).replace(*w) };
+        if n == 0 && saved.is_empty() {
+            return;
         }
+        saved.resize(n, 0);
+        PROGRAM_TLS.with(|r| {
+            for (cell, w) in r.0[..n].iter().zip(saved.iter_mut()) {
+                *w = cell.replace(*w);
+            }
+        });
     }
 }
+/// Non-Linux targets (including Apple Mach-O and Windows) have no ELF `local-exec` static TLS
+/// reserve at a fixed offset from the thread pointer: on macOS ARM64, Mach-O `#[thread_local]`
+/// statics are dynamically heap-allocated per thread via `_tlv_get_addr`, and `tpidrro_el0 & ~7`
+/// points to the finite pthread TSD slot array (used by `imp` for the thread-local block key;
+/// undocumented private `pthread_t` offsets are not ABI-safe across OS versions). Program
+/// `#[thread_local]` statics therefore live in the per-thread block (`Inst::TlsAddr`).
 #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
 mod fixed {
     pub fn static_tls_init(_emit: &dyn Fn(&[u8]) -> u64) {}
@@ -411,6 +436,9 @@ mod imp {
 mod imp {
     pub use super::unix::{get, key_create};
     use super::unix::pthread_setspecific;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static VERIFIED_KEY: AtomicU64 = AtomicU64::new(u64::MAX);
 
     pub fn set(key: u64, b: *mut u8) {
         unsafe {
@@ -419,10 +447,15 @@ mod imp {
     }
 
     /// The inline fast path reads the TSD slot directly: check it sees pthread's value.
+    /// Verified once per process key so subsequent units skip emitting a throwaway probe stub
+    /// and round-tripping the calling thread's TSD slot.
     pub fn jit_offset(key: u64, emit: &dyn Fn(&[u8]) -> u64) -> u64 {
         if key >= 4096 {
             eprintln!("relax: macOS pthread TSD key {key} exceeds A64LdrUImm12X limit (< 4096)");
             std::process::exit(2);
+        }
+        if VERIFIED_KEY.load(Ordering::Acquire) == key {
+            return key;
         }
         #[cfg(target_arch = "aarch64")]
         let reader = emit(&relax_backend::arm64::tsd_reader());
@@ -436,6 +469,7 @@ mod imp {
         if seen != 0x5a5a_0000 {
             panic!("thread-local fast path: TSD slot {} reads {:#x}", key, seen);
         }
+        VERIFIED_KEY.store(key, Ordering::Release);
         key
     }
 }
@@ -623,5 +657,45 @@ mod tests {
         assert_eq!(words.take(|| 0), 0, "a runtime that hands out no word must return zero");
         words.run_ended();
         assert_eq!(words.take(|| 7), 7, "a zero key must never be kept for reuse");
+    }
+}
+
+#[cfg(all(test, target_vendor = "apple", target_arch = "aarch64"))]
+mod apple_tests {
+    extern "C" fn noop_dtor(_: *mut u8) {}
+
+    #[test]
+    fn apple_tls_tsd_fast_path_and_cache() {
+        assert_eq!(super::static_tls_base(), None);
+        let key = super::key_create(noop_dtor);
+        let codes = std::cell::RefCell::new(Vec::new());
+        let run_emit = |bytes: &[u8]| -> u64 {
+            let code = relax_backend::exec::Code::new(bytes).expect("executable memory");
+            let ptr = code.ptr() as u64;
+            codes.borrow_mut().push(code);
+            ptr
+        };
+
+        assert_eq!(super::jit_offset(key, &run_emit), key);
+        let first_emits = codes.borrow().len();
+        assert_eq!(first_emits, 1);
+        // Immediate repeat for the same key hits the verified cache without emitting a second stub.
+        assert_eq!(super::jit_offset(key, &run_emit), key);
+        assert_eq!(codes.borrow().len(), first_emits);
+
+        let sentinel = 0x1234_5678 as *mut u8;
+        super::set(key, sentinel);
+        assert_eq!(super::get(key), sentinel);
+        std::thread::spawn(move || {
+            assert_eq!(super::get(key), std::ptr::null_mut());
+            let other = 0x8765_4321 as *mut u8;
+            super::set(key, other);
+            assert_eq!(super::get(key), other);
+            super::set(key, std::ptr::null_mut());
+        })
+        .join()
+        .unwrap();
+        assert_eq!(super::get(key), sentinel);
+        super::set(key, std::ptr::null_mut());
     }
 }
