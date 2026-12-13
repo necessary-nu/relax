@@ -414,6 +414,9 @@ struct ScopeData {
     panicked: AtomicBool,
     lock: Mutex<()>,
     done: Condvar,
+    /// Fast-path guard: true while `refused` may be non-empty, so normal completions, joins, and
+    /// waits skip the `refused` mutex completely.
+    has_refused: AtomicBool,
     /// Tasks the OS refused a thread for (a thread limit, or a data limit the program set, which
     /// counts each worker's stack): the section's waiting threads and its workers run them.
     refused: Mutex<std::collections::VecDeque<(usize, Task)>>,
@@ -460,15 +463,31 @@ fn run_refused(task: Task) {
 
 impl ScopeData {
     /// The oldest refused task.
+    #[inline]
     fn take_refused(&self) -> Option<Task> {
+        if !self.has_refused.load(Ordering::Acquire) {
+            return None;
+        }
         let mut q = self.refused.lock().unwrap_or_else(|e| e.into_inner());
-        if q.is_empty() { None } else { q.pop_front().map(|(_, t)| t) }
+        let task = q.pop_front().map(|(_, t)| t);
+        if q.is_empty() {
+            self.has_refused.store(false, Ordering::Release);
+        }
+        task
     }
     /// The refused task of the handle with packet `id`, when no thread took it yet.
+    #[inline]
     fn take_refused_of(&self, id: usize) -> Option<Task> {
+        if !self.has_refused.load(Ordering::Acquire) {
+            return None;
+        }
         let mut q = self.refused.lock().unwrap_or_else(|e| e.into_inner());
         let i = q.iter().position(|(p, _)| *p == id)?;
-        q.remove(i).map(|(_, t)| t)
+        let task = q.remove(i).map(|(_, t)| t);
+        if q.is_empty() {
+            self.has_refused.store(false, Ordering::Release);
+        }
+        task
     }
 
     fn finish_one(&self) {
@@ -536,6 +555,7 @@ where
         panicked: AtomicBool::new(false),
         lock: Mutex::new(()),
         done: Condvar::new(),
+        has_refused: AtomicBool::new(false),
         refused: Mutex::new(std::collections::VecDeque::new()),
     }));
     let scope = Scope { pool, data, scope: PhantomData, env: PhantomData, class: current_class(), parent: CURRENT.try_with(|c| c.borrow().clone()).ok().flatten() };
@@ -599,7 +619,9 @@ impl<'scope, 'env> Scope<'scope, 'env> {
                 eprintln!("relax: the OS refused the JIT a worker thread ({e}): its work runs on the JIT's other threads");
             }
             let _k = zone_alloc::kept();
-            self.data.refused.lock().unwrap_or_else(|e| e.into_inner()).push_back((Arc::as_ptr(&packet) as usize, task));
+            let mut q = self.data.refused.lock().unwrap_or_else(|e| e.into_inner());
+            q.push_back((Arc::as_ptr(&packet) as usize, task));
+            self.data.has_refused.store(true, Ordering::Release);
         }
         ScopedJoinHandle { packet, scope: PhantomData }
     }

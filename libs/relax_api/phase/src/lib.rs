@@ -11,10 +11,10 @@ use std::cell::Cell;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-const KEPT: u8 = 0;
-const COMPILER: u8 = 1;
-const SLOTS: u8 = 2;
-const RUN: u8 = 3;
+pub const KEPT: u8 = 0;
+pub const COMPILER: u8 = 1;
+pub const SLOTS: u8 = 2;
+pub const RUN: u8 = 3;
 const OFF: u8 = 0xff;
 
 thread_local! {
@@ -26,25 +26,31 @@ thread_local! {
 /// Until routing is enabled, guards leave the default kept phase alone.
 pub static ROUTING: AtomicU8 = AtomicU8::new(0);
 
+/// The calling thread's current routing phase (`KEPT`, `COMPILER`, `SLOTS`, or `RUN`).
+#[inline(always)]
+pub fn current() -> u8 {
+    // `try_with` of a const TLS without a destructor never fails and compiles to one
+    // thread-pointer-relative load; `with` stays a call (it carries a panic path)
+    PHASE.try_with(|p| p.get()).unwrap_or(KEPT)
+}
+
 /// Whether this thread's allocations belong to the compiler arena.
 #[inline]
 pub fn in_compiler() -> bool {
-    // `try_with` of a const TLS without a destructor never fails and compiles to one
-    // thread-pointer-relative load; `with` stays a call (it carries a panic path)
-    PHASE.try_with(|p| p.get()).map_or(false, |p| p == COMPILER)
+    current() == COMPILER
 }
 
 /// Whether this thread's allocations belong to the unit-lifetime slot arena.
 #[inline]
 pub fn in_slots() -> bool {
-    PHASE.try_with(|p| p.get()).map_or(false, |p| p == SLOTS)
+    current() == SLOTS
 }
 
 /// Whether this thread is in a provided crate's op: what it allocates belongs to the thread's
 /// domain and goes with its heap (`run`).
 #[inline]
 pub fn in_run() -> bool {
-    PHASE.try_with(|p| p.get()).map_or(false, |p| p == RUN)
+    current() == RUN
 }
 
 /// Puts the calling thread in a phase until dropped. !Send: it restores this thread's TLS.

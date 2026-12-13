@@ -1189,12 +1189,13 @@ unsafe extern "C" fn system_alloc(size: usize, align: usize) -> *mut u8 {
     System.alloc(l)
 }
 pub unsafe extern "C" fn program_alloc_zeroed(size: usize, align: usize) -> *mut u8 {
+    compiler::domain_alloc_zeroed(Layout::from_size_align_unchecked(size, align), system_alloc_zeroed)
+}
+#[inline]
+unsafe extern "C" fn system_alloc_zeroed(size: usize, align: usize) -> *mut u8 {
     let l = Layout::from_size_align_unchecked(size, align);
-    // (a fork child's domain block is the system heap's, arena.rs `alloc_slow`)
-    match compiler::domain_here() {
-        Some(a) => a.alloc_zeroed(l),
-        None => System.alloc_zeroed(l),
-    }
+    if super::arenas_closed() { return child_alloc(l, true); }
+    System.alloc_zeroed(l)
 }
 /// The loader consults these entries only for run allocations and Rust blocks owned by this
 /// heap. The JIT's System and C allocation ABIs use the underlying regions directly.
@@ -1237,6 +1238,12 @@ unsafe fn arena_alloc(arena: &Arena, l: Layout, zeroed: bool) -> *mut u8 {
 #[inline]
 pub unsafe fn run_alloc(l: Layout, zeroed: bool) -> Option<*mut u8> {
     if !relax_session::phase::in_run() { return None; }
+    run_alloc_in_phase(l, zeroed)
+}
+
+/// Like `run_alloc` when the caller has already verified `phase::current() == phase::RUN`.
+#[inline]
+pub unsafe fn run_alloc_in_phase(l: Layout, zeroed: bool) -> Option<*mut u8> {
     let arena = compiler::domain_here()?;
     if let Some(pa) = program_allocator(arena) {
         let pa = &pa.entries;
@@ -1263,8 +1270,8 @@ unsafe fn program_free_layout(arena: &Arena, p: *mut u8, l: Layout) -> bool {
 /// Also the native global allocator's free (every free of a provided crate passes here).
 #[inline]
 pub unsafe fn dealloc_layout(p: *mut u8, l: Layout) -> bool {
-    if compiler::domain_dealloc(p, l, |r| program_free_layout(r, p, l)) { return true; }
     if !in_heaps(p) && !may_be_program_memory(p) { return false; }
+    if compiler::domain_dealloc(p, l, |r| program_free_layout(r, p, l)) { return true; }
     dealloc_other::<true>(p, l)
 }
 
@@ -1340,6 +1347,7 @@ unsafe fn resize_layout<const LOADER: bool>(a: &Arena, p: *mut u8, l: Layout, si
 }
 #[inline]
 pub unsafe fn realloc_layout(p: *mut u8, l: Layout, size: usize) -> Option<*mut u8> {
+    if !in_heaps(p) && !may_be_program_memory(p) { return None; }
     realloc_owned_layout::<true>(p, l, size)
 }
 
@@ -1349,7 +1357,7 @@ unsafe fn realloc_owned_layout<const LOADER: bool>(p: *mut u8, l: Layout, size: 
     if let Some(r) = compiler::domain_here().and_then(|a| a.region_of(p)) {
         return Some(resize_layout::<LOADER>(r, p, l, size));
     }
-    match owner::<LOADER>(p) {
+    match owner_in_bounds::<LOADER>(p) {
         Owner::Domain(_heap, r) => Some(resize_layout::<LOADER>(&*r, p, l, size)),
         Owner::System => None,
         // only in a fork child: its own system block, or one the address alone cannot place (the
@@ -1370,6 +1378,18 @@ unsafe fn realloc_owned_layout<const LOADER: bool>(p: *mut u8, l: Layout, size: 
 }
 
 pub unsafe extern "C" fn program_resize(p: *mut u8, old: usize, align: usize, size: usize) -> *mut u8 {
+    compiler::domain_resize(p, Layout::from_size_align_unchecked(old, align), size, resize_shared)
+}
+#[inline]
+unsafe extern "C" fn resize_shared(p: *mut u8, old: usize, align: usize, size: usize) -> *mut u8 {
+    if !in_heaps(p) {
+        return System.realloc(p, Layout::from_size_align_unchecked(old, align), size);
+    }
+    resize_owned(p, old, align, size)
+}
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn resize_owned(p: *mut u8, old: usize, align: usize, size: usize) -> *mut u8 {
     let l = Layout::from_size_align_unchecked(old, align);
     realloc_owned_layout::<false>(p, l, size).unwrap_or_else(|| System.realloc(p, l, size))
 }

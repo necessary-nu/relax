@@ -92,6 +92,7 @@ impl SmallDelimStack {
 // three lanes may complete a word in the next vector and are checked individually.
 // Prefixes: impl, inc(lude), mod, mac(ro), ext(ern), use, fn, st(ruct|atic), en(um),
 // tr(ait), ty(pe), pu(b), un(ion), co(nst), ca(ller).
+#[cfg(any(test, not(target_arch = "aarch64")))]
 macro_rules! candidates {
     ($eq:ident, $high:expr, $width:expr) => {{
         let m = $eq(b'm');
@@ -125,6 +126,7 @@ macro_rules! candidates {
 struct Chunks {
     width: usize,
     // Both functions read exactly width bytes at each input pointer.
+    #[allow(dead_code)]
     candidates: unsafe fn(*const u8) -> u32,
     equal: unsafe fn(*const u8, *const u8) -> u32,
 }
@@ -164,18 +166,136 @@ mod swar {
 #[cfg(target_arch = "aarch64")]
 mod neon {
     use core::arch::aarch64::*;
+
+    const fn tbl32(entries: &[(u8, u8)]) -> [u8; 32] {
+        let mut t = [0u8; 32];
+        let mut i = 0;
+        while i < entries.len() {
+            let (ch, bit) = entries[i];
+            t[(ch - 0x60) as usize] |= bit;
+            i += 1;
+        }
+        t
+    }
+
+    // Single-byte triggers ({ } ( ) [ ] " ' / ! # \r \n) plus any non-ASCII byte (>= 0x80).
+    // High-nibble classes: 0x01 for 0x0_, 0x02 for 0x2_, 0x04 for 0x5_, 0x08 for 0x7_, 0x80 for >= 0x80.
+    const SINGLE_HI: [u8; 16] = [
+        0x01, 0x00, 0x02, 0x00, 0x00, 0x04, 0x00, 0x08,
+        0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    ];
+    const SINGLE_LO: [u8; 16] = [
+        0x80,                      // 0
+        0x80 | 0x02,               // 1: !
+        0x80 | 0x02,               // 2: "
+        0x80 | 0x02,               // 3: #
+        0x80,                      // 4
+        0x80,                      // 5
+        0x80,                      // 6
+        0x80 | 0x02,               // 7: '
+        0x80 | 0x02,               // 8: (
+        0x80 | 0x02,               // 9: )
+        0x80 | 0x01,               // A: \n
+        0x80 | 0x04 | 0x08,        // B: [, {
+        0x80,                      // C
+        0x80 | 0x01 | 0x04 | 0x08, // D: \r, ], }
+        0x80,                      // E
+        0x80 | 0x02,               // F: /
+    ];
+
+    // 2-byte keyword prefixes (bits 0..5) and tail-3 starter letters (bit 7).
+    // Indexed by `b.wrapping_sub(0x60)` via `vqtbl2q_u8` (out-of-range bytes return 0).
+    const P2_0: [u8; 32] = tbl32(&[
+        (b'f', 0x01 | 0x80), (b'e', 0x01 | 0x80), (b'u', 0x01 | 0x80),
+        (b's', 0x02 | 0x80),
+        (b't', 0x04 | 0x80),
+        (b'p', 0x08 | 0x80),
+        (b'c', 0x10 | 0x80),
+        (b'i', 0x80), (b'm', 0x80),
+    ]);
+    const P2_1: [u8; 32] = tbl32(&[
+        (b'n', 0x01),
+        (b't', 0x02),
+        (b'r', 0x04), (b'y', 0x04),
+        (b'u', 0x08),
+        (b'o', 0x10), (b'a', 0x10),
+    ]);
+    const TAIL3_MASK: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80, 0x80, 0x80];
+
+    // 3-byte and 4-byte keyword prefixes:
+    // 0x01: inc, 0x02: mod, 0x04: mac, 0x08: ext, 0x10: use, 0x20: impl (checked with v[j+3] == b'l').
+    const P3_0: [u8; 32] = tbl32(&[
+        (b'i', 0x01 | 0x20), (b'm', 0x02 | 0x04), (b'e', 0x08), (b'u', 0x10),
+    ]);
+    const P3_1: [u8; 32] = tbl32(&[
+        (b'n', 0x01), (b'o', 0x02), (b'a', 0x04), (b'x', 0x08), (b's', 0x10), (b'm', 0x20),
+    ]);
+    const P3_2: [u8; 32] = tbl32(&[
+        (b'c', 0x01 | 0x04), (b'd', 0x02), (b't', 0x08), (b'e', 0x10), (b'p', 0x20),
+    ]);
+
+    #[inline(always)]
+    unsafe fn load_tbl2(t: &[u8; 32]) -> uint8x16x2_t {
+        uint8x16x2_t(vld1q_u8(t.as_ptr()), vld1q_u8(t.as_ptr().add(16)))
+    }
+
+    #[inline(always)]
     unsafe fn bits(v: uint8x16_t) -> u32 {
-        let weights = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
-        let weighted = vandq_u8(v, vld1q_u8(weights.as_ptr()));
-        let sums = vpaddlq_u32(vpaddlq_u16(vpaddlq_u8(weighted)));
-        vgetq_lane_u64::<0>(sums) as u32 | (vgetq_lane_u64::<1>(sums) as u32) << 8
+        const WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+        let w = vandq_u8(v, vld1q_u8(WEIGHTS.as_ptr()));
+        let p = vpaddq_u8(w, w);
+        let p = vpaddq_u8(p, p);
+        let p = vpaddq_u8(p, p);
+        #[cfg(target_endian = "little")]
+        {
+            vgetq_lane_u16::<0>(vreinterpretq_u16_u8(p)) as u32
+        }
+        #[cfg(target_endian = "big")]
+        {
+            vgetq_lane_u8::<0>(p) as u32 | ((vgetq_lane_u8::<1>(p) as u32) << 8)
+        }
     }
-    unsafe fn mask(p: *const u8) -> u32 {
+
+    #[inline(always)]
+    pub(super) unsafe fn mask(p: *const u8) -> u32 {
         let v = vld1q_u8(p);
-        let eq = |b| bits(vceqq_u8(v, vdupq_n_u8(b)));
-        candidates!(eq, bits(vcgeq_u8(v, vdupq_n_u8(128))), 16)
+
+        // Single-byte triggers and non-ASCII bytes (>= 128).
+        let lo = vandq_u8(v, vdupq_n_u8(0x0f));
+        let hi = vshrq_n_u8::<4>(v);
+        let single = vandq_u8(
+            vqtbl1q_u8(vld1q_u8(SINGLE_LO.as_ptr()), lo),
+            vqtbl1q_u8(vld1q_u8(SINGLE_HI.as_ptr()), hi),
+        );
+
+        // Shifted indices into 0x60..=0x7f (0xff padding maps to 0 under vqtbl2q_u8).
+        let idx = vsubq_u8(v, vdupq_n_u8(0x60));
+        let ff = vdupq_n_u8(0xff);
+        let idx1 = vextq_u8::<1>(idx, ff);
+        let idx2 = vextq_u8::<2>(idx, ff);
+        let idx3 = vextq_u8::<3>(idx, ff);
+
+        // 2-byte prefixes and tail-3 starter letters.
+        let a0 = vqtbl2q_u8(load_tbl2(&P2_0), idx);
+        let a1 = vqtbl2q_u8(load_tbl2(&P2_1), idx1);
+        let p2 = vandq_u8(a0, a1);
+        let tail = vandq_u8(a0, vld1q_u8(TAIL3_MASK.as_ptr()));
+
+        // 3-byte and 4-byte prefixes (`impl` requires idx3 == b'l' - 0x60).
+        let b0 = vqtbl2q_u8(load_tbl2(&P3_0), idx);
+        let b1 = vqtbl2q_u8(load_tbl2(&P3_1), idx1);
+        let b2 = vqtbl2q_u8(load_tbl2(&P3_2), idx2);
+        let p3 = vandq_u8(vandq_u8(b0, b1), b2);
+        let is_l3 = vceqq_u8(idx3, vdupq_n_u8(b'l' - 0x60));
+        let p34 = vbicq_u8(p3, vbicq_u8(vdupq_n_u8(0x20), is_l3));
+
+        // Combine all triggers into one vector and run horizontal `bits()` once.
+        let any = vorrq_u8(vorrq_u8(single, p2), vorrq_u8(tail, p34));
+        bits(vtstq_u8(any, any))
     }
-    unsafe fn equal(a: *const u8, b: *const u8) -> u32 {
+
+    #[inline(always)]
+    pub(super) unsafe fn equal(a: *const u8, b: *const u8) -> u32 {
         bits(vceqq_u8(vld1q_u8(a), vld1q_u8(b)))
     }
     pub(super) const CHUNKS: super::Chunks = super::Chunks { width: 16, candidates: mask, equal };
@@ -326,10 +446,33 @@ fn macro_flags(s: &[u8], floor: usize, word_hi: usize) -> u16 {
 
 /// Scan one braced body with the literal rules of the file's Rust edition.
 pub fn simd_skip_body(src: &[u8], open_brace: usize, edition: u16) -> Option<SkippedBodyMeta> {
-    scan(src, open_brace, edition, Chunks::native())
+    #[cfg(target_arch = "aarch64")]
+    {
+        scan_with::<16, _>(src, open_brace, edition, |p| unsafe { neon::mask(p) })
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        scan(src, open_brace, edition, Chunks::native())
+    }
 }
 
+#[cfg(any(test, not(target_arch = "aarch64")))]
 fn scan(s: &[u8], open: usize, edition: u16, chunks: Chunks) -> Option<SkippedBodyMeta> {
+    let cand = chunks.candidates;
+    match chunks.width {
+        8 => scan_with::<8, _>(s, open, edition, |p| unsafe { cand(p) }),
+        16 => scan_with::<16, _>(s, open, edition, |p| unsafe { cand(p) }),
+        32 => scan_with::<32, _>(s, open, edition, |p| unsafe { cand(p) }),
+        _ => unreachable!(),
+    }
+}
+
+fn scan_with<const WIDTH: usize, F: FnMut(*const u8) -> u32>(
+    s: &[u8],
+    open: usize,
+    edition: u16,
+    mut candidates: F,
+) -> Option<SkippedBodyMeta> {
     if s.get(open) != Some(&b'{') { return None; }
     let mut i = open + 1;
     let floor = i;
@@ -345,11 +488,14 @@ fn scan(s: &[u8], open: usize, edition: u16, chunks: Chunks) -> Option<SkippedBo
     while i < s.len() {
         if i >= next {
             base = i;
-            let width = chunks.width.min(s.len() - i);
-            bits = if width == chunks.width {
-                unsafe { (chunks.candidates)(s[i..].as_ptr()) }
-            } else { u32::MAX >> (32 - width) };
-            next = i + width;
+            let rem = s.len() - i;
+            if rem >= WIDTH {
+                bits = candidates(s[i..].as_ptr());
+                next = i + WIDTH;
+            } else {
+                bits = u32::MAX >> (32 - rem);
+                next = s.len();
+            }
         }
         let active = bits & (u32::MAX << (i - base));
         let at = if active == 0 { next } else { base + active.trailing_zeros() as usize };
@@ -648,5 +794,129 @@ mod tests {
         let mut edited = src.to_vec();
         edited[40] = b'9';
         assert_eq!(simd_diff_range(src, &edited), diff(src, &edited, swar::CHUNKS), "diff range");
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_mask_and_equal_match_reference_bit_for_bit() {
+        fn ref_mask16(buf: &[u8; 16]) -> u32 {
+            let eq = |target: u8| -> u32 {
+                let mut m = 0u32;
+                for (i, &b) in buf.iter().enumerate() {
+                    if b == target { m |= 1u32 << i; }
+                }
+                m
+            };
+            let mut high = 0u32;
+            for (i, &b) in buf.iter().enumerate() {
+                if b >= 128 { high |= 1u32 << i; }
+            }
+            candidates!(eq, high, 16)
+        }
+        fn ref_equal16(a: &[u8; 16], b: &[u8; 16]) -> u32 {
+            let mut m = 0u32;
+            for i in 0..16 {
+                if a[i] == b[i] { m |= 1u32 << i; }
+            }
+            m
+        }
+
+        // 1. Exhaustive single-byte check across all 256 values and all 16 lanes.
+        for lane in 0..16 {
+            for b in 0u8..=255 {
+                let mut buf = [b' '; 16];
+                buf[lane] = b;
+                let got = unsafe { neon::mask(buf.as_ptr()) };
+                let want = ref_mask16(&buf);
+                assert_eq!(got, want, "single byte 0x{b:02x} at lane {lane}: buf={buf:?}");
+            }
+        }
+
+        // 2. Exhaustive 2-byte pairs across keyword/edge bytes at every lane (including tail boundary).
+        let alphabet: &[u8] = b"abcdefghijklmnopqrstuvwxyz\x00\x5f\x60\x7f\x80\xff{}()[]\"'/!#\r\n ";
+        for lane in 0..15 {
+            for &a in alphabet {
+                for &b in alphabet {
+                    let mut buf = [b' '; 16];
+                    buf[lane] = a;
+                    buf[lane + 1] = b;
+                    let got = unsafe { neon::mask(buf.as_ptr()) };
+                    let want = ref_mask16(&buf);
+                    assert_eq!(got, want, "pair ({a:#x}, {b:#x}) at lane {lane}");
+                }
+            }
+        }
+
+        // 3. Targeted 3-byte and 4-byte keyword prefixes & near-misses at every lane offset.
+        let patterns: &[&[u8]] = &[
+            b"impl", b"impx", b"imcl", b"inpl", b"inc", b"inx", b"ind",
+            b"mod", b"mox", b"mac", b"mad", b"max", b"ext", b"exx", b"exu",
+            b"use", b"usx", b"ust", b"fn", b"en", b"un", b"st", b"tr", b"ty",
+            b"pu", b"co", b"ca", b"r#", b"b\"", b"c\"",
+        ];
+        for &pat in patterns {
+            for lane in 0..16 {
+                let mut buf = [b' '; 16];
+                for (k, &ch) in pat.iter().enumerate() {
+                    if lane + k < 16 { buf[lane + k] = ch; }
+                }
+                let got = unsafe { neon::mask(buf.as_ptr()) };
+                let want = ref_mask16(&buf);
+                assert_eq!(got, want, "pattern {:?} at lane {lane}", std::str::from_utf8(pat));
+            }
+        }
+
+        // 4. Deterministic pseudo-random property test (50k arbitrary + 50k keyword-biased chunks).
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_u64 = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let biased = b"implexncodauftsryp{}()[]\"'/!#\r\n \x80\xff";
+        for iter in 0..100_000usize {
+            let mut buf = [0u8; 16];
+            if iter < 50_000 {
+                let lo = next_u64().to_le_bytes();
+                let hi = next_u64().to_le_bytes();
+                buf[..8].copy_from_slice(&lo);
+                buf[8..].copy_from_slice(&hi);
+            } else {
+                for slot in &mut buf {
+                    *slot = biased[(next_u64() as usize) % biased.len()];
+                }
+            }
+            let got = unsafe { neon::mask(buf.as_ptr()) };
+            let want = ref_mask16(&buf);
+            assert_eq!(got, want, "iter {iter}: buf={buf:?}");
+            // Also verify SWAR consistency on interior lanes (0..5) of both 8-byte halves.
+            let s0 = unsafe { (swar::CHUNKS.candidates)(buf.as_ptr()) };
+            let s1 = unsafe { (swar::CHUNKS.candidates)(buf[8..].as_ptr()) };
+            assert_eq!(got & 0x1f, s0 & 0x1f, "low half interior mismatch iter {iter}");
+            assert_eq!((got >> 8) & 0x1f, s1 & 0x1f, "high half interior mismatch iter {iter}");
+        }
+
+        // 5. Verify neon::equal across all single-lane and pseudo-random differences.
+        let base = *b"0123456789abcdef";
+        assert_eq!(unsafe { neon::equal(base.as_ptr(), base.as_ptr()) }, 0xffff);
+        for lane in 0..16 {
+            let mut other = base;
+            other[lane] ^= 1;
+            assert_eq!(unsafe { neon::equal(base.as_ptr(), other.as_ptr()) }, 0xffff ^ (1u32 << lane));
+        }
+        for _ in 0..4096 {
+            let a = next_u64().to_le_bytes();
+            let b = next_u64().to_le_bytes();
+            let mut va = [0u8; 16];
+            let mut vb = [0u8; 16];
+            va[..8].copy_from_slice(&a);
+            va[8..].copy_from_slice(&b);
+            let mask_diff = next_u64();
+            for i in 0..16 {
+                vb[i] = if (mask_diff >> i) & 1 != 0 { va[i].wrapping_add(1) } else { va[i] };
+            }
+            assert_eq!(unsafe { neon::equal(va.as_ptr(), vb.as_ptr()) }, ref_equal16(&va, &vb));
+        }
     }
 }

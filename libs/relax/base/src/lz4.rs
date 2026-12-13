@@ -24,9 +24,22 @@ fn sequence(out: &mut Vec<u8>, literals: &[u8], match_code: usize) {
     out.extend_from_slice(literals);
 }
 
+#[inline]
+fn initial_cap(src_len: usize, header: usize) -> usize {
+    if src_len == 0 {
+        return header + 1;
+    }
+    let est = if src_len <= 64 {
+        src_len + 2
+    } else {
+        (src_len / 2).max(64)
+    };
+    est.saturating_add(header)
+}
+
 /// Encode a standard independent LZ4 block, including its final literal sequence.
 pub fn compress_block(src: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(initial_cap(src.len(), 0));
     encode(src, &mut out);
     out
 }
@@ -34,20 +47,55 @@ pub fn compress_block(src: &[u8]) -> Vec<u8> {
 /// Higher-ratio LZ4 block encoder (4-way hash chain + 1-step lazy match parsing).
 /// Produces a standard LZ4 block decoded identically by `decompress_block` / `decompress_framed`.
 pub fn compress_block_hc(src: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(initial_cap(src.len(), 0));
     encode_hc(src, &mut out);
     out
 }
+
+const HC_BITS: u32 = 12;
+const HC_BUCKETS: usize = 1 << HC_BITS;
+const HC_WAYS: usize = 4;
 
 fn encode_hc(src: &[u8], out: &mut Vec<u8>) {
     if src.len() < 512 {
         encode(src, out);
         return;
     }
-    const BITS: u32 = 12;
-    const BUCKETS: usize = 1 << BITS;
-    const WAYS: usize = 4;
-    let mut table = vec![[0u32; WAYS]; BUCKETS];
+    thread_local! {
+        static HC_TABLE: std::cell::RefCell<Option<Box<[[u32; HC_WAYS]; HC_BUCKETS]>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let ran = HC_TABLE
+        .try_with(|cell| {
+            let Ok(mut slot) = cell.try_borrow_mut() else {
+                return false;
+            };
+            let table = match slot.as_mut() {
+                Some(t) => {
+                    t.fill([0u32; HC_WAYS]);
+                    t
+                }
+                None => slot.insert(crate::zone_alloc::kept_with(|| {
+                    vec![[0u32; HC_WAYS]; HC_BUCKETS]
+                        .into_boxed_slice()
+                        .try_into()
+                        .unwrap()
+                })),
+            };
+            encode_hc_with(src, out, table);
+            true
+        })
+        .unwrap_or(false);
+    if !ran {
+        let mut table: Box<[[u32; HC_WAYS]; HC_BUCKETS]> =
+            vec![[0u32; HC_WAYS]; HC_BUCKETS].into_boxed_slice().try_into().unwrap();
+        encode_hc_with(src, out, &mut table);
+    }
+}
+
+fn encode_hc_with(src: &[u8], out: &mut Vec<u8>, table: &mut [[u32; HC_WAYS]; HC_BUCKETS]) {
+    const BITS: u32 = HC_BITS;
+    const WAYS: usize = HC_WAYS;
     let limit = src.len() - LAST_LITERALS;
     let max_at = src.len() - MATCH_LIMIT;
 
@@ -118,18 +166,18 @@ fn encode_hc(src: &[u8], out: &mut Vec<u8>) {
     }
 
     // Seed position 0 so matches at offset `pos` can reference byte 0.
-    insert_only(src, &mut table, 0);
+    insert_only(src, table, 0);
     let mut anchor = 0usize;
     let mut at = 1usize;
     while at <= max_at {
-        let (mut ml, mut md) = find_and_insert(src, &mut table, at, limit);
+        let (mut ml, mut md) = find_and_insert(src, table, at, limit);
         if ml == 0 {
             at += 1;
             continue;
         }
         // 1-step lazy evaluation: check if starting 1 byte later yields a strictly better match.
         if ml < 64 && at + 1 <= max_at {
-            let (ml2, md2) = find_and_insert(src, &mut table, at + 1, limit);
+            let (ml2, md2) = find_and_insert(src, table, at + 1, limit);
             if ml2 > ml + 1 {
                 at += 1;
                 ml = ml2;
@@ -151,11 +199,11 @@ fn encode_hc(src: &[u8], out: &mut Vec<u8>) {
             let mut p = (at + 2).min(next);
             let step = (ml / 4).max(1);
             while p < next && p <= max_at {
-                insert_only(src, &mut table, p);
+                insert_only(src, table, p);
                 p += step;
             }
             if next >= 2 && next - 2 <= max_at {
-                insert_only(src, &mut table, next - 2);
+                insert_only(src, table, next - 2);
             }
         }
         at = next;
@@ -430,8 +478,9 @@ pub fn decompress_block(src: &[u8], expected_len: usize) -> Option<Vec<u8>> {
 /// A little-endian u32 output length followed by a block. The all-ones
 /// sentinel extends the length to u64 for buffers of 4 GiB or more.
 pub fn compress_framed(src: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
     let n = src.len();
+    let header = if n >= u32::MAX as usize { 12 } else { 4 };
+    let mut out = Vec::with_capacity(initial_cap(n, header));
     out.extend_from_slice(&(n.min(u32::MAX as usize) as u32).to_le_bytes());
     if n >= u32::MAX as usize {
         out.extend_from_slice(&(n as u64).to_le_bytes());
@@ -442,8 +491,9 @@ pub fn compress_framed(src: &[u8]) -> Vec<u8> {
 
 /// Higher-ratio framed LZ4 (identical frame/block format to `compress_framed`).
 pub fn compress_framed_hc(src: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
     let n = src.len();
+    let header = if n >= u32::MAX as usize { 12 } else { 4 };
+    let mut out = Vec::with_capacity(initial_cap(n, header));
     out.extend_from_slice(&(n.min(u32::MAX as usize) as u32).to_le_bytes());
     if n >= u32::MAX as usize {
         out.extend_from_slice(&(n as u64).to_le_bytes());

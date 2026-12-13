@@ -342,7 +342,10 @@ struct SlotGuard;
 #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 impl Drop for SlotGuard {
     fn drop(&mut self) {
-        unsafe { pthread_setspecific(DOMAIN_KEY.load(Ordering::Relaxed), std::ptr::null()) };
+        let key = DOMAIN_KEY.load(Ordering::Relaxed);
+        if key != 0 {
+            unsafe { pthread_setspecific(key, std::ptr::null()) };
+        }
     }
 }
 #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
@@ -365,7 +368,7 @@ fn tsd_slot(key: usize) -> usize {
 pub fn bind_program_tls() {
     if arenas_closed() { return; } // the closed allocator never uses the fast TLS slot
     #[cfg(all(target_os = "linux", target_arch = "x86_64", not(relax)))]
-    DOMAIN_OFFSET.store((domain_tls() as *const DomainTls as usize).wrapping_sub(thread_pointer()), Ordering::Relaxed);
+    DOMAIN_OFFSET.store((domain_tls() as *const DomainTls as usize).wrapping_sub(thread_pointer()), Ordering::Release);
     #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
     {
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -384,32 +387,44 @@ pub fn bind_program_tls() {
         });
     }
 }
-/// `domain_tls` for the program allocator's fast paths (after `bind_program_tls`); None (macOS
-/// arm64): the slot is not filled, the caller tail-calls its cold path (`program_tls_fill`).
+/// `domain_tls` for the program allocator's fast paths (after `bind_program_tls`); None when
+/// unbound or (macOS arm64) the slot is not filled yet, in which case the caller takes its cold
+/// path (`program_tls_fill`).
 #[inline(always)]
 fn program_tls() -> Option<&'static DomainTls> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64", not(relax)))]
     unsafe {
-        Some(&*(thread_pointer().wrapping_add(DOMAIN_OFFSET.load(Ordering::Relaxed)) as *const DomainTls))
+        let off = DOMAIN_OFFSET.load(Ordering::Acquire);
+        if off == 0 { None } else { Some(&*(thread_pointer().wrapping_add(off) as *const DomainTls)) }
     }
     #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
     {
-        let p = tsd_slot(DOMAIN_KEY.load(Ordering::Relaxed));
+        let key = DOMAIN_KEY.load(Ordering::Relaxed);
+        if key == 0 { return None; }
+        let p = tsd_slot(key);
         if p == 0 { None } else { Some(unsafe { &*(p as *const DomainTls) }) }
     }
     #[cfg(not(any(all(target_os = "linux", target_arch = "x86_64", not(relax)), all(target_vendor = "apple", target_arch = "aarch64"))))]
     Some(domain_tls())
 }
 /// The thread's `DomainTls`, read the ordinary way; fills the fast paths' TSD slot (macOS arm64)
-/// unless the thread's thread-local destructors have started.
+/// once bound and unless the thread's thread-local destructors have started.
 #[inline(always)]
 fn program_tls_fill() -> &'static DomainTls {
     let t = domain_tls();
     #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
-    if SLOT_GUARD.try_with(|_| ()).is_ok() {
-        unsafe { pthread_setspecific(DOMAIN_KEY.load(Ordering::Relaxed), t as *const DomainTls as *const u8) };
+    {
+        let key = DOMAIN_KEY.load(Ordering::Acquire);
+        if key != 0 && SLOT_GUARD.try_with(|_| ()).is_ok() {
+            unsafe { pthread_setspecific(key, t as *const DomainTls as *const u8) };
+        }
     }
     t
+}
+#[cold]
+#[inline(never)]
+fn program_tls_fill_cold() -> &'static DomainTls {
+    program_tls_fill()
 }
 
 /// Hands the thread's chunks back when it ends, however it was started (a thread without
@@ -2946,6 +2961,37 @@ impl Arena {
         }
         alloc_in_slow(size, l.align(), self)
     }
+    /// `alloc_in`, zeroed: small blocks come from the thread's current chunk and are zeroed
+    /// inline; misses and large blocks take the general path (`alloc_zeroed`, which skips zeroing
+    /// fresh/decommitted large mappings).
+    #[inline(always)]
+    unsafe fn alloc_zeroed_in(&self, t: &DomainTls, l: Layout) -> *mut u8 {
+        let size = l.size();
+        if COMPILER && size <= SMALL_MAX && l.align() <= 16 {
+            let class = SMALL_CLASS[(size + 15) >> 4] as usize;
+            let index = t.current.as_ptr().cast::<Current>().add(class).read().index;
+            if index != NONE {
+                let h = self.headers.get_unchecked(index);
+                let o = &mut *h.owner.owned.get();
+                let mut p = o.free;
+                if p != 0 {
+                    o.free = *(p as *const usize);
+                } else {
+                    let b = o.bump.load(Ordering::Relaxed);
+                    if b + o.stride > o.limit || h.shared.remote.load(Ordering::Relaxed) != 0 {
+                        return alloc_zeroed_in_slow(size, l.align(), self);
+                    }
+                    o.bump.store(b + o.stride, Ordering::Relaxed);
+                    p = self.base.load(Ordering::Relaxed) + index * CHUNK + b;
+                }
+                o.live.store(o.live.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+                h.owner.account.store(h.owner.account.load(Ordering::Relaxed).wrapping_add(size), Ordering::Relaxed);
+                std::ptr::write_bytes(p as *mut u8, 0, size);
+                return p as *mut u8;
+            }
+        }
+        alloc_zeroed_in_slow(size, l.align(), self)
+    }
     /// `alloc_in`'s free of block `p` at `off` in this arena: a block of the thread's current
     /// chunk of its class goes on the owned list.
     #[inline(always)]
@@ -4544,6 +4590,25 @@ unsafe extern "C" fn alloc_in_slow(size: usize, align: usize, a: &Arena) -> *mut
 }
 #[cold]
 #[inline(never)]
+unsafe extern "C" fn alloc_zeroed_in_slow(size: usize, align: usize, a: &Arena) -> *mut u8 {
+    a.alloc_zeroed(Layout::from_size_align_unchecked(size, align))
+}
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn resize_in_slow(p: *mut u8, old: usize, align: usize, size: usize, a: &Arena) -> *mut u8 {
+    let l = Layout::from_size_align_unchecked(old, align);
+    if a.resize_in_place(p, l, size) {
+        return p;
+    }
+    let q = a.alloc(Layout::from_size_align_unchecked(size, align));
+    if !q.is_null() {
+        std::ptr::copy_nonoverlapping(p, q, old.min(size));
+        a.dealloc(p, l);
+    }
+    q
+}
+#[cold]
+#[inline(never)]
 unsafe extern "C" fn dealloc_in_slow(p: *mut u8, size: usize, align: usize, a: &Arena) {
     a.dealloc_counted(p, Layout::from_size_align_unchecked(size, align), size)
 }
@@ -4658,6 +4723,99 @@ unsafe extern "C" fn domain_alloc_fill(size: usize, align: usize, none: unsafe e
         None => none(size, align),
     }
 }
+/// Zeroed allocation in the domain arena the calling thread is inside; `none` otherwise.
+#[inline(always)]
+pub unsafe fn domain_alloc_zeroed(l: Layout, none: unsafe extern "C" fn(usize, usize) -> *mut u8) -> *mut u8 {
+    let Some(t) = program_tls() else {
+        return domain_alloc_zeroed_fill(l.size(), l.align(), none);
+    };
+    match t.arena.get().as_ref() {
+        Some(a) => a.alloc_zeroed_in(t, l),
+        None => none(l.size(), l.align()),
+    }
+}
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn domain_alloc_zeroed_fill(size: usize, align: usize, none: unsafe extern "C" fn(usize, usize) -> *mut u8) -> *mut u8 {
+    let t = program_tls_fill();
+    match t.arena.get().as_ref() {
+        Some(a) => a.alloc_zeroed_in(t, Layout::from_size_align_unchecked(size, align)),
+        None => none(size, align),
+    }
+}
+/// Resizes `p` in the domain arena the calling thread is inside; a block not of the current
+/// domain arena goes to `other` (in a tail call, as every path but the fast one).
+#[inline(always)]
+pub unsafe fn domain_resize(
+    p: *mut u8,
+    old: Layout,
+    new_size: usize,
+    other: unsafe extern "C" fn(*mut u8, usize, usize, usize) -> *mut u8,
+) -> *mut u8 {
+    let Some(t) = program_tls() else {
+        return domain_resize_fill(p, old.size(), old.align(), new_size, other);
+    };
+    domain_resize_in(t, p, old, new_size, other)
+}
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn domain_resize_fill(
+    p: *mut u8,
+    old: usize,
+    align: usize,
+    new_size: usize,
+    other: unsafe extern "C" fn(*mut u8, usize, usize, usize) -> *mut u8,
+) -> *mut u8 {
+    domain_resize_in(program_tls_fill(), p, Layout::from_size_align_unchecked(old, align), new_size, other)
+}
+#[inline(always)]
+unsafe fn domain_resize_in(
+    t: &'static DomainTls,
+    p: *mut u8,
+    old: Layout,
+    new_size: usize,
+    other: unsafe extern "C" fn(*mut u8, usize, usize, usize) -> *mut u8,
+) -> *mut u8 {
+    let Some(a) = t.arena.get().as_ref() else {
+        return other(p, old.size(), old.align(), new_size);
+    };
+    let off = (p as usize).wrapping_sub(a.base.load(Ordering::Relaxed));
+    if off >= RESERVE {
+        return resize_elsewhere(p, old.size(), old.align(), new_size, a, other);
+    }
+    let old_size = old.size();
+    if COMPILER && old_size <= SMALL_MAX && new_size <= SMALL_MAX && old.align() <= 16 {
+        let old_class = SMALL_CLASS[(old_size + 15) >> 4] as usize;
+        let new_class = SMALL_CLASS[(new_size + 15) >> 4] as usize;
+        if old_class == new_class {
+            let index = off / CHUNK;
+            if t.current.as_ptr().cast::<Current>().add(old_class).read().index == index {
+                let h = a.headers.get_unchecked(index);
+                h.owner.account.store(
+                    h.owner.account.load(Ordering::Relaxed).wrapping_sub(old_size).wrapping_add(new_size),
+                    Ordering::Relaxed,
+                );
+                return p;
+            }
+        }
+    }
+    resize_in_slow(p, old_size, old.align(), new_size, a)
+}
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn resize_elsewhere(
+    p: *mut u8,
+    old: usize,
+    align: usize,
+    size: usize,
+    a: &Arena,
+    other: unsafe extern "C" fn(*mut u8, usize, usize, usize) -> *mut u8,
+) -> *mut u8 {
+    match a.other_region_of(p) {
+        Some(r) => resize_in_slow(p, old, align, size, r),
+        None => other(p, old, align, size),
+    }
+}
 /// Frees `p` like `domain_dealloc`; a block that is not of the current domain arena goes to
 /// `other` (in a tail call, as every path but the fast one).
 #[inline(always)]
@@ -4697,7 +4855,10 @@ unsafe extern "C" fn free_elsewhere(p: *mut u8, size: usize, align: usize, a: &A
 /// one (the caller finds its owner).
 #[inline(always)]
 pub unsafe fn domain_dealloc(p: *mut u8, l: Layout, handled: impl FnOnce(&Arena) -> bool) -> bool {
-    let t = domain_tls();
+    let t = match program_tls() {
+        Some(t) => t,
+        None => program_tls_fill_cold(),
+    };
     let Some(a) = t.arena.get().as_ref() else {
         return false;
     };

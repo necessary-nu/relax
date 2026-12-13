@@ -810,29 +810,34 @@ unsafe impl GlobalAlloc for RelaxAlloc {
 impl RelaxAlloc {
     #[inline(always)]
     unsafe fn alloc_routed(&self, l: Layout) -> *mut u8 {
-        if in_slots() {
-            let p = slots::alloc(l);
-            if !p.is_null() {
-                return p;
+        match relax_session::phase::current() {
+            relax_session::phase::COMPILER => {
+                // the job arena takes only compiler-phase blocks: kept state and JIT code's
+                // allocations (kept phase) never land in it, whatever scope the thread is in
+                if burst::active() {
+                    let p = burst::alloc(l);
+                    if !p.is_null() {
+                        job_count(l.size() as isize);
+                        return p;
+                    }
+                }
+                let p = compiler::alloc(l);
+                if !p.is_null() {
+                    return p;
+                }
             }
-        }
-        // the job arena takes only compiler-phase blocks: kept state and JIT code's allocations
-        // (kept phase) never land in it, whatever scope the thread is in
-        if burst::active() && in_compiler() {
-            let p = burst::alloc(l);
-            if !p.is_null() {
-                job_count(l.size() as isize);
-                return p;
+            relax_session::phase::SLOTS => {
+                let p = slots::alloc(l);
+                if !p.is_null() {
+                    return p;
+                }
             }
-        }
-        if in_compiler() {
-            let p = compiler::alloc(l);
-            if !p.is_null() {
-                return p;
+            #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", windows))]
+            relax_session::phase::RUN => {
+                if let Some(p) = domain::run_alloc_in_phase(l, false) { return p; }
             }
+            _ => {}
         }
-        #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", windows))]
-        if let Some(p) = domain::run_alloc(l, false) { return p; }
         #[cfg(target_vendor = "apple")]
         if OWN_ZONE.load(Ordering::Relaxed) {
             return zone::alloc(l.size(), l.align());
@@ -844,30 +849,35 @@ impl RelaxAlloc {
     }
     #[inline(always)]
     unsafe fn alloc_zeroed_routed(&self, l: Layout) -> *mut u8 {
-        if in_slots() {
-            let p = slots::alloc_zeroed(l);
-            if !p.is_null() {
-                return p;
+        match relax_session::phase::current() {
+            relax_session::phase::COMPILER => {
+                // the job arena takes only compiler-phase blocks: kept state and JIT code's
+                // allocations (kept phase) never land in it, whatever scope the thread is in
+                if burst::active() {
+                    let p = burst::alloc(l);
+                    if !p.is_null() {
+                        job_count(l.size() as isize);
+                        std::ptr::write_bytes(p, 0, l.size());
+                        return p;
+                    }
+                }
+                let p = compiler::alloc_zeroed(l);
+                if !p.is_null() {
+                    return p;
+                }
             }
-        }
-        // the job arena takes only compiler-phase blocks: kept state and JIT code's allocations
-        // (kept phase) never land in it, whatever scope the thread is in
-        if burst::active() && in_compiler() {
-            let p = burst::alloc(l);
-            if !p.is_null() {
-                job_count(l.size() as isize);
-                std::ptr::write_bytes(p, 0, l.size());
-                return p;
+            relax_session::phase::SLOTS => {
+                let p = slots::alloc_zeroed(l);
+                if !p.is_null() {
+                    return p;
+                }
             }
-        }
-        if in_compiler() {
-            let p = compiler::alloc_zeroed(l);
-            if !p.is_null() {
-                return p;
+            #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", windows))]
+            relax_session::phase::RUN => {
+                if let Some(p) = domain::run_alloc_in_phase(l, true) { return p; }
             }
+            _ => {}
         }
-        #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", windows))]
-        if let Some(p) = domain::run_alloc(l, true) { return p; }
         #[cfg(target_vendor = "apple")]
         if OWN_ZONE.load(Ordering::Relaxed) {
             return zone::alloc_zeroed(l.size(), l.align());
@@ -889,13 +899,13 @@ impl RelaxAlloc {
             zap(p, l);
             return slots::dealloc(p, l);
         }
-        #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", windows))]
-        if domain::dealloc_layout(p, l) { return; }
         if burst::owns(p) {
             zap(p, l);
             job_count(-(l.size() as isize));
             return burst::dealloc(p, l);
         }
+        #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", windows))]
+        if domain::dealloc_layout(p, l) { return; }
         #[cfg(target_vendor = "apple")]
         if OWN_ZONE.load(Ordering::Relaxed) {
             return zone::dealloc(p);
@@ -926,17 +936,21 @@ impl RelaxAlloc {
             }
             return n;
         }
-        #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", windows))]
-        if let Some(q) = domain::realloc_layout(p, l, size) { return q; }
-        let in_burst = burst::owns(p);
-        // A job-arena block moves to wherever the scope and phase send it now. A block of another
-        // heap never moves into the job arena: a container that outlives the job and grows in it
-        // stays where it lives. On failure the old block stays valid.
-        if in_burst {
+        // A job-arena block stays in place only while the thread is still in an active burst
+        // compiler phase; otherwise it moves to wherever the scope and phase send it now. A block
+        // of another heap never moves into the job arena: a container that outlives the job and
+        // grows in it stays where it lives. On failure the old block stays valid.
+        if burst::owns(p) {
+            if burst::active() && in_compiler() && burst::resize_in_place(p, l, size) {
+                job_count(size.wrapping_sub(l.size()) as isize);
+                return p;
+            }
             let n = self.alloc(Layout::from_size_align_unchecked(size, l.align()));
             if !n.is_null() {
                 std::ptr::copy_nonoverlapping(p, n, l.size().min(size));
-                self.dealloc(p, l);
+                zap(p, l);
+                job_count(-(l.size() as isize));
+                burst::dealloc(p, l);
             }
             return n;
         }
@@ -953,6 +967,8 @@ impl RelaxAlloc {
             }
             return n;
         }
+        #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", windows))]
+        if let Some(q) = domain::realloc_layout(p, l, size) { return q; }
         #[cfg(target_vendor = "apple")]
         if OWN_ZONE.load(Ordering::Relaxed) {
             return zone::realloc(p, l.size(), l.align(), size);
