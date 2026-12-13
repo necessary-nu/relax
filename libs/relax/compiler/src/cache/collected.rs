@@ -719,23 +719,34 @@ impl FrontImages {
         }).collect();
         ledgers.resize_with(stores.len(), || None);
         let mut held = Vec::new();
+        let mut prefix_resolved = validated;
         if !validated {
             held = selections.clone();
             for (record, &changed) in selections.iter_mut().zip(&moved) {
                 if changed { *record = Err("changed since the collected image"); }
             }
-            if plan.is_none() {
+            if let Some(ready) = plan.as_deref().and_then(|p| p.ready()) {
+                why = "demand selection";
+                let selection = |ci: usize| Some((ready.selection_identity(ci), ready.deferred(ci)));
+                prefix = Self::collected_prefix(rpre, &selections, &selection, crate::preload::trace())?.0;
+                clean = Self::clean_prefix_of(rpre, &held, &selection);
+                prefix_resolved = true;
+            } else if plan.is_none() {
                 why = "the graph's crate records";
                 clean = Self::clean_prefix_of(rpre, &held, &|_| Some((0, Vec::new())));
                 prefix = Self::collected_prefix(rpre, &selections, &|_| Some((0, Vec::new())), crate::preload::trace())?.0;
+                prefix_resolved = true;
             }
         }
         phase("crate stores");
         why = "Program";
+        // When the retained crate prefix is already final (no pending demand plan can move it),
+        // skip materializing suffix-crate `ParsedFile`s that `retain_collected_prefix` will drop.
+        let retain_prefix = (prefix_resolved && prefix < pre.len()).then_some(prefix);
         // (the run stores the files' references name: each opened once per thread that restores)
         let files = FileRestore { stores: &stores, indexes: indexes.as_ref(), sink: self.sink(), dir: &self.dir, timed: crate::preload::trace() };
         let mut restored_files = RestoredFiles::default();
-        let prog = Program::restore_collected_batch(session, program, rpre, |crates, metas| {
+        let prog = Program::restore_collected_batch_prefix(session, program, rpre, retain_prefix, |crates, metas| {
             restored_files = files.all(crates, metas, PARALLEL_FILES);
             restored_files.files.take()
         });
@@ -762,31 +773,35 @@ impl FrontImages {
             return None;
         }
         why = "type context (Tcx)";
-        let mut tcx = Tcx::restore_collected(types, prog.files.len(), prog.crates.len(), prog.ptr_bytes)?;
+        // Use the full recorded file count (`file_paths.len()`) so `Tcx` query registration matches
+        // a full restore even when suffix `ParsedFile`s were skipped for immediate prefix retention.
+        let mut tcx = Tcx::restore_collected(types, prog.file_paths.len(), prog.crates.len(), prog.ptr_bytes)?;
         phase("Tcx");
-        if let Some(plan) = plan.as_deref() {
-            why = "demand selection";
-            phase("prefix records");
-            // the plan's selection where it is complete, else its early prefix (crates selected
-            // in full: identity 0, nothing deferred; preload resolve_images reads it the same way)
-            prefix = loop {
-                let (ready, seen) = (plan.ready(), plan.early_prefix());
-                let selection = |ci: usize| match ready {
-                    Some(r) => Some((r.selection_identity(ci), r.deferred(ci))),
-                    None => (ci < seen).then(Vec::new).map(|d| (0, d)),
+        if !prefix_resolved {
+            if let Some(plan) = plan.as_deref() {
+                why = "demand selection";
+                phase("prefix records");
+                // the plan's selection where it is complete, else its early prefix (crates selected
+                // in full: identity 0, nothing deferred; preload resolve_images reads it the same way)
+                prefix = loop {
+                    let (ready, seen) = (plan.ready(), plan.early_prefix());
+                    let selection = |ci: usize| match ready {
+                        Some(r) => Some((r.selection_identity(ci), r.deferred(ci))),
+                        None => (ci < seen).then(Vec::new).map(|d| (0, d)),
+                    };
+                    let (p, unknown) = Self::collected_prefix(rpre, &selections, &selection, crate::preload::trace())?;
+                    // (every held record's selection is known up to the same crate: the count below
+                    // would stop there too, short of what the complete plan gives)
+                    let clean_unknown = !unknown && ready.is_none()
+                        && Self::collected_prefix(rpre, &held, &selection, false).is_some_and(|(cp, u)| u && cp == p);
+                    if (!unknown && !clean_unknown) || ready.is_some() {
+                        clean = Self::clean_prefix_of(rpre, &held, &selection);
+                        break p;
+                    }
+                    plan.wait_progress(seen);
                 };
-                let (p, unknown) = Self::collected_prefix(rpre, &selections, &selection, crate::preload::trace())?;
-                // (every held record's selection is known up to the same crate: the count below
-                // would stop there too, short of what the complete plan gives)
-                let clean_unknown = !unknown && ready.is_none()
-                    && Self::collected_prefix(rpre, &held, &selection, false).is_some_and(|(cp, u)| u && cp == p);
-                if (!unknown && !clean_unknown) || ready.is_some() {
-                    clean = Self::clean_prefix_of(rpre, &held, &selection);
-                    break p;
-                }
-                plan.wait_progress(seen);
-            };
-            phase("prefix chosen");
+                phase("prefix chosen");
+            }
         }
         let image_clean = if validated {
             vec![true; pre.len()]
@@ -1998,5 +2013,111 @@ mod tests {
         std::mem::swap(&mut unit.prog, &mut pooled);
         std::mem::forget(unit);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn partial_collected_restore_skips_suffix_files_with_identical_state() {
+        isolated_test!(partial_collected_restore_skips_suffix_files_with_identical_state);
+        let mut session = crate::Session::default();
+        session.options.source_eager = true;
+        let sess = &Arc::new(session);
+        let dir = std::env::temp_dir().join(format!("relax-collected-prefix-skip-{}-{}", std::process::id(), crate::clock::wall_ns()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = crate::cfg::CfgSet::host(sess, &[]);
+        const MODS: usize = 12;
+        let names = ["pad0", "pad1", "pad2", "dep_crate", "leaf_crate"];
+        let mut pre = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            let package = dir.join(name);
+            std::fs::create_dir(&package).unwrap();
+            let root = package.join("lib.rs").to_string_lossy().into_owned();
+            let deps: Vec<usize> = if *name == "leaf_crate" { vec![3] } else { vec![] };
+            if *name == "dep_crate" || *name == "leaf_crate" {
+                for j in 0..MODS {
+                    let body = if deps.is_empty() { format!("{j}") } else { format!("dep_crate::m{j}::f{j}() + 1") };
+                    std::fs::write(package.join(format!("m{j}.rs")), format!("pub fn f{j}() -> u32 {{ {body} }}\n")).unwrap();
+                }
+                let header = if *name == "dep_crate" { "#![recursion_limit = \"256\"]\n" } else { "" };
+                std::fs::write(&root, format!("{header}{}", (0..MODS).map(|j| format!("pub mod m{j};\n")).collect::<String>())).unwrap();
+            } else {
+                std::fs::write(&root, format!("pub fn f{i}() -> u32 {{ {i} }}")).unwrap();
+            }
+            pre.push(crate::preload::PreCrate { is_bin: false, harness: false, name: name.to_string(), root, edition: 2021, cfg: cfg.clone(),
+                deps: deps.iter().map(|&d| (names[d].to_string(), names[d].to_string())).collect(), proc_macro: false,
+                image_deps: deps.clone(), image_dep_names: deps.iter().map(|&d| (names[d].to_string(), names[d].to_string())).collect() });
+        }
+        let store = dir.join("cache");
+        pack::ensure_private_dir(&store).unwrap();
+        let images = FrontImages { dir: store.clone(), ..Default::default() };
+        let load = || {
+            let mut prog = Program::new(sess);
+            prog.record_front = true;
+            prog.front_sink = Some(FrontSink::for_dir(&store));
+            prog.preload_images(pre.clone(), Some(&images));
+            for c in &pre {
+                let deps = c.image_deps.iter().map(|&d| (prog.syms.intern(names[d]), d as u32)).collect();
+                prog.load_crate(&c.name, &c.root, c.edition, c.cfg.clone(), deps).unwrap();
+            }
+            prog.resolve_imports();
+            assert!(prog.errors.is_empty(), "{:?}", prog.errors);
+            prog
+        };
+        ColdFront::default().finish_in(&mut load(), store.clone());
+        let prog = load();
+        let mut tcx = Tcx::new();
+        tcx.collect(&prog);
+        let unit = Unit::new(prog, tcx, 0);
+        let mut cache = Cache::open_in(&unit, Mode::On, dir.join("collected")).unwrap();
+        cache.dir = store.clone();
+        cache.crate_path = unit.prog.crates.iter().enumerate().map(|(i, c)|
+            store.join(front_store_name(&sess.options, unit.prog.syms.str(c.name), cache.fps[i]))).collect();
+        cache.record_collected(&unit.prog, &unit.tcx).expect("record collected graph");
+
+        let (whole, _, proof) = images.restore_collected(sess, &pre).expect("whole restore");
+        let proof = proof.expect("whole proof");
+        let identity = whole.front_graph.as_ref().unwrap().identity;
+        let st = Arc::new(Store::open(&path(&store, identity)).expect("collected store"));
+        pin_front(&st);
+        let (_, bytes) = st.get_mapped(key(identity)).expect("collected entry");
+        let bytes: &'static [u8] = unsafe { std::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) };
+        let program_bytes = crate::image::Reader::new(bytes).unwrap().bytes(1, 1).unwrap();
+
+        // Reference: full restore + retain_collected_prefix(4).
+        let files_full = FileRestore { stores: &proof.stores, indexes: proof.indexes.as_ref(), sink: None, dir: &store, timed: false };
+        let mut reference = Program::restore_collected_batch(sess, program_bytes, &pre, |crates, metas| {
+            files_full.all(crates, metas, PARALLEL_FILES).files.take()
+        }).expect("full restore");
+        let ref_first = reference.retain_collected_prefix(4).expect("retain prefix 4");
+        let expected_prefix_files = reference.files.len();
+        assert!(expected_prefix_files < whole.files.len(), "suffix crate must have files to skip");
+
+        // Direct prefix restore with suffix crate's store intentionally swapped out: succeeds without touching suffix files.
+        let mut bad_suffix_stores = proof.stores.clone();
+        bad_suffix_stores[4] = proof.stores[0].clone();
+        let files_prefix = FileRestore { stores: &bad_suffix_stores, indexes: None, sink: None, dir: &store, timed: false };
+        let mut materialized = 0usize;
+        let mut skipped = Program::restore_collected_batch_prefix(sess, program_bytes, &pre, Some(4), |crates, metas| {
+            materialized = metas.len();
+            assert!(metas.iter().all(|(k, _)| (*k as usize) < 4), "no suffix crate file may be materialized");
+            files_prefix.all(crates, metas, PARALLEL_FILES).files.take()
+        }).expect("prefix restore with unreadable suffix store");
+        assert_eq!(materialized, expected_prefix_files);
+        assert_eq!(skipped.retain_collected_prefix(4), Some(ref_first));
+        reference.verify_collected(&skipped);
+        assert_eq!(skipped.crates[3].recursion_limit, 256);
+
+        // End-to-end partial restore after editing `leaf_crate`: retains 4 crates with identical state.
+        std::fs::write(dir.join("leaf_crate").join("m0.rs"), "pub fn f0() -> u32 { dep_crate::m0::f0() + 99 }\n").unwrap();
+        let fresh_images = FrontImages { dir: store.clone(), ..Default::default() };
+        let (partial, partial_tcx, partial_proof) = fresh_images.restore_collected(sess, &pre).expect("partial restore after leaf edit");
+        assert_eq!(partial.crates.len(), 4);
+        assert_eq!(partial.files.len(), expected_prefix_files);
+        assert_eq!(partial.crates[3].recursion_limit, 256);
+        assert_eq!(partial_proof.as_ref().and_then(|p| p.kept), Some((4, ref_first)));
+        assert_eq!(partial_tcx.tys.len(), unit.tcx.tys.len(), "type arena preserved across partial restore");
+        reference.verify_collected(&partial);
+
+        std::mem::forget(unit);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

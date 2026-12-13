@@ -272,6 +272,7 @@ impl Program {
     pub fn retain_collected_prefix(&mut self, crates: usize) -> Option<usize> {
         let s = *self.collected_starts.get(crates)?;
         let no = |why: &str| { if crate::preload::trace() { eprintln!("relax collected: prefix of {crates} crates not retained: {why}"); } };
+        if s.files > self.files.len() { no("missing retained files"); return None; }
         if s.mods > self.mods.len() || self.mods.iter().skip(s.mods).any(|m| (m.krate as usize) < crates) { no("a module of a retained crate after the suffix start"); return None; }
         if self.file_crate.get(s.files..)?.iter().any(|k| (*k as usize) < crates) {
             if crate::preload::trace() {
@@ -560,6 +561,20 @@ impl Program {
         session: &Arc<crate::Session>, bytes: &'static [u8], pre: &[crate::preload::PreCrate],
         files: impl FnOnce(&[CrateInfo], Vec<(u32, FileMeta)>) -> Option<Vec<Arc<ParsedFile>>>,
     ) -> Option<Self> {
+        Self::restore_collected_batch_prefix(session, bytes, pre, None, files)
+    }
+
+    /// Like [`Self::restore_collected_batch`], but when `retain_prefix` is `Some(prefix)` for a
+    /// known strict prefix `prefix < crates.len()`, skips materializing `ParsedFile`s belonging
+    /// to suffix crates beyond `collected_starts[prefix].files` when all prefix retention
+    /// invariants (valid file/module boundaries, no late retained files/modules, all retained crate
+    /// roots within the retained file prefix) hold. Callers passing `Some(prefix)` must invoke
+    /// [`Self::retain_collected_prefix`] with `prefix` before exposing the returned `Program`.
+    pub fn restore_collected_batch_prefix(
+        session: &Arc<crate::Session>, bytes: &'static [u8], pre: &[crate::preload::PreCrate],
+        retain_prefix: Option<usize>,
+        files: impl FnOnce(&[CrateInfo], Vec<(u32, FileMeta)>) -> Option<Vec<Arc<ParsedFile>>>,
+    ) -> Option<Self> {
         let started = std::time::Instant::now();
         let phase = |name: &str| if crate::preload::trace() {
             eprintln!("relax collected: Program {} at {:.1} ms", name, started.elapsed().as_secs_f64() * 1e3);
@@ -616,25 +631,52 @@ impl Program {
         phase("bindings");
         let n = usize::get(&mut r)?;
         if n != p.file_paths.len() || n != p.file_crate.len() || n != p.file_blocks.len() { return None; }
-        let mut metas = Vec::with_capacity(n);
-        let mut seeds: Vec<(u128, u128)> = Vec::with_capacity(n);
+        // Only skip materializing suffix files when the retained prefix boundary is valid and
+        // guaranteed to drop `s.files..n` in `retain_collected_prefix`; otherwise fall back to
+        // materializing all `n` files so `retain_collected_prefix` runs its checks unchanged.
+        let keep_files = match retain_prefix {
+            Some(prefix) if prefix < p.crates.len() => {
+                p.collected_starts.get(prefix).copied().and_then(|s| {
+                    let prefix_ok = s.files <= n
+                        && s.mods <= p.mods.len()
+                        && !p.mods.iter().skip(s.mods).any(|m| (m.krate as usize) < prefix)
+                        && !p.file_crate[s.files..].iter().any(|&k| (k as usize) < prefix)
+                        && p.crates[..prefix].iter().all(|c| {
+                            p.mods.get(c.root_mod as usize).is_some_and(|m| (m.file as usize) < s.files)
+                        });
+                    prefix_ok.then_some(s.files)
+                }).unwrap_or(n)
+            }
+            _ => n,
+        };
+        let mut metas = Vec::with_capacity(keep_files);
+        let mut seeds: Vec<(u128, u128)> = Vec::with_capacity(keep_files);
         for i in 0..n {
-            let meta = FileMeta {
-                path: p.file_paths[i].clone(), module: String::new(), hash: Codec::get(&mut r)?, numbering: Codec::get(&mut r)?,
-                edition: Codec::get(&mut r)?, src_len: Codec::get(&mut r)?, token_input: Codec::get(&mut r)?,
-                lazy: { let n = usize::get(&mut r)?; crate::parser::FileLazy::mapped(r.take(n)?) }, shared: false,
-                used: crate::macros::MacroUse::from_image(Default::default(), Default::default()),
-                prep: FilePrep { idents: Vec::new(), blocks: Default::default(), lines: 0 },
-                replay: Default::default(),
-            };
+            let hash: u128 = Codec::get(&mut r)?;
+            let numbering: u128 = Codec::get(&mut r)?;
+            let edition: u16 = Codec::get(&mut r)?;
+            let src_len: u32 = Codec::get(&mut r)?;
+            let token_input: bool = Codec::get(&mut r)?;
+            let lazy_len = usize::get(&mut r)?;
+            let lazy_bytes = r.take(lazy_len)?;
             let k = p.file_crate[i];
             if k as usize >= p.crates.len() { return None; }
-            seeds.push((meta.hash, meta.numbering));
-            metas.push((k, meta));
+            if i < keep_files {
+                let meta = FileMeta {
+                    path: p.file_paths[i].clone(), module: String::new(), hash, numbering,
+                    edition, src_len, token_input,
+                    lazy: crate::parser::FileLazy::mapped(lazy_bytes), shared: false,
+                    used: crate::macros::MacroUse::from_image(Default::default(), Default::default()),
+                    prep: FilePrep { idents: Vec::new(), blocks: Default::default(), lines: 0 },
+                    replay: Default::default(),
+                };
+                seeds.push((hash, numbering));
+                metas.push((k, meta));
+            }
         }
         phase("file metadata");
         p.files = files(&p.crates, metas)?;
-        if p.files.len() != n { return None; }
+        if p.files.len() != keep_files { return None; }
         // each file's source hash as the recording run wrote it (`source_hash` of this text and
         // path), and its numbering: the cache's file identities take them instead of hashing
         // every file again
@@ -645,7 +687,11 @@ impl Program {
         p.recount_lazy_files();
         phase("files");
         for krate in &mut p.crates {
-            krate.recursion_limit = recursion_limit(&p.files[p.mods[krate.root_mod as usize].file as usize]);
+            let root_file = p.mods.get(krate.root_mod as usize)?.file as usize;
+            if root_file >= n { return None; }
+            if root_file < keep_files {
+                krate.recursion_limit = recursion_limit(&p.files[root_file]);
+            }
         }
         if !r.bytes.is_empty() { return None; }
         p.front_restored = vec![true; p.crates.len()];
@@ -891,5 +937,79 @@ mod collected_key_tests {
         assert_eq!(back.import_vis_get(&(10, false)), Some(7));
         m.set_import_pub((10, false), IMPORT_PUB, None);
         assert_eq!(roundtrip(&m, 255).import_vis_get(&(10, false)), None);
+    }
+
+    #[test]
+    fn restore_collected_batch_prefix_skips_suffix_files_identically() {
+        let mut session = crate::Session::default();
+        session.options.source_eager = true;
+        let sess = Arc::new(session);
+        let dir = std::env::temp_dir().join(format!("relax-front-prefix-skip-{}-{}", std::process::id(), crate::clock::wall_ns()));
+        let dep_dir = dir.join("dep");
+        let leaf_dir = dir.join("leaf");
+        std::fs::create_dir_all(&dep_dir).unwrap();
+        std::fs::create_dir_all(&leaf_dir).unwrap();
+        let dep_root = dep_dir.join("lib.rs").to_string_lossy().into_owned();
+        let leaf_root = leaf_dir.join("lib.rs").to_string_lossy().into_owned();
+        std::fs::write(&dep_root, "#![recursion_limit = \"256\"]\npub mod sub;\npub fn base() -> u32 { sub::v() }\n").unwrap();
+        std::fs::write(dep_dir.join("sub.rs"), "pub fn v() -> u32 { 7 }\n").unwrap();
+        std::fs::write(&leaf_root, "pub mod extra;\npub fn top() -> u32 { dep::base() + extra::w() }\n").unwrap();
+        std::fs::write(leaf_dir.join("extra.rs"), "pub fn w() -> u32 { 3 }\n").unwrap();
+
+        let cfg = CfgSet::host(&sess, &[]);
+        let pre = vec![
+            crate::preload::PreCrate { is_bin: false, harness: false, name: "dep".into(), root: dep_root.clone(), edition: 2021, cfg: cfg.clone(), deps: vec![], proc_macro: false, image_deps: vec![], image_dep_names: vec![] },
+            crate::preload::PreCrate { is_bin: false, harness: false, name: "leaf".into(), root: leaf_root.clone(), edition: 2021, cfg: cfg.clone(), deps: vec![("dep".into(), "dep".into())], proc_macro: false, image_deps: vec![0], image_dep_names: vec![("dep".into(), "dep".into())] },
+        ];
+        let mut orig = Program::new(&sess);
+        orig.load_crate("dep", &dep_root, 2021, cfg.clone(), vec![]).unwrap();
+        let dep_sym = orig.syms.intern("dep");
+        orig.load_crate("leaf", &leaf_root, 2021, cfg.clone(), vec![(dep_sym, 0)]).unwrap();
+        orig.resolve_imports();
+        assert!(orig.errors.is_empty(), "{:?}", orig.errors);
+        assert_eq!(orig.files.len(), 4);
+        assert_eq!(orig.crates[0].recursion_limit, 256);
+
+        let image: &'static [u8] = Box::leak(orig.collected_image().expect("collected_image").into_boxed_slice());
+        let orig_files = orig.files.clone();
+        let clone_parsed = |metas: Vec<(u32, FileMeta)>| -> Option<Vec<Arc<ParsedFile>>> {
+            Some(metas.into_iter().enumerate().map(|(i, _)| orig_files[i].clone()).collect())
+        };
+
+        // Reference path: restore all 4 files, then retain prefix 1.
+        let mut reference_calls = 0usize;
+        let mut reference = Program::restore_collected_batch(&sess, image, &pre, |_, metas| {
+            reference_calls = metas.len();
+            clone_parsed(metas)
+        }).expect("full restore");
+        assert_eq!(reference_calls, 4);
+        let ref_first = reference.retain_collected_prefix(1).expect("retain prefix 1");
+
+        // Optimized path: pass retain_prefix = Some(1) so suffix crate files are never materialized.
+        let mut prefix_metas: Vec<(u32, String)> = Vec::new();
+        let mut skipped = Program::restore_collected_batch_prefix(&sess, image, &pre, Some(1), |_, metas| {
+            prefix_metas = metas.iter().map(|(k, m)| (*k, m.path.clone())).collect();
+            clone_parsed(metas)
+        }).expect("prefix restore");
+        assert_eq!(prefix_metas.len(), 2, "only retained crate's files should be materialized");
+        assert!(prefix_metas.iter().all(|(k, _)| *k == 0), "no suffix crate file should be materialized: {prefix_metas:?}");
+        assert_eq!(skipped.files.len(), 2);
+        assert_eq!(skipped.file_paths.len(), 4, "full file count stays available for Tcx::restore_collected before retain_collected_prefix");
+        let skip_first = skipped.retain_collected_prefix(1).expect("retain prefix 1");
+        assert_eq!(skip_first, ref_first);
+        assert_eq!(skipped.crates[0].recursion_limit, 256);
+        assert_eq!(skipped.files.len(), reference.files.len());
+        reference.verify_collected(&skipped);
+
+        // Non-strict prefix (retain_prefix == crates.len()) falls back to full restore.
+        let mut full_calls = 0usize;
+        let full = Program::restore_collected_batch_prefix(&sess, image, &pre, Some(pre.len()), |_, metas| {
+            full_calls = metas.len();
+            clone_parsed(metas)
+        }).expect("non-strict prefix restore");
+        assert_eq!(full_calls, 4);
+        assert_eq!(full.files.len(), 4);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
