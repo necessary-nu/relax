@@ -89,14 +89,15 @@ pub struct MacroDef {
 
 #[derive(Clone)]
 pub(crate) struct RuleInput {
-    tokens: Vec<MTok>,
+    tokens: Option<Vec<MTok>>,
     local_inner: bool,
+    compiled: Box<[CompiledArm]>,
 }
 
 impl MacroDef {
     /// The tokens of the definition's body (`(matcher) => {transcriber};*`) when the macro was
     /// parsed from source in this process.
-    pub fn input_tokens(&self) -> Option<&[MTok]> { self.input.as_ref().map(|i| &i.tokens[..]) }
+    pub fn input_tokens(&self) -> Option<&[MTok]> { self.input.as_ref().and_then(|i| i.tokens.as_deref()) }
 }
 
 pub type MacroRef = std::sync::Arc<MacroDef>;
@@ -116,7 +117,6 @@ pub(crate) fn extern_target(externs: &HashMap<String, String>, name: &str) -> Op
 /// `$crate::name!` (rustc), so a body's `inner!(..)` names the defining crate's macro wherever
 /// it expands (downcast-rs: `impl_downcast!` calls itself; Relax left those calls unexpanded).
 pub fn local_inner_macros(d: &mut MacroDef) {
-    if let Some(input) = &mut d.input { std::sync::Arc::make_mut(input).local_inner = true; }
     fn walk(v: &mut Vec<TNode>) {
         let mut i = 0;
         while i < v.len() {
@@ -141,6 +141,11 @@ pub fn local_inner_macros(d: &mut MacroDef) {
     }
     for (_, body) in d.arms.iter_mut() {
         walk(body);
+    }
+    if let Some(input) = &mut d.input {
+        let input = std::sync::Arc::make_mut(input);
+        input.local_inner = true;
+        input.compiled = compile_arms(&d.arms);
     }
 }
 
@@ -503,14 +508,16 @@ impl Clone for TypeSnapshot {
 
 #[derive(Default)]
 struct ExpansionSnapshot {
-    crates: std::sync::RwLock<HashMap<String, std::sync::Arc<ExpansionIndex>>>,
-    aliases: std::sync::RwLock<HashMap<String, bool>>,
+    crates: std::sync::RwLock<std::sync::Arc<HashMap<String, std::sync::Arc<ExpansionIndex>>>>,
+    aliases: std::sync::RwLock<std::sync::Arc<HashMap<String, bool>>>,
 }
 
 impl Clone for ExpansionSnapshot {
     fn clone(&self) -> Self {
-        Self { crates: std::sync::RwLock::new(self.crates.read().unwrap().clone()),
-            aliases: std::sync::RwLock::new(self.aliases.read().unwrap().clone()) }
+        Self {
+            crates: std::sync::RwLock::new(self.crates.read().unwrap().clone()),
+            aliases: std::sync::RwLock::new(self.aliases.read().unwrap().clone()),
+        }
     }
 }
 
@@ -653,7 +660,7 @@ enum LookupInput {
     Alias(Name),
 }
 enum InputValue {
-    Definitions(Vec<MacroRef>),
+    Definitions(CowVec<MacroRef>),
     Prelude(Vec<String>),
     Import(Option<Vec<ExpUse>>),
     Present(bool),
@@ -698,8 +705,11 @@ impl LookupInputs {
         let names = &*table.names;
         std::sync::Arc::ptr_eq(&self.graph, &table.lookup_graph) && self.reads.iter().all(|(key, value)| match (*key, value) {
             (LookupInput::Definitions(name), InputValue::Definitions(was)) => {
-                let now = table.defs.get(names.str(name)).map_or(&[][..], |v| &v[..]);
-                now.len() == was.len() && now.iter().zip(was).all(|(a, b)| std::sync::Arc::ptr_eq(a, b))
+                match table.defs.get(names.str(name)) {
+                    Some(now) => std::sync::Arc::ptr_eq(&now.0, &was.0)
+                        || (now.len() == was.len() && now.iter().zip(was.iter()).all(|(a, b)| std::sync::Arc::ptr_eq(a, b))),
+                    None => was.is_empty(),
+                }
             }
             (LookupInput::Prelude(krate), InputValue::Prelude(was)) => table.macro_use.get(names.str(krate)).map_or(&[][..], |v| &v[..]) == was,
             (LookupInput::Import(krate, module, name), InputValue::Import(was)) => table.exp_uses.get(names.str(krate)).and_then(|u| u.get(&(names.str(module).to_string(), names.str(name).to_string()))) == was.as_ref(),
@@ -760,32 +770,405 @@ fn add_import_module(modules: &mut crate::fxhash::HashSet<String>, owner: &str) 
     }
 }
 
+/// Copy-on-write vector backed by `Arc<Vec<T>>`: `Clone` is O(1), and `retain` avoids cloning
+/// when shared and no elements are dropped.
+pub struct CowVec<T>(std::sync::Arc<Vec<T>>);
+
+impl<T> Default for CowVec<T> {
+    fn default() -> Self { Self(std::sync::Arc::new(Vec::new())) }
+}
+
+impl<T> Clone for CowVec<T> {
+    fn clone(&self) -> Self { Self(self.0.clone()) }
+}
+
+impl<T> std::ops::Deref for CowVec<T> {
+    type Target = Vec<T>;
+    #[inline]
+    fn deref(&self) -> &Vec<T> { &self.0 }
+}
+
+impl<T: Clone> std::ops::DerefMut for CowVec<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Vec<T> { std::sync::Arc::make_mut(&mut self.0) }
+}
+
+impl<'a, T> IntoIterator for &'a CowVec<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter { self.0.iter() }
+}
+
+impl<T: Clone> CowVec<T> {
+    pub fn retain(&mut self, mut f: impl FnMut(&T) -> bool) {
+        if let Some(v) = std::sync::Arc::get_mut(&mut self.0) {
+            v.retain(f);
+            return;
+        }
+        let mut first_drop = None;
+        for (i, item) in self.0.iter().enumerate() {
+            if !f(item) {
+                first_drop = Some(i);
+                break;
+            }
+        }
+        if let Some(first) = first_drop {
+            let mut out = Vec::with_capacity(self.0.len() - 1);
+            out.extend_from_slice(&self.0[..first]);
+            for item in &self.0[first + 1..] {
+                if f(item) { out.push(item.clone()); }
+            }
+            self.0 = std::sync::Arc::new(out);
+        }
+    }
+}
+
+impl<T: crate::crate_image::Codec> crate::crate_image::Codec for CowVec<T> {
+    fn put(&self, w: &mut Vec<u8>) { (*self.0).put(w); }
+    fn get(r: &mut crate::crate_image::Decode<'_>) -> Option<Self> {
+        Some(Self(std::sync::Arc::new(Vec::<T>::get(r)?)))
+    }
+}
+
+#[inline]
+fn cow_shard<Q: std::hash::Hash + ?Sized, const N: usize>(k: &Q) -> usize {
+    if N == 1 { return 0; }
+    debug_assert!(N.is_power_of_two());
+    use std::hash::BuildHasher;
+    (crate::fxhash::FxBuild::default().hash_one(k) >> (64 - N.trailing_zeros())) as usize
+}
+
+/// Sharded copy-on-write map: `Clone` bumps one `Arc`, and mutating a key clones only its
+/// shard (1/N of the map) instead of the entire table across crate publications.
+pub struct CowMap<K, V, const N: usize = 1> {
+    shards: Option<std::sync::Arc<[Option<std::sync::Arc<HashMap<K, V>>>; N]>>,
+}
+
+impl<K, V, const N: usize> Default for CowMap<K, V, N> {
+    fn default() -> Self { Self { shards: None } }
+}
+
+impl<K, V, const N: usize> Clone for CowMap<K, V, N> {
+    fn clone(&self) -> Self { Self { shards: self.shards.clone() } }
+}
+
+impl<K, V, const N: usize> CowMap<K, V, N> {
+    #[inline]
+    pub fn get<Q>(&self, k: &Q) -> Option<&V>
+    where
+        K: std::borrow::Borrow<Q> + Eq + std::hash::Hash,
+        Q: ?Sized + Eq + std::hash::Hash,
+    {
+        self.shards.as_ref()?[cow_shard::<Q, N>(k)].as_ref()?.get(k)
+    }
+
+    #[inline]
+    pub fn get_key_value<Q>(&self, k: &Q) -> Option<(&K, &V)>
+    where
+        K: std::borrow::Borrow<Q> + Eq + std::hash::Hash,
+        Q: ?Sized + Eq + std::hash::Hash,
+    {
+        self.shards.as_ref()?[cow_shard::<Q, N>(k)].as_ref()?.get_key_value(k)
+    }
+
+    #[inline]
+    pub fn contains_key<Q>(&self, k: &Q) -> bool
+    where
+        K: std::borrow::Borrow<Q> + Eq + std::hash::Hash,
+        Q: ?Sized + Eq + std::hash::Hash,
+    {
+        self.get(k).is_some()
+    }
+
+    fn shard_mut(&mut self, s: usize) -> &mut HashMap<K, V>
+    where
+        K: Clone + Eq + std::hash::Hash,
+        V: Clone,
+    {
+        let arr = std::sync::Arc::make_mut(
+            self.shards.get_or_insert_with(|| std::sync::Arc::new(std::array::from_fn(|_| None))),
+        );
+        std::sync::Arc::make_mut(arr[s].get_or_insert_with(|| std::sync::Arc::new(HashMap::default())))
+    }
+
+    pub fn get_mut<Q>(&mut self, k: &Q) -> Option<&mut V>
+    where
+        K: Clone + Eq + std::hash::Hash + std::borrow::Borrow<Q>,
+        V: Clone,
+        Q: ?Sized + Eq + std::hash::Hash,
+    {
+        if !self.contains_key(k) { return None; }
+        let s = cow_shard::<Q, N>(k);
+        self.shard_mut(s).get_mut(k)
+    }
+
+    pub fn insert(&mut self, k: K, v: V) -> Option<V>
+    where
+        K: Clone + Eq + std::hash::Hash,
+        V: Clone,
+    {
+        let s = cow_shard::<K, N>(&k);
+        self.shard_mut(s).insert(k, v)
+    }
+
+    pub fn remove<Q>(&mut self, k: &Q) -> Option<V>
+    where
+        K: Clone + Eq + std::hash::Hash + std::borrow::Borrow<Q>,
+        V: Clone,
+        Q: ?Sized + Eq + std::hash::Hash,
+    {
+        if !self.contains_key(k) { return None; }
+        let s = cow_shard::<Q, N>(k);
+        let arr = std::sync::Arc::make_mut(self.shards.as_mut()?);
+        let map = std::sync::Arc::make_mut(arr[s].as_mut()?);
+        let out = map.remove(k);
+        if map.is_empty() { arr[s] = None; }
+        out
+    }
+
+    pub fn entry(&mut self, k: K) -> std::collections::hash_map::Entry<'_, K, V>
+    where
+        K: Clone + Eq + std::hash::Hash,
+        V: Clone,
+    {
+        let s = cow_shard::<K, N>(&k);
+        self.shard_mut(s).entry(k)
+    }
+
+    pub fn retain(&mut self, mut f: impl FnMut(&K, &mut V) -> bool)
+    where
+        K: Clone + Eq + std::hash::Hash,
+        V: Clone,
+    {
+        let Some(shards) = self.shards.as_mut() else { return };
+        let arr = std::sync::Arc::make_mut(shards);
+        for slot in arr.iter_mut() {
+            if let Some(m) = slot {
+                let map = std::sync::Arc::make_mut(m);
+                map.retain(&mut f);
+                if map.is_empty() { *slot = None; }
+            }
+        }
+    }
+
+    pub fn iter(&self) -> CowMapIter<'_, K, V> {
+        CowMapIter {
+            shards: self.shards.as_deref().map_or([].iter(), |a| a.iter()),
+            cur: None,
+        }
+    }
+
+    pub fn keys(&self) -> CowMapKeys<'_, K, V> {
+        CowMapKeys(self.iter())
+    }
+
+    pub fn values(&self) -> CowMapValues<'_, K, V> {
+        CowMapValues(self.iter())
+    }
+
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut V>
+    where
+        K: Clone + Eq + std::hash::Hash,
+        V: Clone,
+    {
+        let shards = self.shards.as_mut().map(std::sync::Arc::make_mut);
+        shards.into_iter().flat_map(|arr| {
+            arr.iter_mut().filter_map(|slot| slot.as_mut().map(|m| std::sync::Arc::make_mut(m).values_mut()))
+        }).flatten()
+    }
+}
+
+pub struct CowMapIter<'a, K, V> {
+    shards: std::slice::Iter<'a, Option<std::sync::Arc<HashMap<K, V>>>>,
+    cur: Option<std::collections::hash_map::Iter<'a, K, V>>,
+}
+
+impl<'a, K, V> Iterator for CowMapIter<'a, K, V> {
+    type Item = (&'a K, &'a V);
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(it) = self.cur.as_mut() {
+                if let Some(pair) = it.next() { return Some(pair); }
+            }
+            loop {
+                match self.shards.next()? {
+                    Some(m) => { self.cur = Some(m.iter()); break; }
+                    None => continue,
+                }
+            }
+        }
+    }
+}
+
+pub struct CowMapKeys<'a, K, V>(CowMapIter<'a, K, V>);
+impl<'a, K, V> Iterator for CowMapKeys<'a, K, V> {
+    type Item = &'a K;
+    fn next(&mut self) -> Option<Self::Item> { self.0.next().map(|(k, _)| k) }
+}
+
+pub struct CowMapValues<'a, K, V>(CowMapIter<'a, K, V>);
+impl<'a, K, V> Iterator for CowMapValues<'a, K, V> {
+    type Item = &'a V;
+    fn next(&mut self) -> Option<Self::Item> { self.0.next().map(|(_, v)| v) }
+}
+
+impl<'a, K, V, const N: usize> IntoIterator for &'a CowMap<K, V, N> {
+    type Item = (&'a K, &'a V);
+    type IntoIter = CowMapIter<'a, K, V>;
+    fn into_iter(self) -> Self::IntoIter { self.iter() }
+}
+
+impl<K, Q, V, const N: usize> std::ops::Index<&Q> for CowMap<K, V, N>
+where
+    K: std::borrow::Borrow<Q> + Eq + std::hash::Hash,
+    Q: ?Sized + Eq + std::hash::Hash,
+{
+    type Output = V;
+    fn index(&self, key: &Q) -> &V { self.get(key).expect("no entry found for key") }
+}
+
+impl<K, V, const N: usize> crate::crate_image::Codec for CowMap<K, V, N>
+where
+    K: crate::crate_image::Codec + Ord + Clone + std::hash::Hash,
+    V: crate::crate_image::Codec + Clone,
+{
+    fn put(&self, w: &mut Vec<u8>) {
+        let mut v: Vec<_> = self.iter().collect();
+        v.sort_by(|a, b| a.0.cmp(b.0));
+        v.len().put(w);
+        for (k, val) in v {
+            k.put(w);
+            val.put(w);
+        }
+    }
+    fn get(r: &mut crate::crate_image::Decode<'_>) -> Option<Self> {
+        let mut out = Self::default();
+        for (k, v) in Vec::<(K, V)>::get(r)? {
+            out.insert(k, v);
+        }
+        Some(out)
+    }
+}
+
+/// Sharded copy-on-write set with O(1) `Clone` and shard-local copy-on-write mutations.
+pub struct CowSet<T, const N: usize = 1> {
+    shards: Option<std::sync::Arc<[Option<std::sync::Arc<crate::fxhash::HashSet<T>>>; N]>>,
+}
+
+impl<T, const N: usize> Default for CowSet<T, N> {
+    fn default() -> Self { Self { shards: None } }
+}
+
+impl<T, const N: usize> Clone for CowSet<T, N> {
+    fn clone(&self) -> Self { Self { shards: self.shards.clone() } }
+}
+
+impl<T, const N: usize> CowSet<T, N> {
+    #[inline]
+    pub fn contains<Q>(&self, k: &Q) -> bool
+    where
+        T: std::borrow::Borrow<Q> + Eq + std::hash::Hash,
+        Q: ?Sized + Eq + std::hash::Hash,
+    {
+        self.shards.as_ref().and_then(|arr| arr[cow_shard::<Q, N>(k)].as_ref()).is_some_and(|s| s.contains(k))
+    }
+
+    pub fn insert(&mut self, v: T) -> bool
+    where
+        T: Clone + Eq + std::hash::Hash,
+    {
+        if self.contains(&v) { return false; }
+        let s = cow_shard::<T, N>(&v);
+        let arr = std::sync::Arc::make_mut(
+            self.shards.get_or_insert_with(|| std::sync::Arc::new(std::array::from_fn(|_| None))),
+        );
+        std::sync::Arc::make_mut(arr[s].get_or_insert_with(|| std::sync::Arc::new(crate::fxhash::HashSet::default()))).insert(v)
+    }
+
+    pub fn remove<Q>(&mut self, k: &Q) -> bool
+    where
+        T: Clone + Eq + std::hash::Hash + std::borrow::Borrow<Q>,
+        Q: ?Sized + Eq + std::hash::Hash,
+    {
+        if !self.contains(k) { return false; }
+        let s = cow_shard::<Q, N>(k);
+        let Some(shards) = self.shards.as_mut() else { return false };
+        let arr = std::sync::Arc::make_mut(shards);
+        let Some(slot) = arr[s].as_mut() else { return false };
+        let set = std::sync::Arc::make_mut(slot);
+        let removed = set.remove(k);
+        if set.is_empty() { arr[s] = None; }
+        removed
+    }
+
+    pub fn retain(&mut self, mut f: impl FnMut(&T) -> bool)
+    where
+        T: Clone + Eq + std::hash::Hash,
+    {
+        let Some(shards) = self.shards.as_mut() else { return };
+        let arr = std::sync::Arc::make_mut(shards);
+        for slot in arr.iter_mut() {
+            if let Some(m) = slot {
+                let set = std::sync::Arc::make_mut(m);
+                set.retain(&mut f);
+                if set.is_empty() { *slot = None; }
+            }
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.shards.iter().flat_map(|arr| arr.iter().flatten().flat_map(|s| s.iter()))
+    }
+}
+
+impl<T, const N: usize> crate::crate_image::Codec for CowSet<T, N>
+where
+    T: crate::crate_image::Codec + Ord + Clone + std::hash::Hash,
+{
+    fn put(&self, w: &mut Vec<u8>) {
+        let mut v: Vec<_> = self.iter().collect();
+        v.sort();
+        v.len().put(w);
+        for x in v {
+            x.put(w);
+        }
+    }
+    fn get(r: &mut crate::crate_image::Decode<'_>) -> Option<Self> {
+        let mut out = Self::default();
+        for x in Vec::<T>::get(r)? {
+            out.insert(x);
+        }
+        Some(out)
+    }
+}
+
 /// Macros by name, in definition order across the crates loaded so far (dependencies load
 /// first), with each crate's module tree and imports.
 #[derive(Default, Clone)]
 pub struct MacroTable {
-    pub defs: HashMap<String, Vec<MacroRef>>,
+    pub defs: CowMap<String, CowVec<MacroRef>, 64>,
     /// `use path::{orig as alias}` per crate: crate -> alias -> (first path segment, orig).
     /// One shared map per crate: a snapshot of the table (one per published crate, for its
     /// parses) copies 1 pointer per crate, not every alias of every crate.
-    pub aliases: HashMap<String, std::sync::Arc<HashMap<String, (String, String)>>>,
+    pub aliases: CowMap<String, std::sync::Arc<HashMap<String, (String, String)>>, 16>,
     /// per crate: `#[macro_use] extern crate dep;` crates, in source order (the macro_use prelude)
-    pub macro_use: HashMap<String, Vec<String>>,
+    pub macro_use: CowMap<String, Vec<String>, 1>,
     /// names some `use .. as name` binds under another name, in any crate loaded so far (a name
     /// neither defined by a macro_rules nor renamed to cannot resolve to one: no scope walk)
-    pub renames: std::sync::Arc<crate::fxhash::HashSet<String>>,
+    pub renames: CowSet<String, 32>,
     /// names that can denote a module or crate in some crate loaded so far (module names, crate
     /// and extern-prelude names, import renames): an import of another name binds no module
-    pub mod_names: std::sync::Arc<crate::fxhash::HashSet<String>>,
+    pub mod_names: CowSet<String, 32>,
     /// per crate: modules and imports
-    pub crates: HashMap<String, std::sync::Arc<CrateMods>>,
+    pub crates: CowMap<String, std::sync::Arc<CrateMods>, 32>,
     /// the std has the S2 fmt ABI (core::fmt::rt): format macros expand to it (fmtmac.rs)
     pub s2_fmt: bool,
     /// per crate: `use` bindings parses of its files made, macro expansions' included (module,
     /// bound name, path) -- what the prescan's scopes cannot know (MacroScope::lookup)
-    pub exp_uses: HashMap<String, std::sync::Arc<crate::fxhash::HashMap<(String, String), Vec<ExpUse>>>>,
+    pub exp_uses: CowMap<String, std::sync::Arc<crate::fxhash::HashMap<(String, String), Vec<ExpUse>>>, 16>,
     /// crates whose load finished (seal_crate): their scopes see every import they will have
-    pub sealed: crate::fxhash::HashSet<String>,
+    pub sealed: CowSet<String, 1>,
     type_snapshot: TypeSnapshot,
     expansion_snapshot: ExpansionSnapshot,
     import_snapshot: ImportSnapshot,
@@ -875,7 +1258,8 @@ impl MacroTable {
         }
         for (i, d) in removed {
             let defs = self.defs.entry(d.name.clone()).or_default();
-            defs.insert(i.min(defs.len()), d);
+            let at = i.min(defs.len());
+            defs.insert(at, d);
         }
         self.replay_snapshot.0.get_mut().unwrap().clear();
         self.import_snapshot.0.get_mut().unwrap().clear();
@@ -889,23 +1273,28 @@ impl MacroTable {
         let expansion = std::mem::take(&mut self.expansion_snapshot);
         self.clear_lookup_cache();
         self.expansion_snapshot = expansion;
-        if cm.renames.iter().any(|r| !self.renames.contains(r)) {
-            let set = std::sync::Arc::make_mut(&mut self.renames);
-            for r in &cm.renames {
-                set.insert(r.clone());
+        for r in &cm.renames {
+            if !self.renames.contains(r) {
+                self.renames.insert(r.clone());
             }
         }
-        {
-            let set = std::sync::Arc::make_mut(&mut self.mod_names);
-            set.insert(name.clone());
-            for m in &cm.mods {
-                set.insert(m.rsplit_once("::").map_or(m.as_str(), |x| x.1).to_string());
+        if !self.mod_names.contains(&name) {
+            self.mod_names.insert(name.clone());
+        }
+        for m in &cm.mods {
+            let leaf = m.rsplit_once("::").map_or(m.as_str(), |x| x.1);
+            if !self.mod_names.contains(leaf) {
+                self.mod_names.insert(leaf.to_string());
             }
-            for e in cm.externs.keys() {
-                set.insert(e.clone());
+        }
+        for e in cm.externs.keys() {
+            if !self.mod_names.contains(e) {
+                self.mod_names.insert(e.clone());
             }
-            for r in &cm.renames {
-                set.insert(r.clone());
+        }
+        for r in &cm.renames {
+            if !self.mod_names.contains(r) {
+                self.mod_names.insert(r.clone());
             }
         }
         // When a bin takes a lib's crate name, keep the lib under `<name>\u{1}lib`
@@ -935,7 +1324,7 @@ impl MacroTable {
             names: uses.keys().map(|(_, bind)| bind.clone()).collect(),
             modules: import_modules(uses.keys().map(|(module, _)| module)),
         });
-        self.expansion_snapshot.crates.write().unwrap().insert(krate.into(), index.clone());
+        std::sync::Arc::make_mut(&mut *self.expansion_snapshot.crates.write().unwrap()).insert(krate.into(), index.clone());
         Some(index)
     }
 
@@ -946,7 +1335,7 @@ impl MacroTable {
     fn expansion_alias(&self, name: &str) -> bool {
         if let Some(&found) = self.expansion_snapshot.aliases.read().unwrap().get(name) { return found; }
         let found = self.exp_uses.keys().any(|krate| self.expansion_index(krate).is_some_and(|index| index.names.contains(name)));
-        self.expansion_snapshot.aliases.write().unwrap().insert(name.into(), found);
+        std::sync::Arc::make_mut(&mut *self.expansion_snapshot.aliases.write().unwrap()).insert(name.into(), found);
         found
     }
 
@@ -966,15 +1355,19 @@ impl MacroTable {
         // their modules) and the alias answers grow in place instead of being rebuilt from all
         // of k's imports on the next lookup (one rebuild per parsed file: 1.3 GB of copies on
         // a large app's cold start).
-        let crates = self.expansion_snapshot.crates.get_mut().unwrap();
-        let mut index = crates.get_mut(k).map(std::sync::Arc::make_mut);
-        let aliases = self.expansion_snapshot.aliases.get_mut().unwrap();
+        let crates_arc = self.expansion_snapshot.crates.get_mut().unwrap();
+        let mut index = crates_arc.contains_key(k).then(|| {
+            std::sync::Arc::make_mut(std::sync::Arc::make_mut(crates_arc).get_mut(k).unwrap())
+        });
+        let aliases_arc = self.expansion_snapshot.aliases.get_mut().unwrap();
         for (key, entries) in uses {
             if let Some(index) = index.as_mut() {
                 if !index.names.contains(&key.1) { index.names.insert(key.1.clone()); }
                 add_import_module(&mut index.modules, &key.0);
             }
-            if let Some(found) = aliases.get_mut(&key.1) { *found = true; }
+            if aliases_arc.get(&key.1) == Some(&false) {
+                *std::sync::Arc::make_mut(aliases_arc).get_mut(&key.1).unwrap() = true;
+            }
             let stored = t.entry(key).or_default();
             for entry in entries {
                 if stored.last() == Some(&entry) { continue; }
@@ -989,8 +1382,11 @@ impl MacroTable {
     /// Crate `k`'s expansion imports were replaced or removed (not through add_exp_uses): its
     /// cached expansion index and every alias answer go.
     pub(crate) fn forget_expansion_index(&mut self, k: &str) {
-        self.expansion_snapshot.crates.get_mut().unwrap().remove(k);
-        self.expansion_snapshot.aliases.get_mut().unwrap().clear();
+        let crates_arc = self.expansion_snapshot.crates.get_mut().unwrap();
+        if crates_arc.contains_key(k) {
+            std::sync::Arc::make_mut(crates_arc).remove(k);
+        }
+        *self.expansion_snapshot.aliases.get_mut().unwrap() = Default::default();
     }
 
     /// `e`'s file has its new imports. Every crate's scopes are computed afresh on next use: a
@@ -2024,7 +2420,7 @@ impl MacroScope {
     pub(crate) fn define_tokens(&mut self, name: &str, krate: &str, edition: u16, file: &str, module: &str, pos: u32, scope_pos: Option<u32>, exported: bool, local_inner: bool, tokens: &[MTok]) -> Result<(), String> {
         let same = self.table.defs.get(name).into_iter().flatten().rev().chain(self.local.iter().rev()).find(|d| {
             d.name == name && d.krate == krate && d.edition == expansion_edition(krate, edition) && d.def_file == file && d.def_pos == pos && d.scope_pos == scope_pos && d.exported == exported && d.builtin == 0
-                && d.input.as_ref().is_some_and(|input| input.local_inner == local_inner && input.tokens == tokens)
+                && d.input.as_ref().is_some_and(|input| input.local_inner == local_inner && input.tokens.as_deref() == Some(tokens))
         }).cloned();
         if let Some(d) = same {
             uses::defined(&d);
@@ -3754,10 +4150,12 @@ fn same_expansion(a: &MacroDef, b: &MacroDef) -> bool {
 /// `unused_macro_rules` lints (rustc_resolve: a macro is used when an invocation resolves to it,
 /// a rule when an expansion matched it).
 pub mod uses {
-    use super::{close_of, is_open, MTok, MacroDef};
+    use super::{close_of, is_open, MacroDef};
+    use crate::fxhash::{HashMap as FxHashMap, HashSet as FxHashSet};
     use crate::lexer::T;
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
     use relax_session::sync::Mutex;
 
     /// A definition: where it is written, and for each rule the position of its matcher and
@@ -3774,9 +4172,160 @@ pub mod uses {
     /// An invocation that resolved to a definition without matching any rule.
     pub const RESOLVED: u32 = u32::MAX;
 
+    /// A `;` that ends a macro_rules expansion parsed as an expression (rustc_expand
+    /// ParserAnyMacro::make, semicolon_in_expressions_from_macros): the expansion's file, the
+    /// `;` token's position, the call's position and the file of the macro's definition.
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    pub struct TrailingSemi {
+        pub file: String,
+        pub semi: u32,
+        pub call: u32,
+        pub def_file: String,
+    }
+
+    #[derive(Default)]
+    struct UsesBuf {
+        defs: Vec<Defined>,
+        defs_seen: FxHashMap<String, FxHashSet<u32>>,
+        /// caller_file -> def_file -> {(def_pos, arm)} (avoids per-call String cloning & SipHash)
+        used: FxHashMap<String, FxHashMap<String, FxHashSet<(u32, u32)>>>,
+        /// file -> synthetic paren offsets
+        synth: FxHashMap<String, FxHashSet<u32>>,
+        abs: Vec<(String, u32, String, u32)>,
+        plain: Vec<(String, u32, String)>,
+        named: Vec<(String, u32, String)>,
+        include: Vec<(String, u32)>,
+        varargs: Vec<(String, u32)>,
+        attrs: Vec<(String, u32, String)>,
+        cfg: Vec<(String, u32)>,
+        semis: Vec<TrailingSemi>,
+    }
+
+    impl UsesBuf {
+        fn is_empty(&self) -> bool {
+            self.defs.is_empty() && self.used.is_empty() && self.synth.is_empty()
+                && self.abs.is_empty() && self.plain.is_empty() && self.named.is_empty()
+                && self.include.is_empty() && self.varargs.is_empty() && self.attrs.is_empty()
+                && self.cfg.is_empty() && self.semis.is_empty()
+        }
+
+        fn clear(&mut self) {
+            self.defs.clear();
+            self.defs_seen.clear();
+            self.used.clear();
+            self.synth.clear();
+            self.abs.clear();
+            self.plain.clear();
+            self.named.clear();
+            self.include.clear();
+            self.varargs.clear();
+            self.attrs.clear();
+            self.cfg.clear();
+            self.semis.clear();
+        }
+
+        fn merge_from(&mut self, src: &mut UsesBuf) {
+            for d in src.defs.drain(..) {
+                let seen = self.defs_seen.entry(d.file.clone()).or_default();
+                if seen.insert(d.pos) {
+                    self.defs.push(d);
+                }
+            }
+            src.defs_seen.clear();
+            for (caller, by_def) in src.used.drain() {
+                let dst_by_def = self.used.entry(caller).or_default();
+                for (def_file, arms) in by_def {
+                    let dst_arms = dst_by_def.entry(def_file).or_default();
+                    dst_arms.extend(arms);
+                }
+            }
+            for (file, offs) in src.synth.drain() {
+                self.synth.entry(file).or_default().extend(offs);
+            }
+            self.abs.append(&mut src.abs);
+            self.plain.append(&mut src.plain);
+            self.named.append(&mut src.named);
+            self.include.append(&mut src.include);
+            self.varargs.append(&mut src.varargs);
+            self.attrs.append(&mut src.attrs);
+            self.cfg.append(&mut src.cfg);
+            self.semis.append(&mut src.semis);
+        }
+    }
+
+    struct TlsBuf {
+        buf: Arc<Mutex<UsesBuf>>,
+    }
+
+    impl TlsBuf {
+        fn new() -> Self {
+            Self { buf: Arc::new(Mutex::new(UsesBuf::default())) }
+        }
+    }
+
+    impl Drop for TlsBuf {
+        fn drop(&mut self) {
+            // Take under `self.buf` alone, then merge under `GLOBAL` alone (strict lock order).
+            let mut taken = {
+                let mut g = self.buf.lock().unwrap_or_else(|e| e.into_inner());
+                if g.is_empty() { return; }
+                std::mem::take(&mut *g)
+            };
+            let mut global = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+            global.get_or_insert_with(|| Box::new(UsesBuf::default())).merge_from(&mut taken);
+        }
+    }
+
     static ON: AtomicBool = AtomicBool::new(false);
-    static DEFS: Mutex<Vec<Defined>> = Mutex::new(Vec::new());
-    static USED: Mutex<Option<HashSet<(String, String, u32, u32)>>> = Mutex::new(None);
+    static DIRTY: AtomicBool = AtomicBool::new(false);
+    static SYNTH_NONEMPTY: AtomicBool = AtomicBool::new(false);
+    static THREAD_BUFS: Mutex<Vec<Arc<Mutex<UsesBuf>>>> = Mutex::new(Vec::new());
+    static GLOBAL: Mutex<Option<Box<UsesBuf>>> = Mutex::new(None);
+
+    thread_local! {
+        static TLS: TlsBuf = TlsBuf::new();
+    }
+
+    #[inline]
+    fn with_buf(f: impl FnOnce(&mut UsesBuf) -> bool) {
+        TLS.with(|cell| {
+            let buf = &cell.buf;
+            if Arc::strong_count(buf) == 1 {
+                // First write on this thread, or after `reset_statics()` cleared `THREAD_BUFS`.
+                buf.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                THREAD_BUFS.lock().unwrap_or_else(|e| e.into_inner()).push(buf.clone());
+            }
+            let changed = {
+                let mut g = buf.lock().unwrap_or_else(|e| e.into_inner());
+                f(&mut g)
+            };
+            if changed {
+                DIRTY.store(true, Ordering::SeqCst);
+            }
+        });
+    }
+
+    fn flush_all() {
+        if !DIRTY.swap(false, Ordering::SeqCst) { return; }
+        let mut drained = Vec::new();
+        {
+            let mut bufs = THREAD_BUFS.lock().unwrap_or_else(|e| e.into_inner());
+            bufs.retain(|entry| {
+                let mut g = entry.lock().unwrap_or_else(|e| e.into_inner());
+                if !g.is_empty() {
+                    drained.push(std::mem::take(&mut *g));
+                }
+                Arc::strong_count(entry) > 1
+            });
+        }
+        if !drained.is_empty() {
+            let mut global = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+            let dst = global.get_or_insert_with(|| Box::new(UsesBuf::default()));
+            for mut b in drained {
+                dst.merge_from(&mut b);
+            }
+        }
+    }
 
     pub fn record(on: bool) { ON.store(on, Ordering::Relaxed); }
     pub fn recording() -> bool { ON.load(Ordering::Relaxed) && !PREVIEW.with(|p| p.get()) }
@@ -3801,39 +4350,65 @@ pub mod uses {
 
     pub(super) fn defined(d: &MacroDef) {
         if !recording() || d.builtin != 0 { return; }
-        let Some(input) = &d.input else { return };
-        let toks: &[MTok] = &input.tokens;
-        let mut rules = Vec::new();
-        let mut i = 0;
-        while i < toks.len() {
-            if toks[i].kind == T::Semi { i += 1; continue; }
-            if !is_open(toks[i].kind) { break; }
-            let mc = close_of(toks, i);
-            let pos = toks[i].pos;
-            i = mc + 1;
-            if i >= toks.len() || toks[i].kind != T::FatArrow { break; }
-            i += 1;
-            if i >= toks.len() || !is_open(toks[i].kind) { break; }
-            let bc = close_of(toks, i);
-            let compile_error = toks[i..bc].windows(3).any(|w| w[0].text == "compile_error" && w[1].kind == T::Not && is_open(w[2].kind));
-            rules.push((pos, compile_error));
-            i = bc + 1;
-        }
-        let mut defs = DEFS.lock().unwrap_or_else(|e| e.into_inner());
-        if !defs.iter().any(|x| x.file == d.def_file && x.pos == d.def_pos) {
-            defs.push(Defined { file: d.def_file.clone(), pos: d.def_pos, name: d.name.clone(), exported: d.exported, rules });
-        }
+        let Some(toks) = d.input_tokens() else { return };
+        with_buf(|buf| {
+            let already = buf.defs_seen.get(&d.def_file).is_some_and(|s| s.contains(&d.def_pos));
+            if already { return false; }
+            let mut rules = Vec::new();
+            let mut i = 0;
+            while i < toks.len() {
+                if toks[i].kind == T::Semi { i += 1; continue; }
+                if !is_open(toks[i].kind) { break; }
+                let mc = close_of(toks, i);
+                let pos = toks[i].pos;
+                i = mc + 1;
+                if i >= toks.len() || toks[i].kind != T::FatArrow { break; }
+                i += 1;
+                if i >= toks.len() || !is_open(toks[i].kind) { break; }
+                let bc = close_of(toks, i);
+                let compile_error = toks[i..bc].windows(3).any(|w| w[0].text == "compile_error" && w[1].kind == T::Not && is_open(w[2].kind));
+                rules.push((pos, compile_error));
+                i = bc + 1;
+            }
+            if let Some(s) = buf.defs_seen.get_mut(&d.def_file) {
+                s.insert(d.def_pos);
+            } else {
+                let mut s = FxHashSet::default();
+                s.insert(d.def_pos);
+                buf.defs_seen.insert(d.def_file.clone(), s);
+            }
+            buf.defs.push(Defined { file: d.def_file.clone(), pos: d.def_pos, name: d.name.clone(), exported: d.exported, rules });
+            true
+        });
     }
 
     pub(super) fn used(caller: Option<&crate::builtins::FileCtx>, d: &MacroDef, arm: u32) {
         if !recording() || d.builtin != 0 { return; }
-        USED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert((caller.map_or(&d.def_file, |c| &c.path).clone(), d.def_file.clone(), d.def_pos, arm));
+        let caller_path: &str = caller.map_or(d.def_file.as_str(), |c| c.path.as_str());
+        let def_file: &str = d.def_file.as_str();
+        let entry = (d.def_pos, arm);
+        with_buf(|buf| {
+            if let Some(by_def) = buf.used.get_mut(caller_path) {
+                if let Some(arms) = by_def.get_mut(def_file) {
+                    return arms.insert(entry);
+                }
+                let mut arms = FxHashSet::default();
+                arms.insert(entry);
+                by_def.insert(def_file.to_string(), arms);
+                return true;
+            }
+            let mut arms = FxHashSet::default();
+            arms.insert(entry);
+            let mut by_def = FxHashMap::default();
+            by_def.insert(def_file.to_string(), arms);
+            buf.used.insert(caller_path.to_string(), by_def);
+            true
+        });
     }
 
     // The parentheses a transcription adds around a multi-token `$e:expr` fragment (the AST has
     // no interpolated-expression node): the lints must see through them.
     thread_local! { static SYNTH_PENDING: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) }; }
-    static SYNTH: Mutex<Option<HashSet<(String, u32)>>> = Mutex::new(None);
 
     /// The transcriber added a paren at text offset `off` of the expansion being built.
     pub(super) fn synth_note(off: u32) {
@@ -3853,82 +4428,126 @@ pub mod uses {
     /// The expansion starts at `base` of `file`: its added parens `v` are at `base + offset`.
     pub fn synth_flush(file: &str, base: u32, v: Vec<u32>) {
         if v.is_empty() { return; }
-        let mut g = SYNTH.lock().unwrap_or_else(|e| e.into_inner());
-        let set = g.get_or_insert_with(Default::default);
-        for off in v { set.insert((file.to_string(), base + off)); }
+        with_buf(|buf| {
+            let set = if let Some(s) = buf.synth.get_mut(file) {
+                s
+            } else {
+                buf.synth.entry(file.to_string()).or_default()
+            };
+            for off in v { set.insert(base + off); }
+            true
+        });
+        SYNTH_NONEMPTY.store(true, Ordering::Release);
     }
 
     /// Whether the `(` at `pos` of `file` was added by a transcription around an expression fragment.
     pub fn is_synth_paren(file: &str, pos: u32) -> bool {
-        SYNTH.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.contains(&(file.to_string(), pos)))
+        if !SYNTH_NONEMPTY.load(Ordering::Acquire) { return false; }
+        flush_all();
+        GLOBAL.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            .is_some_and(|g| g.synth.get(file).is_some_and(|s| s.contains(&pos)))
     }
 
     /// rustc_resolve ident.rs `resolve_ident_in_module_non_globs_unadjusted` (Shadowing::Unrestricted):
     /// a call through a module path (`crate::m!`) of a `#[macro_export]` macro_rules! of the calling
     /// crate: (calling file, call position, defining file, definition position). Whether the
     /// definition is macro-expanded is answered with the program's files (lint_early).
-    static ABS_PATH_MACRO_CALLS: Mutex<Vec<(String, u32, String, u32)>> = Mutex::new(Vec::new());
     pub fn abs_path_macro_call(file: &str, pos: u32, d: &MacroDef) {
         if !recording() { return; }
-        ABS_PATH_MACRO_CALLS.lock().unwrap_or_else(|e| e.into_inner()).push((file.to_string(), pos, d.def_file.clone(), d.def_pos));
+        with_buf(|buf| { buf.abs.push((file.to_string(), pos, d.def_file.clone(), d.def_pos)); true });
     }
-    pub fn take_abs_path_macro_calls() -> Vec<(String, u32, String, u32)> { std::mem::take(&mut *ABS_PATH_MACRO_CALLS.lock().unwrap_or_else(|e| e.into_inner())) }
+    pub fn take_abs_path_macro_calls() -> Vec<(String, u32, String, u32)> {
+        flush_all();
+        GLOBAL.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map_or_else(Vec::new, |g| std::mem::take(&mut g.abs))
+    }
+
     /// The single-name bang macro calls written in the checked crates (calling file, position, name):
     /// rustc resolves them in the lexical scopes (`early_resolve_ident_in_lexical_scope`), where a glob
     /// import's macro that an outer scope also provides is ambiguous (Program::macro_call_ambiguities).
-    static PLAIN_MACRO_CALLS: Mutex<Vec<(String, u32, String)>> = Mutex::new(Vec::new());
     pub fn plain_macro_call(file: &str, pos: u32, name: &str) {
         if !recording() { return; }
-        PLAIN_MACRO_CALLS.lock().unwrap_or_else(|e| e.into_inner()).push((file.to_string(), pos, name.to_string()));
+        with_buf(|buf| { buf.plain.push((file.to_string(), pos, name.to_string())); true });
     }
-    pub fn take_plain_macro_calls() -> Vec<(String, u32, String)> { std::mem::take(&mut *PLAIN_MACRO_CALLS.lock().unwrap_or_else(|e| e.into_inner())) }
-    static NAMED_POSITIONAL: Mutex<Vec<(String, u32, String)>> = Mutex::new(Vec::new());
-    pub fn named_arg_positional(file: &str, pos: u32, name: &str) { NAMED_POSITIONAL.lock().unwrap_or_else(|e| e.into_inner()).push((file.to_string(), pos, name.to_string())); }
-    pub fn take_named_arg_positional() -> Vec<(String, u32, String)> { std::mem::take(&mut *NAMED_POSITIONAL.lock().unwrap_or_else(|e| e.into_inner())) }
+    pub fn take_plain_macro_calls() -> Vec<(String, u32, String)> {
+        flush_all();
+        GLOBAL.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map_or_else(Vec::new, |g| std::mem::take(&mut g.plain))
+    }
+
+    pub fn named_arg_positional(file: &str, pos: u32, name: &str) {
+        with_buf(|buf| { buf.named.push((file.to_string(), pos, name.to_string())); true });
+    }
+    pub fn take_named_arg_positional() -> Vec<(String, u32, String)> {
+        flush_all();
+        GLOBAL.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map_or_else(Vec::new, |g| std::mem::take(&mut g.named))
+    }
+
     /// rustc_builtin_macros source_util `ExpandInclude::make_expr`: tokens after the one
     /// expression of an `include!` in expression position (lint incomplete_include): the
     /// calling file and the call's position.
-    static INCOMPLETE_INCLUDE: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
-    pub fn incomplete_include(file: &str, call: u32) { INCOMPLETE_INCLUDE.lock().unwrap_or_else(|e| e.into_inner()).push((file.to_string(), call)); }
-    pub fn take_incomplete_include() -> Vec<(String, u32)> { std::mem::take(&mut *INCOMPLETE_INCLUDE.lock().unwrap_or_else(|e| e.into_inner())) }
-    /// rustc_parse parse_param_general: a C-variadic `...` without a pattern where the parameter needs
-    /// one (lint varargs_without_pattern, buffered for the crate root): the file and the `...`.
-    static VARARGS_WITHOUT_PATTERN: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
-    pub fn varargs_without_pattern(file: &str, pos: u32) { VARARGS_WITHOUT_PATTERN.lock().unwrap_or_else(|e| e.into_inner()).push((file.to_string(), pos)); }
-    pub fn take_varargs_without_pattern() -> Vec<(String, u32)> { std::mem::take(&mut *VARARGS_WITHOUT_PATTERN.lock().unwrap_or_else(|e| e.into_inner())) }
-    /// rustc_expand InvocationCollector::check_attributes: the attributes written on a macro call (the
-    /// file, the attribute's position, its name), whose feature gates are judged as an item's are.
-    static MAC_CALL_ATTRS: Mutex<Vec<(String, u32, String)>> = Mutex::new(Vec::new());
-    pub fn mac_call_attr(file: &str, pos: u32, name: &str) { MAC_CALL_ATTRS.lock().unwrap_or_else(|e| e.into_inner()).push((file.to_string(), pos, name.to_string())); }
-    pub fn mac_call_attrs() -> Vec<(String, u32, String)> { MAC_CALL_ATTRS.lock().unwrap_or_else(|e| e.into_inner()).clone() }
-    static CFG_ATTR_EMPTY: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
-    pub fn cfg_attr_empty(file: &str, pos: u32) { CFG_ATTR_EMPTY.lock().unwrap_or_else(|e| e.into_inner()).push((file.to_string(), pos)); }
-    pub fn take_cfg_attr_empty() -> Vec<(String, u32)> { std::mem::take(&mut *CFG_ATTR_EMPTY.lock().unwrap_or_else(|e| e.into_inner())) }
-
-    /// A `;` that ends a macro_rules expansion parsed as an expression (rustc_expand
-    /// ParserAnyMacro::make, semicolon_in_expressions_from_macros): the expansion's file, the
-    /// `;` token's position, the call's position and the file of the macro's definition.
-    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-    pub struct TrailingSemi {
-        pub file: String,
-        pub semi: u32,
-        pub call: u32,
-        pub def_file: String,
+    pub fn incomplete_include(file: &str, call: u32) {
+        with_buf(|buf| { buf.include.push((file.to_string(), call)); true });
+    }
+    pub fn take_incomplete_include() -> Vec<(String, u32)> {
+        flush_all();
+        GLOBAL.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map_or_else(Vec::new, |g| std::mem::take(&mut g.include))
     }
 
-    static SEMIS: Mutex<Vec<TrailingSemi>> = Mutex::new(Vec::new());
+    /// rustc_parse parse_param_general: a C-variadic `...` without a pattern where the parameter needs
+    /// one (lint varargs_without_pattern, buffered for the crate root): the file and the `...`.
+    pub fn varargs_without_pattern(file: &str, pos: u32) {
+        with_buf(|buf| { buf.varargs.push((file.to_string(), pos)); true });
+    }
+    pub fn take_varargs_without_pattern() -> Vec<(String, u32)> {
+        flush_all();
+        GLOBAL.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map_or_else(Vec::new, |g| std::mem::take(&mut g.varargs))
+    }
+
+    /// rustc_expand InvocationCollector::check_attributes: the attributes written on a macro call (the
+    /// file, the attribute's position, its name), whose feature gates are judged as an item's are.
+    pub fn mac_call_attr(file: &str, pos: u32, name: &str) {
+        with_buf(|buf| { buf.attrs.push((file.to_string(), pos, name.to_string())); true });
+    }
+    pub fn mac_call_attrs() -> Vec<(String, u32, String)> {
+        flush_all();
+        GLOBAL.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or_else(Vec::new, |g| g.attrs.clone())
+    }
+
+    pub fn cfg_attr_empty(file: &str, pos: u32) {
+        with_buf(|buf| { buf.cfg.push((file.to_string(), pos)); true });
+    }
+    pub fn take_cfg_attr_empty() -> Vec<(String, u32)> {
+        flush_all();
+        GLOBAL.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map_or_else(Vec::new, |g| std::mem::take(&mut g.cfg))
+    }
 
     pub fn trailing_semi(file: &str, semi: u32, call: u32, def_file: &str) {
-        SEMIS.lock().unwrap_or_else(|e| e.into_inner()).push(TrailingSemi { file: file.to_string(), semi, call, def_file: def_file.to_string() });
+        with_buf(|buf| {
+            buf.semis.push(TrailingSemi { file: file.to_string(), semi, call, def_file: def_file.to_string() });
+            true
+        });
     }
 
     pub fn take_trailing_semis() -> Vec<TrailingSemi> {
-        std::mem::take(&mut *SEMIS.lock().unwrap_or_else(|e| e.into_inner()))
+        flush_all();
+        GLOBAL.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map_or_else(Vec::new, |g| std::mem::take(&mut g.semis))
     }
 
     /// The recorded definitions and uses (file, definition position, rule or `RESOLVED`).
     pub fn take() -> (Vec<Defined>, HashSet<(String, u32, u32)>) {
-        (std::mem::take(&mut *DEFS.lock().unwrap_or_else(|e| e.into_inner())), USED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default().into_iter().map(|(_, file, pos, arm)| (file, pos, arm)).collect())
+        flush_all();
+        let mut guard = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(g) = guard.as_mut() else { return (Vec::new(), HashSet::new()); };
+        let defs = std::mem::take(&mut g.defs);
+        g.defs_seen.clear();
+        let mut used = HashSet::new();
+        for (_, by_def) in g.used.drain() {
+            for (file, arms) in by_def {
+                for (pos, arm) in arms {
+                    used.insert((file.clone(), pos, arm));
+                }
+            }
+        }
+        (defs, used)
     }
 
     /// Parser and expander lint inputs owned by a session. A dirty path replaces
@@ -3949,18 +4568,37 @@ pub mod uses {
     }
 
     pub fn take_snapshot() -> MacroUsesSnapshot {
+        flush_all();
+        SYNTH_NONEMPTY.store(false, Ordering::Release);
+        let Some(mut g) = GLOBAL.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return MacroUsesSnapshot::default();
+        };
+        let mut used = Vec::new();
+        for (caller, by_def) in g.used.drain() {
+            for (def_file, arms) in by_def {
+                for (pos, arm) in arms {
+                    used.push((caller.clone(), def_file.clone(), pos, arm));
+                }
+            }
+        }
+        let mut synth = Vec::new();
+        for (file, offs) in g.synth.drain() {
+            for off in offs {
+                synth.push((file.clone(), off));
+            }
+        }
         MacroUsesSnapshot {
-            defs: std::mem::take(&mut *DEFS.lock().unwrap_or_else(|e| e.into_inner())),
-            used: USED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default().into_iter().collect(),
-            synth: SYNTH.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default().into_iter().collect(),
-            abs: std::mem::take(&mut *ABS_PATH_MACRO_CALLS.lock().unwrap_or_else(|e| e.into_inner())),
-            plain: std::mem::take(&mut *PLAIN_MACRO_CALLS.lock().unwrap_or_else(|e| e.into_inner())),
-            named: std::mem::take(&mut *NAMED_POSITIONAL.lock().unwrap_or_else(|e| e.into_inner())),
-            include: std::mem::take(&mut *INCOMPLETE_INCLUDE.lock().unwrap_or_else(|e| e.into_inner())),
-            varargs: std::mem::take(&mut *VARARGS_WITHOUT_PATTERN.lock().unwrap_or_else(|e| e.into_inner())),
-            attrs: std::mem::take(&mut *MAC_CALL_ATTRS.lock().unwrap_or_else(|e| e.into_inner())),
-            cfg: std::mem::take(&mut *CFG_ATTR_EMPTY.lock().unwrap_or_else(|e| e.into_inner())),
-            semis: std::mem::take(&mut *SEMIS.lock().unwrap_or_else(|e| e.into_inner())),
+            defs: g.defs,
+            used,
+            synth,
+            abs: g.abs,
+            plain: g.plain,
+            named: g.named,
+            include: g.include,
+            varargs: g.varargs,
+            attrs: g.attrs,
+            cfg: g.cfg,
+            semis: g.semis,
         }
     }
 
@@ -3998,34 +4636,52 @@ pub mod uses {
     }
 
     pub fn restore_snapshot(snap: &MacroUsesSnapshot) {
-        if !snap.defs.is_empty() { DEFS.lock().unwrap_or_else(|e| e.into_inner()).extend(snap.defs.iter().cloned()); }
-        if !snap.used.is_empty() { USED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).extend(snap.used.iter().cloned()); }
-        if !snap.synth.is_empty() { SYNTH.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).extend(snap.synth.iter().cloned()); }
-        if !snap.abs.is_empty() { ABS_PATH_MACRO_CALLS.lock().unwrap_or_else(|e| e.into_inner()).extend(snap.abs.iter().cloned()); }
-        if !snap.plain.is_empty() { PLAIN_MACRO_CALLS.lock().unwrap_or_else(|e| e.into_inner()).extend(snap.plain.iter().cloned()); }
-        if !snap.named.is_empty() { NAMED_POSITIONAL.lock().unwrap_or_else(|e| e.into_inner()).extend(snap.named.iter().cloned()); }
-        if !snap.include.is_empty() { INCOMPLETE_INCLUDE.lock().unwrap_or_else(|e| e.into_inner()).extend(snap.include.iter().cloned()); }
-        if !snap.varargs.is_empty() { VARARGS_WITHOUT_PATTERN.lock().unwrap_or_else(|e| e.into_inner()).extend(snap.varargs.iter().cloned()); }
-        if !snap.attrs.is_empty() { MAC_CALL_ATTRS.lock().unwrap_or_else(|e| e.into_inner()).extend(snap.attrs.iter().cloned()); }
-        if !snap.cfg.is_empty() { CFG_ATTR_EMPTY.lock().unwrap_or_else(|e| e.into_inner()).extend(snap.cfg.iter().cloned()); }
-        if !snap.semis.is_empty() { SEMIS.lock().unwrap_or_else(|e| e.into_inner()).extend(snap.semis.iter().cloned()); }
+        if snap.defs.is_empty() && snap.used.is_empty() && snap.synth.is_empty()
+            && snap.abs.is_empty() && snap.plain.is_empty() && snap.named.is_empty()
+            && snap.include.is_empty() && snap.varargs.is_empty() && snap.attrs.is_empty()
+            && snap.cfg.is_empty() && snap.semis.is_empty()
+        {
+            return;
+        }
+        let mut guard = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dst = guard.get_or_insert_with(|| Box::new(UsesBuf::default()));
+        for d in &snap.defs {
+            dst.defs_seen.entry(d.file.clone()).or_default().insert(d.pos);
+            dst.defs.push(d.clone());
+        }
+        for (caller, def_file, pos, arm) in &snap.used {
+            dst.used.entry(caller.clone()).or_default().entry(def_file.clone()).or_default().insert((*pos, *arm));
+        }
+        if !snap.synth.is_empty() {
+            for (file, off) in &snap.synth {
+                dst.synth.entry(file.clone()).or_default().insert(*off);
+            }
+            SYNTH_NONEMPTY.store(true, Ordering::Release);
+        }
+        dst.abs.extend(snap.abs.iter().cloned());
+        dst.plain.extend(snap.plain.iter().cloned());
+        dst.named.extend(snap.named.iter().cloned());
+        dst.include.extend(snap.include.iter().cloned());
+        dst.varargs.extend(snap.varargs.iter().cloned());
+        dst.attrs.extend(snap.attrs.iter().cloned());
+        dst.cfg.extend(snap.cfg.iter().cloned());
+        dst.semis.extend(snap.semis.iter().cloned());
     }
 
     /// Forgets everything a load recorded, and whether recording is on stays as it is: a check
     /// that loads its crates again in the same process (run.rs cmd_run_inner's retry) records
     /// that load's definitions, uses and lint sites alone. No load runs while this does.
     pub fn clear() {
-        DEFS.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        *USED.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *SYNTH.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        ABS_PATH_MACRO_CALLS.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        PLAIN_MACRO_CALLS.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        NAMED_POSITIONAL.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        INCOMPLETE_INCLUDE.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        VARARGS_WITHOUT_PATTERN.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        MAC_CALL_ATTRS.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        CFG_ATTR_EMPTY.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        SEMIS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        DIRTY.store(false, Ordering::SeqCst);
+        SYNTH_NONEMPTY.store(false, Ordering::SeqCst);
+        {
+            let mut bufs = THREAD_BUFS.lock().unwrap_or_else(|e| e.into_inner());
+            bufs.retain(|entry| {
+                entry.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                Arc::strong_count(entry) > 1
+            });
+        }
+        *GLOBAL.lock().unwrap_or_else(|e| e.into_inner()) = None;
         synth_clear();
     }
 
@@ -4033,17 +4689,10 @@ pub mod uses {
     pub(crate) unsafe fn reset_statics() {
         use relax_session::reset_static as reset;
         reset(&ON, AtomicBool::new(false));
-        reset(&DEFS, Mutex::new(Vec::new()));
-        reset(&USED, Mutex::new(None));
-        reset(&SYNTH, Mutex::new(None));
-        reset(&ABS_PATH_MACRO_CALLS, Mutex::new(Vec::new()));
-        reset(&PLAIN_MACRO_CALLS, Mutex::new(Vec::new()));
-        reset(&NAMED_POSITIONAL, Mutex::new(Vec::new()));
-        reset(&INCOMPLETE_INCLUDE, Mutex::new(Vec::new()));
-        reset(&VARARGS_WITHOUT_PATTERN, Mutex::new(Vec::new()));
-        reset(&MAC_CALL_ATTRS, Mutex::new(Vec::new()));
-        reset(&CFG_ATTR_EMPTY, Mutex::new(Vec::new()));
-        reset(&SEMIS, Mutex::new(Vec::new()));
+        reset(&DIRTY, AtomicBool::new(false));
+        reset(&SYNTH_NONEMPTY, AtomicBool::new(false));
+        reset(&THREAD_BUFS, Mutex::new(Vec::new()));
+        reset(&GLOBAL, Mutex::new(None));
     }
 }
 
@@ -4258,8 +4907,9 @@ pub fn parse_def(name: &str, krate: &str, edition: u16, toks: &[MTok]) -> Result
         i = bc + 1;
         arms.push((matcher, body));
     }
+    let compiled = compile_arms(&arms);
     Ok(MacroDef { name: name.to_string(), krate: krate.to_string(), exported: false, arms, builtin: 0, def_file: String::new(), def_pos: 0, scope_pos: None, def_mod: String::new(),
-        edition: expansion_edition(krate, edition), input: Some(std::sync::Arc::new(RuleInput { tokens: toks.to_vec(), local_inner: false })) })
+        edition: expansion_edition(krate, edition), input: Some(std::sync::Arc::new(RuleInput { tokens: Some(toks.to_vec()), local_inner: false, compiled })) })
 }
 
 /// What can come after a matcher fragment (rustc_expand mbe macro_rules.rs `check_matcher`).
@@ -4411,7 +5061,7 @@ pub enum Bind {
 }
 
 enum ArmMatch {
-    Matched(HashMap<String, Bind>),
+    Matched(Vec<Bind>),
     Failed { index: usize, vis_taken: u32 },
 }
 
@@ -4425,69 +5075,161 @@ fn vars_of(nodes: &[MNode], out: &mut Vec<String>) {
     }
 }
 
-fn tvars_of(nodes: &[TNode], out: &mut Vec<String>) {
-    for n in nodes {
-        match n {
-            TNode::Var(v, _) => out.push(v.clone()),
-            TNode::Rep(x, _, _) | TNode::Group(_, _, x) => tvars_of(x, out),
-            _ => {}
-        }
-    }
+/// Precompiled arm: flattened matcher locations and variable-indexed transcriber nodes with
+/// precomputed repetition driving variable indices (built once per definition in `parse_def`).
+#[derive(Clone)]
+struct CompiledArm {
+    locs: Box<[CompiledLoc]>,
+    body: Box<[CompiledTNode]>,
+    var_names: Box<[String]>,
+    has_crate: bool,
 }
 
 /// A matcher flattened into locations (rustc_expand mbe/macro_parser.rs `MatcherLoc`, made by
-/// `compute_locs`); a matcher position is an index into them.
-enum MLoc<'m> {
+/// `compile_locs`); a matcher position is an index into them.
+#[derive(Clone)]
+enum CompiledLoc {
     /// a token to match; `true`: a group's opening delimiter (a synthetic parenthesis around
     /// an interpolated expression does not match one)
-    Token(&'m MTok, bool),
+    Token(MTok, bool),
     /// `$(`: the `vars` metavariables declared inside are numbered from `first_var`; `after`
     /// is the location past the repetition, `depth` the number of repetitions around it
     Sequence { op: u8, vars: usize, after: usize, first_var: usize, depth: usize },
     /// the end of a repetition without a separator: repeat (from `first`) or leave
     KleeneNoSep { op: u8, first: usize },
     /// the end of a repetition with a separator, before it: take it and repeat, or leave
-    Sep(&'m MTok),
+    Sep(MTok),
     /// past a separator: repeat
     KleeneAfterSep { first: usize },
-    /// `$name:frag`
-    Var { name: &'m str, frag: Frag, var: usize, depth: usize },
+    /// `$name:frag` (name is in `CompiledArm::var_names[var]`)
+    Var { frag: Frag, var: usize, depth: usize },
     /// past the matcher's end
     Eof,
 }
 
-/// rustc `compute_locs`; the caller pushes the final `Eof`.
-fn compute_locs<'m>(nodes: &'m [MNode], locs: &mut Vec<MLoc<'m>>, next_var: &mut usize, depth: usize) {
+#[derive(Clone)]
+enum CompiledTNode {
+    Tok(MTok),
+    Var { var: usize, pos: u32 },
+    UnboundVar(String),
+    Rep { inner: Box<[CompiledTNode]>, sep: Option<MTok>, drivers: Box<[usize]> },
+    Group(MTok, MTok, Box<[CompiledTNode]>),
+    Crate,
+}
+
+fn compile_locs<'m>(
+    nodes: &'m [MNode],
+    locs: &mut Vec<CompiledLoc>,
+    var_names: &mut Vec<String>,
+    var_depths: &mut Vec<usize>,
+    name_to_var: &mut HashMap<&'m str, usize>,
+    depth: usize,
+) {
     for n in nodes {
         match n {
-            MNode::Tok(t) => locs.push(MLoc::Token(t, false)),
+            MNode::Tok(t) => locs.push(CompiledLoc::Token(t.clone(), false)),
             MNode::Group(open, close, inner) => {
-                locs.push(MLoc::Token(open, true));
-                compute_locs(inner, locs, next_var, depth);
-                locs.push(MLoc::Token(close, false));
+                locs.push(CompiledLoc::Token(open.clone(), true));
+                compile_locs(inner, locs, var_names, var_depths, name_to_var, depth);
+                locs.push(CompiledLoc::Token(close.clone(), false));
             }
             MNode::Rep(inner, sep, op) => {
                 let at = locs.len();
                 // overwritten once the repetition's end is known
-                locs.push(MLoc::Eof);
-                let first_var = *next_var;
+                locs.push(CompiledLoc::Eof);
+                let first_var = var_names.len();
                 let first = locs.len();
-                compute_locs(inner, locs, next_var, depth + 1);
+                compile_locs(inner, locs, var_names, var_depths, name_to_var, depth + 1);
                 match sep {
                     Some(s) => {
-                        locs.push(MLoc::Sep(s));
-                        locs.push(MLoc::KleeneAfterSep { first });
+                        locs.push(CompiledLoc::Sep(s.clone()));
+                        locs.push(CompiledLoc::KleeneAfterSep { first });
                     }
-                    None => locs.push(MLoc::KleeneNoSep { op: *op, first }),
+                    None => locs.push(CompiledLoc::KleeneNoSep { op: *op, first }),
                 }
-                locs[at] = MLoc::Sequence { op: *op, vars: *next_var - first_var, after: locs.len(), first_var, depth };
+                locs[at] = CompiledLoc::Sequence { op: *op, vars: var_names.len() - first_var, after: locs.len(), first_var, depth };
             }
             MNode::Var(name, frag) => {
-                locs.push(MLoc::Var { name, frag: *frag, var: *next_var, depth });
-                *next_var += 1;
+                let var = var_names.len();
+                var_names.push(name.clone());
+                var_depths.push(depth);
+                name_to_var.insert(name.as_str(), var);
+                locs.push(CompiledLoc::Var { frag: *frag, var, depth });
             }
         }
     }
+}
+
+fn compile_transcriber(
+    nodes: &[TNode],
+    name_to_var: &HashMap<&str, usize>,
+    var_depths: &[usize],
+    rep_depth: usize,
+    vars_out: &mut Vec<usize>,
+    has_crate: &mut bool,
+) -> Box<[CompiledTNode]> {
+    nodes.iter().map(|n| match n {
+        TNode::Tok(t) => CompiledTNode::Tok(t.clone()),
+        TNode::Crate => { *has_crate = true; CompiledTNode::Crate }
+        TNode::Var(v, pos) => match name_to_var.get(v.as_str()) {
+            Some(&var) => {
+                if !vars_out.contains(&var) {
+                    vars_out.push(var);
+                }
+                CompiledTNode::Var { var, pos: *pos }
+            }
+            None => CompiledTNode::UnboundVar(v.clone()),
+        },
+        TNode::Group(o, c, inner) => {
+            let compiled_inner = compile_transcriber(inner, name_to_var, var_depths, rep_depth, vars_out, has_crate);
+            CompiledTNode::Group(o.clone(), c.clone(), compiled_inner)
+        }
+        TNode::Rep(inner, sep, _) => {
+            let mut inner_vars = Vec::new();
+            let compiled_inner = compile_transcriber(inner, name_to_var, var_depths, rep_depth + 1, &mut inner_vars, has_crate);
+            for &v in &inner_vars {
+                if !vars_out.contains(&v) {
+                    vars_out.push(v);
+                }
+            }
+            let drivers: Box<[usize]> = inner_vars.into_iter().filter(|&v| var_depths[v] > rep_depth).collect();
+            CompiledTNode::Rep { inner: compiled_inner, sep: sep.clone(), drivers }
+        }
+    }).collect()
+}
+
+fn compile_arm(matcher: &[MNode], body: &[TNode]) -> CompiledArm {
+    let mut locs = Vec::new();
+    let mut var_names = Vec::new();
+    let mut var_depths = Vec::new();
+    let mut name_to_var = HashMap::default();
+    compile_locs(matcher, &mut locs, &mut var_names, &mut var_depths, &mut name_to_var, 0);
+    locs.push(CompiledLoc::Eof);
+    let mut top_vars = Vec::new();
+    let mut has_crate = false;
+    let body = compile_transcriber(body, &name_to_var, &var_depths, 0, &mut top_vars, &mut has_crate);
+    CompiledArm { locs: locs.into_boxed_slice(), body, var_names: var_names.into_boxed_slice(), has_crate }
+}
+
+fn compile_arms(arms: &[(Vec<MNode>, Vec<TNode>)]) -> Box<[CompiledArm]> {
+    arms.iter().map(|(m, b)| compile_arm(m, b)).collect()
+}
+
+pub(crate) fn ensure_compiled(d: &mut MacroRef) {
+    if d.input.is_none() && d.builtin == 0 && !d.arms.is_empty() {
+        if let Some(def) = std::sync::Arc::get_mut(d) {
+            let compiled = compile_arms(&def.arms);
+            def.input = Some(std::sync::Arc::new(RuleInput { tokens: None, local_inner: false, compiled }));
+        }
+    }
+}
+
+#[derive(Default)]
+struct ParseTtScratch {
+    cur: Vec<MPos>,
+    next: Vec<MPos>,
+    bb: Vec<MPos>,
+    eof_mps: Vec<MPos>,
 }
 
 /// A matcher position: a location and the fragments matched on the way to it, one entry per
@@ -4896,104 +5638,98 @@ impl<'a> Parser<'a> {
     /// no backtracking; the fragment parser runs only when exactly one position waits for a
     /// fragment and no position wants a token. An ordinary failure records the input position
     /// for the next arm to beat. A fragment parse error or ambiguity ends the call.
-    fn parse_tt(&mut self, locs: &[MLoc], name: &str, edition: u16, lo: usize, hi: usize) -> Result<ArmMatch, String> {
-        let mut cur = vec![MPos { idx: 0, matches: std::rc::Rc::new(Vec::new()), vis_taken: (usize::MAX, 0) }];
-        let mut next: Vec<MPos> = Vec::new();
-        let mut bb: Vec<MPos> = Vec::new();
+    fn parse_tt(&mut self, arm: &CompiledArm, name: &str, edition: u16, lo: usize, hi: usize, scratch: &mut ParseTtScratch) -> Result<ArmMatch, String> {
+        let locs = &*arm.locs;
+        scratch.cur.clear();
+        scratch.cur.push(MPos { idx: 0, matches: std::rc::Rc::new(Vec::with_capacity(arm.var_names.len())), vis_taken: (usize::MAX, 0) });
         let mut i = lo;
         loop {
-            next.clear();
-            bb.clear();
+            scratch.next.clear();
+            scratch.bb.clear();
+            scratch.eof_mps.clear();
             let eof = i >= hi;
             // All current matcher positions share the input cursor, including empty vis groups.
-            let failure = ArmMatch::Failed { index: i, vis_taken: cur[0].vis_taken_at(i) };
-            let mut eof_mps: Vec<MPos> = Vec::new();
+            let failure = ArmMatch::Failed { index: i, vis_taken: scratch.cur[0].vis_taken_at(i) };
             // parse_tt_inner
-            while let Some(mut mp) = cur.pop() {
+            while let Some(mut mp) = scratch.cur.pop() {
                 match &locs[mp.idx] {
-                    &MLoc::Token(t, open) => {
+                    CompiledLoc::Token(t, open) => {
                         // an interpolated expression's synthetic parenthesis is no written group
-                        if !eof && self.mtok_eq(i, t) && !(open && self.synth_parens.contains(&{ self.toks.at(i).lo })) {
+                        if !eof && self.mtok_eq(i, t) && !(*open && !self.synth_parens.is_empty() && self.synth_parens.contains(&{ self.toks.at(i).lo })) {
                             mp.idx += 1;
-                            next.push(mp);
+                            scratch.next.push(mp);
                         }
                     }
-                    &MLoc::Sequence { op, vars, after, first_var, depth } => {
+                    &CompiledLoc::Sequence { op, vars, after, first_var, depth } => {
                         // an empty sequence for each metavariable inside
                         for v in first_var..first_var + vars {
                             mp.push_match(v, depth, Bind::Seq(Vec::new()));
                         }
                         if op != b'+' {
                             // zero repetitions: skip it
-                            cur.push(MPos { idx: after, matches: mp.matches.clone(), vis_taken: mp.vis_taken });
+                            scratch.cur.push(MPos { idx: after, matches: mp.matches.clone(), vis_taken: mp.vis_taken });
                         }
                         // one or more: enter it
                         mp.idx += 1;
-                        cur.push(mp);
+                        scratch.cur.push(mp);
                     }
-                    &MLoc::KleeneNoSep { op, first } => {
+                    &CompiledLoc::KleeneNoSep { op, first } => {
                         // end the repetition (fails quietly next round when it cannot)
-                        cur.push(MPos { idx: mp.idx + 1, matches: mp.matches.clone(), vis_taken: mp.vis_taken });
+                        scratch.cur.push(MPos { idx: mp.idx + 1, matches: mp.matches.clone(), vis_taken: mp.vis_taken });
                         if op != b'?' {
                             mp.idx = first;
-                            cur.push(mp);
+                            scratch.cur.push(mp);
                         }
                     }
-                    &MLoc::Sep(sep) => {
+                    CompiledLoc::Sep(sep) => {
                         // end the repetition, or take the separator and repeat
-                        cur.push(MPos { idx: mp.idx + 2, matches: mp.matches.clone(), vis_taken: mp.vis_taken });
+                        scratch.cur.push(MPos { idx: mp.idx + 2, matches: mp.matches.clone(), vis_taken: mp.vis_taken });
                         if !eof && self.mtok_eq(i, sep) {
                             mp.idx += 1;
-                            next.push(mp);
+                            scratch.next.push(mp);
                         }
                     }
-                    &MLoc::KleeneAfterSep { first } => {
+                    &CompiledLoc::KleeneAfterSep { first } => {
                         mp.idx = first;
-                        cur.push(mp);
+                        scratch.cur.push(mp);
                     }
-                    &MLoc::Var { frag, .. } => {
+                    &CompiledLoc::Var { frag, .. } => {
                         // a forwarded empty `vis` is a token of its own for rustc (an invisible
                         // group), before a closing delimiter and at the end of the input too
                         if (!eof && self.may_begin(frag, i, edition)) || (frag == Frag::Vis && self.empty_vis_left(&mp, i) > 0) {
-                            bb.push(mp);
+                            scratch.bb.push(mp);
                         }
                     }
-                    MLoc::Eof => {
+                    CompiledLoc::Eof => {
                         if eof {
-                            eof_mps.push(mp);
+                            scratch.eof_mps.push(mp);
                         }
                     }
                 }
             }
             // at the end of the input exactly one position must be past the matcher's end (one
             // that waits for a forwarded empty `vis` first takes it)
-            if eof && bb.is_empty() {
-                return match eof_mps.len() {
+            if eof && scratch.bb.is_empty() {
+                return match scratch.eof_mps.len() {
                     0 => Ok(failure),
                     1 => {
-                        let mp = eof_mps.pop().unwrap();
+                        let mp = scratch.eof_mps.pop().unwrap();
                         let matches = std::rc::Rc::try_unwrap(mp.matches).unwrap_or_else(|m| (*m).clone());
-                        let mut binds = HashMap::default();
-                        for loc in locs {
-                            if let &MLoc::Var { name, var, .. } = loc {
-                                binds.insert(name.to_string(), matches[var].clone());
-                            }
-                        }
-                        Ok(ArmMatch::Matched(binds))
+                        Ok(ArmMatch::Matched(matches))
                     }
                     _ => Err("ambiguity: multiple successful parses".to_string()),
                 };
             }
-            match (next.len(), bb.len()) {
+            match (scratch.next.len(), scratch.bb.len()) {
                 (0, 0) => return Ok(failure),
                 (_, 0) => {
-                    std::mem::swap(&mut cur, &mut next);
+                    std::mem::swap(&mut scratch.cur, &mut scratch.next);
                     i += 1;
                 }
                 (0, 1) => {
                     // the black-box parser: one fragment
-                    let mut mp = bb.pop().unwrap();
-                    let MLoc::Var { frag: declared, var, depth, .. } = locs[mp.idx] else { unreachable!() };
+                    let mut mp = scratch.bb.pop().unwrap();
+                    let CompiledLoc::Var { frag: declared, var, depth } = locs[mp.idx] else { unreachable!() };
                     // `expr_2021` only differs in what may begin it
                     let frag = if declared == Frag::Expr2021 { Frag::Expr } else { declared };
                     let (e, taken, bare) = if frag == Frag::Vis && self.empty_vis_left(&mp, i) > 0 {
@@ -5006,11 +5742,11 @@ impl<'a> Parser<'a> {
                     mp.push_match(var, depth, Bind::One(i, e, frag, taken, bare));
                     mp.idx += 1;
                     i = e;
-                    cur.push(mp);
+                    scratch.cur.push(mp);
                 }
                 (n, _) => {
-                    let nts: Vec<String> = bb.iter().map(|mp| match locs[mp.idx] {
-                        MLoc::Var { name, frag, .. } => format!("{} ('{}')", frag_name(frag), name),
+                    let nts: Vec<String> = scratch.bb.iter().map(|mp| match locs[mp.idx] {
+                        CompiledLoc::Var { frag, var, .. } => format!("{} ('{}')", frag_name(frag), arm.var_names[var]),
                         _ => unreachable!(),
                     }).collect();
                     let nts = nts.join(" or ");
@@ -5037,8 +5773,9 @@ impl<'a> Parser<'a> {
         self.empty_vis_before(i).saturating_sub(mp.vis_taken_at(i))
     }
 
-    fn lookup_bind<'b>(binds: &'b HashMap<String, Bind>, name: &str, idx: &[usize]) -> Option<&'b Bind> {
-        let mut b = binds.get(name)?;
+    #[inline]
+    fn lookup_bind<'b>(binds: &'b [Bind], var: usize, idx: &[usize]) -> Option<&'b Bind> {
+        let mut b = binds.get(var)?;
         for &k in idx {
             match b {
                 Bind::Seq(v) => b = v.get(k)?,
@@ -5048,24 +5785,29 @@ impl<'a> Parser<'a> {
         Some(b)
     }
 
-    fn transcribe(&self, nodes: &[TNode], binds: &HashMap<String, Bind>, idx: &mut Vec<usize>, krate_path: &str, out: &mut Transcript) -> Result<(), String> {
+    fn transcribe(&self, nodes: &[CompiledTNode], var_names: &[String], binds: &[Bind], idx: &mut Vec<usize>, krate_path: &str, out: &mut Transcript) -> Result<(), String> {
         for (ni, n) in nodes.iter().enumerate() {
             match n {
-                TNode::Tok(t) => out.push(t.kind, &t.text, None, t.pos),
+                CompiledTNode::Tok(t) => { out.push(t.kind, &t.text, None, t.pos); }
                 // rustc_expand mbe/quoted.rs: parse_tree keeps `$crate` one Ident;
                 // rustc_parse parser/nonterminal.rs: get_macro_ident accepts it.
-                TNode::Crate => out.push(T::Ident, krate_path, None, u32::MAX),
-                TNode::Group(o, c, inner) => {
+                CompiledTNode::Crate => { out.push(T::Ident, krate_path, None, u32::MAX); }
+                CompiledTNode::Group(o, c, inner) => {
                     out.push(o.kind, &o.text, None, o.pos);
-                    self.transcribe(inner, binds, idx, krate_path, out)?;
+                    self.transcribe(inner, var_names, binds, idx, krate_path, out)?;
                     out.push(c.kind, &c.text, None, c.pos);
                 }
-                TNode::Var(v, var_pos) => match Self::lookup_bind(binds, v, idx) {
+                CompiledTNode::UnboundVar(v) => {
+                    // not a macro variable: `$x` literally (rare; keeps the text)
+                    out.push(T::Dollar, "$", None, u32::MAX);
+                    out.push(crate::lexer::keyword(v.as_bytes(), self.edition).unwrap_or(T::Ident), v, None, u32::MAX);
+                }
+                CompiledTNode::Var { var, pos: var_pos } => match Self::lookup_bind(binds, *var, idx) {
                     Some(Bind::One(lo, hi, f, taken, bare)) => {
                         // a macro-call expression stays unparenthesised only where it ends the
                         // statement-like position (`$e;` / last): `m!{..} * 2` would otherwise parse as
                         // a statement macro followed by `*2` (the fragment is one opaque expression)
-                        let ends = nodes.get(ni + 1).map_or(true, |n| matches!(n, TNode::Tok(t) if t.text == ";"));
+                        let ends = nodes.get(ni + 1).map_or(true, |n| matches!(n, CompiledTNode::Tok(t) if t.text == ";"));
                         let bare_macro = *f == Frag::Expr && taken.is_none() && ends && self.is_macro_call(*lo, *hi);
                         let wrap = *f == Frag::Expr && hi - lo + usize::from(taken.is_some()) > 1 && !*bare && !bare_macro;
                         let wrap_at = wrap.then(|| {
@@ -5075,20 +5817,14 @@ impl<'a> Parser<'a> {
                             out.push(T::OpenParen, "(", None, u32::MAX);
                             at
                         });
-                        let group_start = if lo < hi {
-                            let t = self.toks.at(*lo);
-                            out.start(t.kind, &String::from_utf8_lossy(self.tok_text(t)), Some(t.lo))
-                        } else if let Some((a, b)) = *taken {
-                            let part = self.bytes(a, b);
-                            out.start(lexed_kind(part), &String::from_utf8_lossy(part), Some(a))
-                        } else {
-                            out.s.len() as u32 + 1
-                        } as usize;
+                        let mut group_start = None;
                         let mut groups = Vec::new();
                         if *f == Frag::Vis && lo == hi && taken.is_none() {
                             // an empty `vis` goes on as one (rustc: an empty invisible group)
                             out.empty_vis += 1;
                         }
+                        let has_synth = !self.synth_parens.is_empty();
+                        let has_meta = !self.meta_frags.is_empty();
                         for k in *lo..*hi {
                             // the forwarded empty `vis` fragments inside go on with the copy (a
                             // group matched as one `tt`)
@@ -5100,24 +5836,28 @@ impl<'a> Parser<'a> {
                             // expression groups nested inside it. Their synthetic
                             // parentheses have no ordinary frag_groups entry.
                             let text = String::from_utf8_lossy(self.tok_text(t));
-                            if self.synth_parens.contains(&{ t.lo }) {
-                                let at = out.start(t.kind, &text, Some(t.lo));
+                            let at = out.push(t.kind, &text, Some(t.lo), u32::MAX);
+                            if group_start.is_none() {
+                                group_start = Some(at as usize);
+                            }
+                            if has_synth && self.synth_parens.contains(&{ t.lo }) {
                                 out.groups.push((at, at | WRAP_PAREN | META_ONLY));
                             }
                             // rustc_expand mbe/transcribe.rs: transcribe_pnr preserves
                             // invisible groups inside every captured fragment, including
                             // a path inside a type-macro call subsequently matched as tt.
                             if let Some((end, flags)) = self.fragment_group(t.lo) {
-                                groups.push((end, out.start(t.kind, &text, Some(t.lo)), flags));
-                            } else if let Some(&kind) = self.meta_frags.get(&{ t.lo }) {
-                                // a one-token expression or literal inside the copy stays one: its
-                                // kind, and a proc macro's invisible group (builtins.rs
-                                // group_fragments; const_format's `__str_const!` passes on the block
-                                // holding `formatcp!`'s `"b"` argument)
-                                let kind = if kind == "expr" { EXPR_FRAG } else { LIT_FRAG };
-                                groups.push((t.hi, out.start(t.kind, &text, Some(t.lo)), kind | META_ONLY));
+                                groups.push((end, at, flags));
+                            } else if has_meta {
+                                if let Some(&kind) = self.meta_frags.get(&{ t.lo }) {
+                                    // a one-token expression or literal inside the copy stays one: its
+                                    // kind, and a proc macro's invisible group (builtins.rs
+                                    // group_fragments; const_format's `__str_const!` passes on the block
+                                    // holding `formatcp!`'s `"b"` argument)
+                                    let kind = if kind == "expr" { EXPR_FRAG } else { LIT_FRAG };
+                                    groups.push((t.hi, at, kind | META_ONLY));
+                                }
                             }
-                            out.push(t.kind, &text, Some(t.lo), u32::MAX);
                             while groups.last().is_some_and(|&(end, _, _)| end == t.hi) {
                                 let (_, start, flags) = groups.pop().unwrap();
                                 out.groups.push((start, out.s.len() as u32 | flags));
@@ -5125,8 +5865,12 @@ impl<'a> Parser<'a> {
                         }
                         if let Some((a, b)) = *taken {
                             let part = self.bytes(a, b);
-                            out.push(lexed_kind(part), &String::from_utf8_lossy(part), Some(a), u32::MAX);
+                            let at = out.push(lexed_kind(part), &String::from_utf8_lossy(part), Some(a), u32::MAX);
+                            if group_start.is_none() {
+                                group_start = Some(at as usize);
+                            }
                         }
+                        let group_start = group_start.unwrap_or(out.s.len() + 1);
                         // a fragment of one of these kinds stays one token tree where the
                         // expansion is matched again (`$i:item` forwarded to `$t:tt`)
                         let opaque = !wrap && !matches!(f, Frag::Ident | Frag::Lifetime | Frag::Tt);
@@ -5154,19 +5898,17 @@ impl<'a> Parser<'a> {
                             out.metas.push((start, *var_pos, end - start));
                         }
                     }
-                    Some(Bind::Seq(_)) => return Err(format!("`${}` is still repeating here -- use it inside `$( .. )*`", v)),
-                    // not a macro variable: `$x` literally (rare; keeps the text)
+                    Some(Bind::Seq(_)) => return Err(format!("`${}` is still repeating here -- use it inside `$( .. )*`", var_names[*var])),
                     None => {
+                        let v = &var_names[*var];
                         out.push(T::Dollar, "$", None, u32::MAX);
                         out.push(crate::lexer::keyword(v.as_bytes(), self.edition).unwrap_or(T::Ident), v, None, u32::MAX);
                     }
                 },
-                TNode::Rep(inner, sep, _) => {
-                    let mut names = Vec::new();
-                    tvars_of(inner, &mut names);
+                CompiledTNode::Rep { inner, sep, drivers } => {
                     let mut count = None;
-                    for nm in &names {
-                        if let Some(Bind::Seq(v)) = Self::lookup_bind(binds, nm, idx) {
+                    for &var in drivers.iter() {
+                        if let Some(Bind::Seq(v)) = Self::lookup_bind(binds, var, idx) {
                             count = Some(v.len());
                             break;
                         }
@@ -5182,7 +5924,7 @@ impl<'a> Parser<'a> {
                             }
                         }
                         idx.push(k);
-                        self.transcribe(inner, binds, idx, krate_path, out)?;
+                        self.transcribe(inner, var_names, binds, idx, krate_path, out)?;
                         idx.pop();
                     }
                 }
@@ -5203,14 +5945,18 @@ impl<'a> Parser<'a> {
         }
         // (index of the token the docs precede, inner, text)
         let mut docs: Vec<(usize, bool, Vec<u8>)> = Vec::new();
+        let mut prev_hi = self.toks.at(lo - 1).hi;
         for j in lo..=hi {
-            let (prev, t) = (self.toks.at(j - 1), self.toks.at(j));
-            if prev.hi < t.lo {
-                let gap = self.bytes(prev.hi, t.lo);
-                if gap.windows(2).any(|w| w == b"//" || w == b"/*") {
+            let t = self.toks.at(j);
+            // Any doc comment (`///`, `//!`, `/**..*/`, `/*!..*/`) is at least 3 bytes; skip
+            // 0..2 byte whitespace gaps (e.g. 1-byte spaces in transcribed TT-muncher expansions).
+            if t.lo >= prev_hi.saturating_add(3) {
+                let gap = self.bytes(prev_hi, t.lo);
+                if gap.contains(&b'/') && gap.windows(3).any(|w| matches!(w, b"///" | b"//!" | b"/**" | b"/*!")) {
                     crate::pm_tokens::for_each_gap_doc(gap, |d| docs.push((j, d.inner, d.text.to_vec())));
                 }
             }
+            prev_hi = t.hi;
         }
         if docs.is_empty() {
             return (lo, hi);
@@ -5260,17 +6006,21 @@ impl<'a> Parser<'a> {
         // the definition's edition decides which tokens can begin an `expr` (rustc: the
         // metavariable's span edition)
         let edition = if def.edition == 0 { self.edition } else { def.edition };
+        let compiled = def.input.as_ref().map(|i| &*i.compiled);
+        let mut scratch = ParseTtScratch::default();
         let mut best_failure = None;
         for (arm, (matcher, body)) in def.arms.iter().enumerate() {
             // rustc_expand mbe/macro_rules.rs: try_match_macro starts each arm with
             // a fresh parser. A failed arm must not leave grammar-split tokens behind.
             let undo = self.tok_undo.len();
-            let mut locs = Vec::new();
-            compute_locs(matcher, &mut locs, &mut 0, 0);
-            locs.push(MLoc::Eof);
+            let owned;
+            let compiled_arm = match compiled.and_then(|c| c.get(arm)) {
+                Some(c) => c,
+                None => { owned = compile_arm(matcher, body); &owned }
+            };
             // Failure: the next arm; an error (a fragment that did not parse, an ambiguity)
             // ends the call, as rustc's ErrorReported / Error do
-            let binds = match self.parse_tt(&locs, &def.name, edition, lo, hi) {
+            let binds = match self.parse_tt(compiled_arm, &def.name, edition, lo, hi, &mut scratch) {
                 Ok(ArmMatch::Matched(binds)) => Some(binds),
                 Ok(ArmMatch::Failed { index, vis_taken }) => {
                     let position = (index, vis_taken);
@@ -5293,9 +6043,9 @@ impl<'a> Parser<'a> {
                 // tokens can become the body of a macro another crate expands (a nested
                 // `macro_rules!`, or tokens passed on to a macro that defines one). `crate` would
                 // name the crate expanding that macro.
-                let krate_path = format!("__relax_crate_{}", def.krate);
+                let krate_path = if compiled_arm.has_crate { format!("__relax_crate_{}", def.krate) } else { String::new() };
                 let mut out = Transcript { edition: self.edition, ..Default::default() };
-                let result = self.transcribe(body, &binds, &mut Vec::new(), &krate_path, &mut out);
+                let result = self.transcribe(&compiled_arm.body, &compiled_arm.var_names, &binds, &mut Vec::new(), &krate_path, &mut out);
                 self.restore_match_tokens(undo);
                 result.map_err(|msg| RulesError { at: None, msg })?;
                 out.s.push(' ');
@@ -5346,6 +6096,28 @@ pub struct Transcript {
     empty_vis: u32,
 }
 
+/// Whether punctuation token `prev` followed immediately by punctuation whose first byte is
+/// `next_first` still lexes as two separate tokens (exact match for `relax-lex`'s maximal-munch
+/// punctuation rules and `//` / `/*` comment starts).
+#[inline]
+fn punct_can_join(prev: T, next_first: u8) -> bool {
+    !match prev {
+        T::Dot => next_first == b'.',
+        T::DotDot => matches!(next_first, b'.' | b'='),
+        T::Colon => next_first == b':',
+        T::Eq => matches!(next_first, b'=' | b'>'),
+        T::Not | T::Plus | T::Star | T::Percent | T::Caret => next_first == b'=',
+        T::Lt => matches!(next_first, b'<' | b'=' | b'-'),
+        T::Shl | T::Shr => next_first == b'=',
+        T::Gt => matches!(next_first, b'>' | b'='),
+        T::Minus => matches!(next_first, b'>' | b'='),
+        T::Slash => matches!(next_first, b'/' | b'*' | b'='),
+        T::And => matches!(next_first, b'&' | b'='),
+        T::Or => matches!(next_first, b'|' | b'='),
+        _ => false,
+    }
+}
+
 impl Transcript {
     /// rustc_expand mbe/transcribe.rs: a token substituted from a fragment keeps the spacing it
     /// was lexed with, and a proc macro reads it (`Spacing::Joint` before adjacent punctuation:
@@ -5355,23 +6127,32 @@ impl Transcript {
     /// a match split from one the lexer read whole (`>>`, the `0.1` of `x.0.1`) is spelled apart
     /// from its other part, as before.
     fn joins(&self, kind: T, text: &str, origin: Option<u32>) -> bool {
-        let adjacent = origin.is_some() && self.last == origin;
-        let op = |k: T| !k.is_ident_like() && !k.is_number() && !k.is_literal() && !k.is_trivia()
-            && !matches!(k, T::Eof | T::Lifetime | T::RawBody | T::OpenParen | T::CloseParen | T::OpenBracket | T::CloseBracket | T::OpenBrace | T::CloseBrace);
-        adjacent && self.toks.last().is_none_or(|prev| {
-            let splittable = (op(prev.kind) && op(kind)) || (prev.kind.is_number() && (kind == T::Dot || kind.is_ident_like()));
-            !splittable || {
-                let joined = format!("{}{}", &self.s[prev.lo as usize..prev.hi as usize], text);
-                let mut lexed = Vec::new();
-                crate::lexer::lex(joined.as_bytes(), self.edition, &mut lexed).is_ok()
-                    && matches!(&lexed[..], [a, b, ..] if a.kind == prev.kind && a.hi == prev.hi - prev.lo && b.kind == kind && b.hi as usize == joined.len())
+        if !(origin.is_some() && self.last == origin) {
+            return false;
+        }
+        let Some(&prev) = self.toks.last() else {
+            return true;
+        };
+        let is_punct = |k: T| (T::Semi as u8..=T::LArrow as u8).contains(&(k as u8));
+        if is_punct(prev.kind) && is_punct(kind) {
+            return punct_can_join(prev.kind, text.as_bytes().first().copied().unwrap_or(0));
+        }
+        if prev.kind.is_number() {
+            if kind.is_ident_like() {
+                return false;
             }
-        })
-    }
-
-    /// Where a fragment token pushed next starts.
-    fn start(&self, kind: T, text: &str, origin: Option<u32>) -> u32 {
-        self.s.len() as u32 + u32::from(!self.joins(self.classify(kind, text), text, origin))
+            if kind == T::Dot {
+                // Plain decimal integer + `.` lexes as `T::Float` (`0.` -> float), and a float
+                // ending in `.` + `.` lexes as `Int` + `..` (`1..`); other floats (`1.0`),
+                // radixed ints (`0x1`) and suffixed ints (`1u32`) stay separate.
+                let prev_bytes = &self.s.as_bytes()[prev.lo as usize..prev.hi as usize];
+                if prev.kind == T::Float {
+                    return !prev_bytes.ends_with(b".");
+                }
+                return prev.kind != T::Int || !prev_bytes.iter().all(|&c| c.is_ascii_digit() || c == b'_');
+            }
+        }
+        true
     }
 
     /// An identifier or keyword is classified by the edition of the expansion (`dyn`, `async`,
@@ -5382,7 +6163,7 @@ impl Transcript {
         } else { kind }
     }
 
-    fn push(&mut self, kind: T, t: &str, origin: Option<u32>, bp: u32) {
+    fn push(&mut self, kind: T, t: &str, origin: Option<u32>, bp: u32) -> u32 {
         let kind = self.classify(kind, t);
         if !self.joins(kind, t, origin) {
             self.s.push(' ');
@@ -5409,6 +6190,7 @@ impl Transcript {
         } else {
             self.toks.push(Tok { kind, lo: at, hi: at + t.len() as u32 });
         }
+        at
     }
 }
 
@@ -5456,14 +6238,37 @@ pub(crate) fn definition_tokens<'a>(toks: &[Tok], bytes: impl Fn(u32, u32) -> &'
     let mut out = Vec::with_capacity(toks.len());
     let mut prev = toks.first().map_or(0, |t| t.lo);
     for t in toks {
-        if prev < t.lo {
+        if t.lo >= prev.saturating_add(3) {
             let gap = bytes(prev, t.lo);
-            crate::pm_tokens::for_each_gap_doc(gap, |d| out.push(MTok {
-                kind: T::DocComment, text: String::from_utf8_lossy(&gap[d.lo..d.hi]).into_owned(), pos: prev + d.lo as u32,
-            }));
+            if gap.contains(&b'/') {
+                crate::pm_tokens::for_each_gap_doc(gap, |d| out.push(MTok {
+                    kind: T::DocComment, text: String::from_utf8_lossy(&gap[d.lo..d.hi]).into_owned(), pos: prev + d.lo as u32,
+                }));
+            }
         }
         out.push(MTok { kind: t.kind, text: String::from_utf8_lossy(bytes(t.lo, t.hi)).into_owned(), pos: t.lo });
         prev = t.hi;
+    }
+    out
+}
+
+pub(crate) fn definition_tokens_soa<'a>(toks: &crate::lexer::LexToks, lo: usize, hi: usize, bytes: impl Fn(u32, u32) -> &'a [u8]) -> Vec<MTok> {
+    let len = hi.saturating_sub(lo);
+    let mut out = Vec::with_capacity(len);
+    let mut prev = if lo < hi { toks.span_at(lo).lo } else { 0 };
+    for idx in lo..hi {
+        let kind = toks.kind_at(idx);
+        let sp = toks.span_at(idx);
+        if sp.lo >= prev.saturating_add(3) {
+            let gap = bytes(prev, sp.lo);
+            if gap.contains(&b'/') {
+                crate::pm_tokens::for_each_gap_doc(gap, |d| out.push(MTok {
+                    kind: T::DocComment, text: String::from_utf8_lossy(&gap[d.lo..d.hi]).into_owned(), pos: prev + d.lo as u32,
+                }));
+            }
+        }
+        out.push(MTok { kind, text: String::from_utf8_lossy(bytes(sp.lo, sp.hi)).into_owned(), pos: sp.lo });
+        prev = sp.hi;
     }
     out
 }
@@ -6052,6 +6857,104 @@ mod spacing_tests {
         }
         let e = expand_in(&format!("{}{call}", def.replace("expr_2021", "expr")), "pick", 2024).expect_err("expr at `_` in edition 2024");
         assert!(e.contains("local ambiguity") && e.contains("expr ('m') or 1 other option"), "{e}");
+    }
+
+    #[test]
+    fn punct_can_join_matches_lexer_for_all_pairs() {
+        let puncts: &[(T, &str)] = &[
+            (T::Semi, ";"), (T::Comma, ","), (T::Dot, "."), (T::DotDot, ".."), (T::DotDotDot, "..."),
+            (T::DotDotEq, "..="), (T::Colon, ":"), (T::PathSep, "::"), (T::RArrow, "->"),
+            (T::FatArrow, "=>"), (T::Pound, "#"), (T::Dollar, "$"), (T::Question, "?"),
+            (T::At, "@"), (T::Tilde, "~"), (T::Eq, "="), (T::EqEq, "=="), (T::Ne, "!="),
+            (T::Lt, "<"), (T::Le, "<="), (T::Gt, ">"), (T::Ge, ">="), (T::Shl, "<<"),
+            (T::Shr, ">>"), (T::ShlEq, "<<="), (T::ShrEq, ">>="), (T::Plus, "+"),
+            (T::Minus, "-"), (T::Star, "*"), (T::Slash, "/"), (T::Percent, "%"),
+            (T::Caret, "^"), (T::Not, "!"), (T::And, "&"), (T::Or, "|"), (T::AndAnd, "&&"),
+            (T::OrOr, "||"), (T::PlusEq, "+="), (T::MinusEq, "-="), (T::StarEq, "*="),
+            (T::SlashEq, "/="), (T::PercentEq, "%="), (T::CaretEq, "^="), (T::AndEq, "&="),
+            (T::OrEq, "|="), (T::LArrow, "<-"),
+        ];
+        assert_eq!(puncts.len(), (T::LArrow as u8 - T::Semi as u8 + 1) as usize);
+        let mut lexed = Vec::new();
+        for &(ak, at) in puncts {
+            for &(bk, bt) in puncts {
+                let joined = format!(" {at}{bt}");
+                lexed.clear();
+                let expected = crate::lexer::lex(joined.as_bytes(), 2024, &mut lexed).is_ok()
+                    && matches!(&lexed[..], [a, b, ..] if a.kind == ak && a.hi as usize == 1 + at.len() && b.kind == bk && b.hi as usize == joined.len());
+                let got = punct_can_join(ak, bt.as_bytes()[0]);
+                assert_eq!(got, expected, "pair ({at:?}, {bt:?})");
+            }
+        }
+    }
+
+    #[test]
+    fn cow_collections_preserve_semantics_and_codec_wire_format() {
+        use crate::crate_image::{decode, encode};
+        let mut map: CowMap<String, CowVec<u32>, 16> = CowMap::default();
+        let mut plain: HashMap<String, Vec<u32>> = HashMap::default();
+        for i in 0..80u32 {
+            let k = format!("k_{i}");
+            map.entry(k.clone()).or_default().push(i);
+            plain.entry(k).or_default().push(i);
+        }
+        let snap = map.clone();
+        map.entry("k_5".into()).or_default().push(999);
+        assert_eq!(&*snap["k_5"], &[5]);
+        assert_eq!(&*map["k_5"], &[5, 999]);
+        // `CowVec::retain` when shared and nothing drops keeps the backing Arc intact.
+        let mut cv = snap["k_5"].clone();
+        let before = std::sync::Arc::as_ptr(&cv.0);
+        cv.retain(|&x| x == 5);
+        assert_eq!(std::sync::Arc::as_ptr(&cv.0), before);
+        cv.retain(|&x| x != 5);
+        assert!(cv.is_empty());
+        assert_eq!(&*snap["k_5"], &[5]);
+        // Wire format of CowMap/CowVec matches plain HashMap/Vec byte-for-byte.
+        assert_eq!(encode(&snap), encode(&plain));
+        let round: CowMap<String, CowVec<u32>, 16> = decode(&encode(&snap)).unwrap();
+        assert_eq!(encode(&round), encode(&plain));
+
+        let mut set: CowSet<String, 8> = CowSet::default();
+        let mut plain_set: crate::fxhash::HashSet<String> = Default::default();
+        for i in 0..40u32 {
+            let k = format!("s_{i}");
+            assert!(set.insert(k.clone()));
+            assert!(!set.insert(k.clone()));
+            plain_set.insert(k);
+        }
+        let set_snap = set.clone();
+        assert!(set.remove("s_7"));
+        assert!(set_snap.contains("s_7"));
+        assert!(!set.contains("s_7"));
+        assert_eq!(encode(&set_snap), encode(&plain_set));
+        let set_round: CowSet<String, 8> = decode(&encode(&set_snap)).unwrap();
+        assert_eq!(encode(&set_round), encode(&plain_set));
+    }
+
+    #[test]
+    fn tt_muncher_and_nested_repetitions_expand_correctly() {
+        let src = r#"
+            macro_rules! sum_pairs {
+                ($($($x:expr),+);* $(;)?) => {
+                    [ $( [ $($x),+ ] ),* ]
+                };
+            }
+            sum_pairs!(1, 2; 3, 4, 5;)
+        "#;
+        let (s, _) = expand_in(src, "sum_pairs", 2021).unwrap();
+        assert!(s.contains("[ [ 1 , 2 ] , [ 3 , 4 , 5 ] ]"), "{s}");
+        let munch_src = r#"
+            macro_rules! munch {
+                (@acc [$($out:expr),*] ) => { [$($out),*] };
+                (@acc [$($out:expr),*] $head:expr $(, $tail:tt)*) => {
+                    munch!(@acc [$($out,)* $head] $($tail),*)
+                };
+            }
+            munch!(@acc [1] 2, 3, 4)
+        "#;
+        let (ms, _) = expand_in(munch_src, "munch", 2021).unwrap();
+        assert!(ms.contains("munch ! ( @ acc [ 1 , 2 ] 3 , 4 )"), "{ms}");
     }
 }
 

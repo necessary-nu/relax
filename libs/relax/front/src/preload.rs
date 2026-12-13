@@ -164,12 +164,10 @@ struct Job {
     krate: u32,
     path: String,
     mod_path: String,
-    src: Vec<u8>,
-    toks: Vec<Tok>,
-    /// a skeleton lex's `T::LazyBody` tokens and their flags (`lexer::lex_skeleton_into`)
-    lazy_meta: Vec<crate::lexer::LazyBodyTok>,
+    src: ScanBytes,
+    src_len: usize,
+    toks: ScanToks,
     ctx: Arc<CrateCtx>,
-
 }
 
 /// Prepared without the pool lock, installed in crate order under that lock.
@@ -273,8 +271,9 @@ struct PoolState {
     found_by: HashMap<ScanKey, ScanKey>,
     /// per crate: scans queued or running
     scan_left: Vec<usize>,
-    /// per crate: each file's scan and its skeleton lex's lazy bodies (scan_file)
-    scanned: Vec<HashMap<ScanKey, Option<(Scanned, Vec<crate::lexer::LazyBodyTok>)>>>,
+    /// per crate: each file's scan, plus its SoA `LexToks` on the default preload path
+    /// (carrying `lazy_meta` directly so `parse_job` needs no AoS->SoA conversion)
+    scanned: Vec<HashMap<ScanKey, Option<(Scanned, Option<crate::lexer::LexToks>)>>>,
     /// One publisher owns the table outside the queue lock until its crate commits.
     publishing: bool,
     /// crates whose definitions and parse jobs are out, in load order
@@ -643,7 +642,7 @@ impl Pool {
                     continue;
                 }
                 st.job_seq += 1;
-                let priority = (ci as u32, std::cmp::Reverse(job.src.len()), st.job_seq);
+                let priority = (ci as u32, std::cmp::Reverse(job.src_len), st.job_seq);
                 st.jobs.insert(priority, job);
             }
             for (path, file) in publication.done { st.done.insert((ci as u32, path), Parsed { file, pre_defs: None }); }
@@ -664,7 +663,7 @@ impl Pool {
     }
 
     fn publish_inner(&self, ci: usize, table: &mut MacroTable,
-        mut scanned: HashMap<ScanKey, Option<(Scanned, Vec<crate::lexer::LazyBodyTok>)>>,
+        mut scanned: HashMap<ScanKey, Option<(Scanned, Option<crate::lexer::LexToks>)>>,
         image: Option<crate::crate_image::CrateImage>, valid: bool) -> Publication {
         let c = &self.crates[ci];
         let _profile = crate::load_profile::span(self.cfg(ci).session.runtime.profile, "publish", &c.name);
@@ -683,7 +682,8 @@ impl Pool {
             if c.name == "core" {
                 table.s2_fmt = crate::vfs::exists(std::path::Path::new(&c.root).parent().unwrap_or(std::path::Path::new("")).join("fmt/mod.rs"));
             }
-            for d in &image.ahead.defs {
+            for d in &mut image.ahead.defs {
+                crate::macros::ensure_compiled(d);
                 table.push(d.clone());
             }
             table.add_crate(c.name.clone(), image.ahead.mods.clone());
@@ -704,7 +704,7 @@ impl Pool {
         for (e, n) in &c.deps {
             cmods.externs.insert(e.clone(), n.clone());
         }
-        let mut lexed: Vec<(String, Vec<u8>, Vec<Tok>, Vec<crate::lexer::LazyBodyTok>)> = Vec::new();
+        let mut lexed: Vec<(String, u128, ScanBytes, usize, ScanToks)> = Vec::new();
         let replay = crate::load_profile::span(self.cfg(ci).session.runtime.profile, "publish-replay", &c.name);
         while let Some((path, dir, mpath)) = stack.pop() {
             if !walked.insert((path.clone(), mpath.clone())) {
@@ -716,16 +716,20 @@ impl Pool {
             if first {
                 seen.insert(path.clone(), mpath.clone());
             }
-            let (s, lazy_meta) = match scanned.remove(&(ci, path.clone(), dir, mpath)) {
+            let (s, soa) = match scanned.remove(&(ci, path.clone(), dir, mpath)) {
                 Some(Some(s)) => s,
                 // (a file that includes itself: the scan stopped at the repeat)
                 _ if !first => continue,
                 _ => { complete = false; continue; }
             };
-            if first {
-                inputs.push((path.clone(), crate::crate_image::file_hash(&path, &s.src[..s.src_len])));
+            let hash = if first {
+                let h = crate::crate_image::file_hash(&path, &s.src[..s.src_len]);
+                inputs.push((path.clone(), h));
                 inputs.extend(s.included);
-            }
+                h
+            } else {
+                0
+            };
             probes.extend(s.probes);
             if path == c.root && s.recursion_limit.is_some() {
                 cmods.recursion_limit = s.recursion_limit;
@@ -768,7 +772,11 @@ impl Pool {
             // Stack traversal must publish sibling definitions in source order.
             stack.extend(s.children.into_iter().rev());
             if first && !self.demand_plan.as_ref().is_some_and(|p| p.skips_at(Some(ci + self.plan_offset), &c.root, self.cfg(ci).holds("test"), &path)) {
-                lexed.push((path, s.src[..s.src_len].to_vec(), s.toks.into_vec(), lazy_meta));
+                let toks = match soa {
+                    Some(lt) => ScanToks::Soa(lt),
+                    None => ScanToks::Aos(s.toks.into_vec()),
+                };
+                lexed.push((path, hash, s.src, s.src_len, toks));
             }
         }
         if c.name == "core" {
@@ -793,7 +801,7 @@ impl Pool {
         let mut done = Vec::new();
         if let Some(previous) = &self.previous[ci] {
             let _reuse = crate::load_profile::span(self.cfg(ci).session.runtime.profile, "publish-previous-images", &c.name);
-            lexed.retain(|(path, src, _, _)| match previous(path, crate::crate_image::file_hash(path, src), &seen[path]) {
+            lexed.retain(|(path, hash, _, _, _)| match previous(path, *hash, &seen[path]) {
                 Some(x) => { done.push((path.clone(), x)); false }
                 None => true,
             });
@@ -801,12 +809,15 @@ impl Pool {
         }
         if self.parse {
             let ctx = Arc::new(CrateCtx { context: self.contexts[ci].clone(), name: c.name.clone(), edition: c.edition, cfg: self.cfg(ci).clone(), table: Arc::new(table.clone()), world: world_state() });
-            for (path, src, toks, lazy_meta) in lexed {
+            for (path, _, src, src_len, toks) in lexed {
                 let mod_path = seen[&path].clone();
-                jobs.push(Job { krate: ci as u32, path, mod_path, src, toks, lazy_meta, ctx: ctx.clone() });
+                jobs.push(Job { krate: ci as u32, path, mod_path, src, src_len, toks, ctx: ctx.clone() });
             }
         } else {
-            prelexed = lexed;
+            prelexed = lexed.into_iter().map(|(path, _, src, src_len, toks)| {
+                let (aos, lazy_meta) = toks.into_aos_and_meta();
+                (path, src.into_vec_len(src_len), aos, lazy_meta)
+            }).collect();
         }
         drop(snapshot);
         let _inputs = crate::load_profile::span(self.cfg(ci).session.runtime.profile, "publish-inputs", &c.name);
@@ -910,7 +921,7 @@ impl Drop for OwnedPlan {
 /// finished parse's image is written here, by the thread that made it (Program::write_image): the
 /// loader no longer encodes the files it publishes as they are, and their arrays leave the heap now.
 fn parse_job(lazy_auto: bool, job: Job, in_scope: bool, sink: Option<&Arc<dyn crate::parser::ImageSink>>) -> ((u32, String), Parsed) {
-    let Job { krate, path, mod_path, src, toks, lazy_meta, ctx } = job;
+    let Job { krate, path, mod_path, src, src_len, toks, ctx } = job;
     struct World((bool, bool));
     impl Drop for World {
         fn drop(&mut self) { crate::macro_reg::set_in_world(self.0 .0); crate::macro_reg::set_world_builder(self.0 .1); }
@@ -919,6 +930,7 @@ fn parse_job(lazy_auto: bool, job: Job, in_scope: bool, sink: Option<&Arc<dyn cr
     crate::macro_reg::set_in_world(ctx.world.0);
     crate::macro_reg::set_world_builder(ctx.world.1);
     crate::why::event("parse", &path, 0, "", None);
+    let src = src.into_vec_len(src_len);
     let src_len = src.len();
     let t = std::time::Instant::now();
     if trace() && crate::memstat::enabled() { eprintln!("boot-trace-job-start: {} {} src={}KB", ctx.name, path, src_len >> 10); }
@@ -926,8 +938,8 @@ fn parse_job(lazy_auto: bool, job: Job, in_scope: bool, sink: Option<&Arc<dyn cr
     let (live0, peak) = (crate::memstat::thread_live(), crate::memstat::peak_start());
     let bctx = std::rc::Rc::new(crate::builtins::FileCtx::new(&ctx.name, &path, &mod_path, &ctx.cfg));
     let (r, derive_failures) = crate::macro_reg::capture_derive_failures(|| {
-        // the scan's rows become the parser's columns here, on the worker
-        ctx.context.parse_input(src, Some(crate::lexer::LexToks::from_aos_with_meta(&toks, lazy_meta)), ctx.edition, Some(crate::macros::MacroScope::new(ctx.table.clone())), bctx, lazy_auto)
+        // Default scans already lex directly into SoA `LexToks` with `lazy_meta` (zero copy).
+        ctx.context.parse_input(src, Some(toks.into_soa()), ctx.edition, Some(crate::macros::MacroScope::new(ctx.table.clone())), bctx, lazy_auto)
     });
     PARSE_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     if trace() && crate::memstat::enabled() {
@@ -1081,6 +1093,93 @@ impl From<&crate::source::SourceBytes> for ScanBytes {
     }
 }
 
+impl ScanBytes {
+    fn into_vec_len(self, len: usize) -> Vec<u8> {
+        match self {
+            Self::Owned(mut v) => { v.truncate(len); v }
+            Self::Mapped(s) => s[..len.min(s.len())].to_vec(),
+            Self::Shared(a) => a[..len.min(a.len())].to_vec(),
+            Self::SharedPrefix(a, n) => a[..len.min(n).min(a.len())].to_vec(),
+        }
+    }
+}
+
+/// Tokens produced by prescan: SoA `LexToks` on the default preload path (moved directly into
+/// `Parser` with zero AoS->SoA copy), or AoS `Vec<Tok>` when `rs_lazy`/outline reuse requires `&[Tok]`.
+#[derive(Clone)]
+enum ScanToks {
+    Soa(crate::lexer::LexToks),
+    Aos(Vec<Tok>),
+}
+
+impl ScanToks {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Soa(t) => t.len(),
+            Self::Aos(v) => v.len(),
+        }
+    }
+    #[inline]
+    fn kind_at(&self, i: usize) -> T {
+        match self {
+            Self::Soa(t) => t.kind_at(i),
+            Self::Aos(v) => v[i].kind,
+        }
+    }
+    #[inline]
+    fn lo_at(&self, i: usize) -> u32 {
+        match self {
+            Self::Soa(t) => t.span_at(i).lo,
+            Self::Aos(v) => v[i].lo,
+        }
+    }
+    #[inline]
+    fn hi_at(&self, i: usize) -> u32 {
+        match self {
+            Self::Soa(t) => t.span_at(i).hi,
+            Self::Aos(v) => v[i].hi,
+        }
+    }
+    #[inline]
+    fn at(&self, i: usize) -> Tok {
+        match self {
+            Self::Soa(t) => t.at(i),
+            Self::Aos(v) => v[i],
+        }
+    }
+    fn into_soa(self) -> crate::lexer::LexToks {
+        match self {
+            Self::Soa(t) => t,
+            Self::Aos(v) => crate::lexer::LexToks::from_aos(&v),
+        }
+    }
+    fn into_aos_and_meta(self) -> (Vec<Tok>, Vec<crate::lexer::LazyBodyTok>) {
+        match self {
+            Self::Soa(mut t) => {
+                let meta = std::mem::take(&mut t.lazy_meta);
+                (t.to_aos(), meta)
+            }
+            Self::Aos(v) => (v, Vec::new()),
+        }
+    }
+}
+
+struct ScanToksSrc<'a> {
+    src: &'a [u8],
+    toks: &'a ScanToks,
+}
+
+impl crate::cfg::SourceTokens for ScanToksSrc<'_> {
+    #[inline]
+    fn token(&self, i: u32) -> Tok { self.toks.at(i as usize) }
+    #[inline]
+    fn bytes(&self, lo: u32, hi: u32) -> &[u8] {
+        let n = self.src.len();
+        &self.src[(lo as usize).min(n)..(hi as usize).min(n)]
+    }
+}
+
 /// A scanned file: source, tokens, its `macro_rules!` definitions in token order and the
 /// module files it declares (path, dir for their `mod x;`, module path).
 #[derive(Clone)]
@@ -1129,22 +1228,23 @@ thread_local! {
 /// included file's and owns it).
 fn scan_included(path: &str, mpath: &str, krate: &str, edition: u16, cfg: &CfgSet, context: &crate::source_context::Context, surface: ScanSurface) -> Option<(u128, Scanned)> {
     if INCLUDING.with(|c| c.borrow().iter().any(|p| p == path)) { return None; }
-    let src = context.read_source(path).ok()?.src.to_vec();
+    let src = ScanBytes::from(&context.read_source(path).ok()?.src);
+    let src_len = src.len();
     let hash = crate::crate_image::file_hash(path, &src);
-    let mut toks = Vec::with_capacity(src.len() / 4);
-    crate::lexer::lex(&src, edition, &mut toks).ok()?;
+    let mut toks = crate::lexer::LexToks::with_capacity(src_len / 6);
+    crate::lexer::lex_soa(&src, edition, &mut toks).ok()?;
     INCLUDING.with(|c| c.borrow_mut().push(path.to_string()));
-    let s = scan_tokens(path, crate::program::dir_of(path), mpath, krate, edition, cfg, src.len(), src.into(), toks, context, surface);
+    let s = scan_tokens_inner(path, crate::program::dir_of(path), mpath, krate, edition, cfg, src_len, src, ScanToks::Soa(toks), context, surface).map(|(s, _)| s);
     INCLUDING.with(|c| { c.borrow_mut().pop(); });
     Some((hash, s?))
 }
 
 /// The bindings of a `use` tree in tokens `lo..hi` (after `use`, before `;`) under `prefix`.
 /// The `;` of the `use` item at `toks[at]`; None when what follows is no use tree.
-fn use_item_end(toks: &[Tok], at: usize) -> Option<usize> {
+fn use_item_end(toks: &ScanToks, at: usize) -> Option<usize> {
     let mut depth = 0u32;
-    for (j, t) in toks.iter().enumerate().skip(at + 1) {
-        match t.kind {
+    for j in (at + 1)..toks.len() {
+        match toks.kind_at(j) {
             T::Semi => return (depth == 0).then_some(j),
             T::OpenBrace => depth += 1,
             T::CloseBrace => depth = depth.checked_sub(1)?,
@@ -1153,6 +1253,25 @@ fn use_item_end(toks: &[Tok], at: usize) -> Option<usize> {
         }
     }
     None
+}
+
+/// Matching closing delimiter for an opener at `open` in `toks`.
+fn close_delim_scan(toks: &ScanToks, open: usize) -> usize {
+    let mut d = 0i32;
+    let mut j = open;
+    let n = toks.len();
+    while j < n {
+        match toks.kind_at(j) {
+            T::OpenParen | T::OpenBracket | T::OpenBrace => d += 1,
+            T::CloseParen | T::CloseBracket | T::CloseBrace => {
+                d -= 1;
+                if d == 0 { return j; }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    n
 }
 
 /// Read the visibility immediately before this item. Block imports have no
@@ -1165,7 +1284,6 @@ fn scan_vis(src: &[u8], toks: &[Tok], i: usize, module_level: bool) -> crate::ma
         T::CloseParen => {}
         _ => return UseVis::Private,
     }
-    // Visibility paths contain no nested delimiters.
     let mut open = i - 1;
     while open > 0 {
         open -= 1;
@@ -1212,6 +1330,140 @@ fn scan_vis(src: &[u8], toks: &[Tok], i: usize, module_level: bool) -> crate::ma
         }
     }
     UseVis::In(path)
+}
+
+fn scan_vis_scan(src: &[u8], toks: &ScanToks, i: usize, module_level: bool) -> crate::macros::UseVis {
+    use crate::macros::UseVis;
+    if !module_level || i == 0 { return UseVis::Private; }
+    match toks.kind_at(i - 1) {
+        T::KwPub => return UseVis::Pub,
+        T::CloseParen => {}
+        _ => return UseVis::Private,
+    }
+    // Visibility paths contain no nested delimiters.
+    let mut open = i - 1;
+    while open > 0 {
+        open -= 1;
+        match toks.kind_at(open) {
+            T::OpenParen => break,
+            T::KwIn | T::KwCrate | T::KwSuper | T::KwSelfValue | T::PathSep | T::Ident | T::RawIdent => {}
+            _ => return UseVis::Private,
+        }
+    }
+    if open == 0 || toks.kind_at(open - 1) != T::KwPub { return UseVis::Private; }
+    let mut lo = open + 1;
+    let hi = i - 1;
+    if lo < hi && toks.kind_at(lo) == T::KwIn {
+        lo += 1;
+    } else if hi - lo != 1 {
+        return UseVis::Private;
+    } else {
+        return match toks.kind_at(lo) {
+            T::KwCrate => UseVis::Crate,
+            T::KwSuper => UseVis::Super,
+            _ => UseVis::Private,
+        };
+    }
+    if hi - lo == 1 {
+        match toks.kind_at(lo) {
+            T::KwCrate => return UseVis::Crate,
+            T::KwSuper => return UseVis::Super,
+            T::KwSelfValue => return UseVis::Private,
+            _ => {}
+        }
+    }
+    let mut path = Vec::new();
+    if lo < hi && toks.kind_at(lo) == T::PathSep {
+        path.push(String::new());
+        lo += 1;
+    }
+    let len = hi - lo;
+    if len == 0 || len % 2 == 0 { return UseVis::Private; }
+    for j in 0..len {
+        let idx = lo + j;
+        let k = toks.kind_at(idx);
+        if j % 2 == 1 {
+            if k != T::PathSep { return UseVis::Private; }
+        } else if matches!(k, T::Ident | T::RawIdent | T::KwCrate | T::KwSuper | T::KwSelfValue) {
+            let t = toks.at(idx);
+            path.push(String::from_utf8_lossy(&src[t.lo as usize..t.hi as usize]).trim_start_matches("r#").to_string());
+        } else {
+            return UseVis::Private;
+        }
+    }
+    UseVis::In(path)
+}
+
+fn use_tree_scan(text: &dyn Fn(usize) -> String, toks: &ScanToks, lo: usize, hi: usize, prefix: &[String], module: &str, vis: &crate::macros::UseVis, out: &mut Vec<crate::macros::UseItem>) {
+    let mut path: Vec<String> = prefix.to_vec();
+    let mut i = lo;
+    if i < hi && toks.kind_at(i) == T::PathSep && prefix.is_empty() {
+        path.push(String::new());
+        i += 1;
+    }
+    while i < hi {
+        match toks.kind_at(i) {
+            T::OpenBrace => {
+                let mut d = 0i32;
+                let mut s = i + 1;
+                let mut k = i;
+                while k < hi {
+                    match toks.kind_at(k) {
+                        T::OpenBrace => d += 1,
+                        T::CloseBrace => {
+                            d -= 1;
+                            if d == 0 {
+                                if k > s {
+                                    use_tree_scan(text, toks, s, k, &path, module, vis, out);
+                                }
+                                break;
+                            }
+                        }
+                        T::Comma if d == 1 => {
+                            if k > s {
+                                use_tree_scan(text, toks, s, k, &path, module, vis, out);
+                            }
+                            s = k + 1;
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                return;
+            }
+            T::Star => {
+                out.push(crate::macros::UseItem { module: module.to_string(), path, bind: None, vis: vis.clone() });
+                return;
+            }
+            T::PathSep => i += 1,
+            _ => {
+                let t = text(i);
+                if t == "as" {
+                    if i + 1 < hi {
+                        let b = text(i + 1);
+                        if b != "_" && !path.is_empty() {
+                            let last = path.last().cloned().unwrap_or_default();
+                            let p = if last == "self" { path[..path.len() - 1].to_vec() } else { path.clone() };
+                            out.push(crate::macros::UseItem { module: module.to_string(), path: p, bind: Some(b), vis: vis.clone() });
+                        }
+                    }
+                    return;
+                }
+                path.push(t);
+                i += 1;
+            }
+        }
+    }
+    if let Some(last) = path.last().cloned() {
+        if last == "self" {
+            if path.len() >= 2 {
+                let b = path[path.len() - 2].clone();
+                out.push(crate::macros::UseItem { module: module.to_string(), path: path[..path.len() - 1].to_vec(), bind: Some(b), vis: vis.clone() });
+            }
+        } else if !last.is_empty() {
+            out.push(crate::macros::UseItem { module: module.to_string(), path, bind: Some(last), vis: vis.clone() });
+        }
+    }
 }
 
 pub(crate) fn use_tree(text: &dyn Fn(usize) -> String, toks: &[Tok], lo: usize, hi: usize, prefix: &[String], module: &str, vis: &crate::macros::UseVis, out: &mut Vec<crate::macros::UseItem>) {
@@ -1298,8 +1550,9 @@ struct DeclAttrs {
     local_inner: bool,
 }
 
-fn decl_attrs(src: &[u8], toks: &[Tok], i: usize, cfg: &CfgSet) -> DeclAttrs {
-    let p = Src { src, plain: toks, ext: &[], parts: None };
+fn decl_attrs(src: &[u8], toks: &ScanToks, i: usize, cfg: &CfgSet) -> DeclAttrs {
+    let parts = ScanToksSrc { src, toks };
+    let p = Src { src, plain: &[], ext: &[], parts: Some(&parts) };
     let attrs = crate::cfg::attrs_before(p, i, cfg);
     let mut out = DeclAttrs {
         active: crate::cfg::active(p, &attrs, cfg),
@@ -1313,7 +1566,7 @@ fn decl_attrs(src: &[u8], toks: &[Tok], i: usize, cfg: &CfgSet) -> DeclAttrs {
         let hi = attr.toks.hi as usize;
         if lo >= hi { continue; }
         match crate::cfg::tok_str(p, lo) {
-            b"path" if lo + 2 < hi && toks[lo + 1].kind == T::Eq => {
+            b"path" if lo + 2 < hi && toks.kind_at(lo + 1) == T::Eq => {
                 out.path = Some(String::from_utf8_lossy(crate::cfg::tok_str(p, lo + 2)).trim_matches('"').to_string());
             }
             b"macro_use" => out.macro_use = true,
@@ -1353,22 +1606,57 @@ fn inner_attrs(src: &[u8], toks: &[Tok], cfg: &CfgSet) -> Vec<Attr> {
     crate::cfg::expand_cfg_attr_list(Src { src, plain: toks, ext: &[], parts: None }, &attrs, cfg)
 }
 
+fn inner_attrs_scan(src: &[u8], toks: &ScanToks, start: usize, cfg: &CfgSet) -> Vec<Attr> {
+    let mut attrs = Vec::new();
+    let mut i = start;
+    let n = toks.len();
+    while i + 2 < n && toks.kind_at(i) == T::Pound && toks.kind_at(i + 1) == T::Not && toks.kind_at(i + 2) == T::OpenBracket {
+        let mut d = 0i32;
+        let mut j = i + 2;
+        while j < n {
+            match toks.kind_at(j) {
+                T::OpenBracket => d += 1,
+                T::CloseBracket => {
+                    d -= 1;
+                    if d == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        attrs.push(Attr { inner: true, toks: TokRange { lo: (i + 3) as u32, hi: j as u32 } });
+        i = j + 1;
+    }
+    let parts = ScanToksSrc { src, toks };
+    crate::cfg::expand_cfg_attr_list(Src { src, plain: &[], ext: &[], parts: Some(&parts) }, &attrs, cfg)
+}
+
 /// The file's leading inner attributes (`#![..]`) hold their #[cfg]s.
 pub fn file_cfg_active(src: &[u8], toks: &[Tok], cfg: &CfgSet) -> bool {
     let attrs = inner_attrs(src, toks, cfg);
     crate::cfg::active(Src { src, plain: toks, ext: &[], parts: None }, &attrs, cfg)
 }
 
-fn inner_macro_use(src: &[u8], toks: &[Tok], cfg: &CfgSet) -> bool {
-    let p = Src { src, plain: toks, ext: &[], parts: None };
-    inner_attrs(src, toks, cfg).iter().any(|a| a.toks.hi > a.toks.lo && crate::cfg::tok_str(p, a.toks.lo as usize) == b"macro_use")
+fn file_cfg_active_scan(src: &[u8], toks: &ScanToks, start: usize, cfg: &CfgSet) -> bool {
+    let attrs = inner_attrs_scan(src, toks, start, cfg);
+    let parts = ScanToksSrc { src, toks };
+    crate::cfg::active(Src { src, plain: &[], ext: &[], parts: Some(&parts) }, &attrs, cfg)
 }
 
-/// A file's scan, with its skeleton lex's lazy bodies and their flags (the parse job reads them
-/// and scans no body again).
-fn scan_file(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cfg: &CfgSet, context: &crate::source_context::Context) -> Option<(Scanned, Vec<crate::lexer::LazyBodyTok>)> {
+fn inner_macro_use_scan(src: &[u8], toks: &ScanToks, start: usize, cfg: &CfgSet) -> bool {
+    let parts = ScanToksSrc { src, toks };
+    let p = Src { src, plain: &[], ext: &[], parts: Some(&parts) };
+    inner_attrs_scan(src, toks, start, cfg).iter().any(|a| a.toks.hi > a.toks.lo && crate::cfg::tok_str(p, a.toks.lo as usize) == b"macro_use")
+}
+
+/// A file's scan, with its skeleton lex's lazy bodies and their flags in SoA `LexToks`
+/// (the parse job moves them directly without an AoS->SoA copy).
+fn scan_file(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cfg: &CfgSet, context: &crate::source_context::Context) -> Option<(Scanned, Option<crate::lexer::LexToks>)> {
     let _profile = crate::load_profile::span(cfg.session.runtime.profile, "prescan", path);
-    scan_text_lexed(path, dir, mpath, krate, edition, cfg, context.read_source(path).ok()?.src.to_vec().into(), context, false)
+    let src = ScanBytes::from(&context.read_source(path).ok()?.src);
+    scan_text_lexed(path, dir, mpath, krate, edition, cfg, src, context, false)
 }
 
 fn scan_text(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cfg: &CfgSet, src: ScanBytes, context: &crate::source_context::Context) -> Option<Scanned> {
@@ -1376,40 +1664,57 @@ fn scan_text(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cfg:
 }
 
 fn scan_text_mode(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cfg: &CfgSet, src: ScanBytes, context: &crate::source_context::Context, declarations_only: bool) -> Option<Scanned> {
-    scan_text_lexed(path, dir, mpath, krate, edition, cfg, src, context, declarations_only).map(|s| s.0)
-}
-
-/// scan_text_mode, with the `lexer::LazyBodyTok`s of its skeleton lex (none for a full lex).
-fn scan_text_lexed(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cfg: &CfgSet, src: ScanBytes, context: &crate::source_context::Context, declarations_only: bool) -> Option<(Scanned, Vec<crate::lexer::LazyBodyTok>)> {
     let macro_surface = !declarations_only || cfg.session.options.rs_lazy;
     let src_len = src.len();
-    let mut toks;
-    let mut lazy_meta = Vec::new();
+    let mut toks = Vec::with_capacity(src_len / 4);
     if cfg.session.options.rs_lazy {
-        // the scan's lex: the parse's tokens, or (declarations only) the outline's input,
-        // whose cfg-active tokens the scan keeps; the outline keeps only its name index
-        toks = Vec::with_capacity(src.len() / 4);
         crate::lexer::lex(&src, edition, &mut toks).ok()?;
         let (_, active) = context.rust_outline_lexed(path, &src, edition, cfg, &toks)?;
         if declarations_only { toks = active; }
         toks.shrink_to_fit();
     } else {
         let _profile = crate::load_profile::span(cfg.session.runtime.profile, "source-lex", path);
-        toks = Vec::with_capacity(src.len() / 4);
-        if crate::parser::lazy_auto() && !declarations_only {
+        crate::lexer::lex(&src, edition, &mut toks).ok()?;
+        if declarations_only {
+            toks = lazy::demand::active_tokens(&src, &toks, cfg);
+        } else {
+            toks.shrink_to_fit();
+        }
+    }
+    scan_tokens(path, dir, mpath, krate, edition, cfg, src_len, src, toks, context, if macro_surface { ScanSurface::Macros } else { ScanSurface::Modules })
+}
+
+/// Lexes and scans `src` for `Pool::scan`. On the default preload path (`!rs_lazy && !declarations_only`),
+/// lexes directly into SoA `LexToks` (carrying `lazy_meta`) to eliminate AoS->SoA conversion copies.
+fn scan_text_lexed(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cfg: &CfgSet, src: ScanBytes, context: &crate::source_context::Context, declarations_only: bool) -> Option<(Scanned, Option<crate::lexer::LexToks>)> {
+    let macro_surface = !declarations_only || cfg.session.options.rs_lazy;
+    let src_len = src.len();
+    let toks = if cfg.session.options.rs_lazy {
+        // the scan's lex: the parse's tokens, or (declarations only) the outline's input,
+        // whose cfg-active tokens the scan keeps; the outline keeps only its name index
+        let mut toks = Vec::with_capacity(src.len() / 4);
+        crate::lexer::lex(&src, edition, &mut toks).ok()?;
+        let (_, active) = context.rust_outline_lexed(path, &src, edition, cfg, &toks)?;
+        if declarations_only { toks = active; }
+        ScanToks::Aos(toks)
+    } else if declarations_only {
+        let _profile = crate::load_profile::span(cfg.session.runtime.profile, "source-lex", path);
+        let mut toks = Vec::with_capacity(src.len() / 4);
+        crate::lexer::lex(&src, edition, &mut toks).ok()?;
+        ScanToks::Aos(lazy::demand::active_tokens(&src, &toks, cfg))
+    } else {
+        let _profile = crate::load_profile::span(cfg.session.runtime.profile, "source-lex", path);
+        if crate::parser::lazy_auto() {
             // a lazy load's parse keeps the fn bodies it can do later as one token each (W2.3a):
             // they hold no import, module, macro definition or item macro the scan reads
-            crate::lexer::lex_skeleton_into(&src, edition, &mut toks, Some(&mut lazy_meta)).ok()?;
+            ScanToks::Soa(crate::lexer::lex_skeleton_soa(&src, edition).ok()?)
         } else {
-            crate::lexer::lex(&src, edition, &mut toks).ok()?;
+            let mut toks = crate::lexer::LexToks::with_capacity(src.len() / 6);
+            crate::lexer::lex_soa(&src, edition, &mut toks).ok()?;
+            ScanToks::Soa(toks)
         }
-        toks.shrink_to_fit();
-    }
-    if declarations_only && !cfg.session.options.rs_lazy {
-        toks = lazy::demand::active_tokens(&src, &toks, cfg);
-    }
-    let scanned = scan_tokens(path, dir, mpath, krate, edition, cfg, src_len, src, toks, context, if macro_surface { ScanSurface::Macros } else { ScanSurface::Modules })?;
-    Some((scanned, lazy_meta))
+    };
+    scan_tokens_inner(path, dir, mpath, krate, edition, cfg, src_len, src, toks, context, if macro_surface { ScanSurface::Macros } else { ScanSurface::Modules })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1462,9 +1767,9 @@ pub(crate) fn new_file_imports(path: &str, mpath: &str, krate: &str, root: &str,
 }
 
 fn file_imports(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cfg: &CfgSet, src: &[u8], context: &crate::source_context::Context) -> Option<crate::macros::FileImports> {
-    let mut toks = Vec::with_capacity(src.len() / 4);
-    crate::lexer::lex(src, edition, &mut toks).ok()?;
-    let scan = scan_tokens(path, dir, mpath, krate, edition, cfg, src.len(), src.to_vec().into(), toks, context, ScanSurface::Imports)?;
+    let mut toks = crate::lexer::LexToks::with_capacity(src.len() / 6);
+    crate::lexer::lex_soa(src, edition, &mut toks).ok()?;
+    let (scan, _) = scan_tokens_inner(path, dir, mpath, krate, edition, cfg, src.len(), src.to_vec().into(), ScanToks::Soa(toks), context, ScanSurface::Imports)?;
     Some(crate::macros::FileImports { uses: scan.uses, aliases: scan.aliases, macro_use: scan.macro_use, mods: scan.mods, mod_items: scan.mod_items, inner_macro_use: scan.inner_macro_use })
 }
 
@@ -1480,6 +1785,12 @@ pub(crate) enum ScanSurface {
 fn scan_tokens(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cfg: &CfgSet, src_len: usize,
     src: ScanBytes, toks: Vec<Tok>, context: &crate::source_context::Context, surface: ScanSurface,
 ) -> Option<Scanned> {
+    scan_tokens_inner(path, dir, mpath, krate, edition, cfg, src_len, src, ScanToks::Aos(toks), context, surface).map(|(s, _)| s)
+}
+
+fn scan_tokens_inner(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cfg: &CfgSet, src_len: usize,
+    src: ScanBytes, toks: ScanToks, context: &crate::source_context::Context, surface: ScanSurface,
+) -> Option<(Scanned, Option<crate::lexer::LexToks>)> {
     // A scan of one of the macro world's crates runs for the world's builder, on whichever thread
     // takes it (a parse worker, a demand plan's discovery). A hosted item macro in it that the boot
     // world lacks (builtins.rs prescan_defs) must not wait for the world, as on the builder's own
@@ -1504,28 +1815,33 @@ fn scan_tokens(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cf
     let mut uses: Vec<crate::macros::UseItem> = Vec::new();
     let mut mods: Vec<String> = vec![mpath.to_string()];
     let mut mod_items: Vec<(String, crate::macros::ModItem)> = Vec::new();
-    if !file_cfg_active(&src, &toks, cfg) {
+    if !file_cfg_active_scan(&src, &toks, 0, cfg) {
         // `#![cfg(false)]` file: removed with its module; nothing in it counts
-        return Some(Scanned { src_len, src, toks: toks.into(), defs, children, probes, aliases, macro_use, uses, mods: Vec::new(), mod_items: Vec::new(), inner_macro_use: Vec::new(), recursion_limit: None, included: Vec::new() });
+        let (aos, soa) = match toks {
+            ScanToks::Soa(lt) => (Vec::new(), Some(lt)),
+            ScanToks::Aos(v) => (v, None),
+        };
+        return Some((Scanned { src_len, src, toks: aos.into(), defs, children, probes, aliases, macro_use, uses, mods: Vec::new(), mod_items: Vec::new(), inner_macro_use: Vec::new(), recursion_limit: None, included: Vec::new() }, soa));
     }
     let mut inner_macro_uses = Vec::new();
-    if inner_macro_use(&src, &toks, cfg) { inner_macro_uses.push(mpath.to_string()); }
+    if inner_macro_use_scan(&src, &toks, 0, cfg) { inner_macro_uses.push(mpath.to_string()); }
     let mut recursion_limit = None;
     {
         let mut i = 0;
-        while i + 5 < toks.len() && toks[i].kind == T::Pound && toks[i + 1].kind == T::Not && toks[i + 2].kind == T::OpenBracket {
+        let n = toks.len();
+        while i + 5 < n && toks.kind_at(i) == T::Pound && toks.kind_at(i + 1) == T::Not && toks.kind_at(i + 2) == T::OpenBracket {
             let mut d = 0i32;
             let mut j = i + 2;
-            while j < toks.len() {
-                match toks[j].kind {
+            while j < n {
+                match toks.kind_at(j) {
                     T::OpenBracket => d += 1,
                     T::CloseBracket => { d -= 1; if d == 0 { break; } }
                     _ => {}
                 }
                 j += 1;
             }
-            if j == i + 6 && &src[toks[i + 3].lo as usize..toks[i + 3].hi as usize] == b"recursion_limit" && toks[i + 4].kind == T::Eq {
-                if let Ok(s) = std::str::from_utf8(&src[toks[i + 5].lo as usize..toks[i + 5].hi as usize]) {
+            if j == i + 6 && &src[toks.lo_at(i + 3) as usize..toks.hi_at(i + 3) as usize] == b"recursion_limit" && toks.kind_at(i + 4) == T::Eq {
+                if let Ok(s) = std::str::from_utf8(&src[toks.lo_at(i + 5) as usize..toks.hi_at(i + 5) as usize]) {
                     recursion_limit = s.trim_matches('"').parse::<u32>().ok().or(recursion_limit);
                 }
             }
@@ -1533,20 +1849,21 @@ fn scan_tokens(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cf
         }
     }
     {
-        let text = |i: usize| -> &[u8] { &src[toks[i].lo as usize..toks[i].hi as usize] };
+        let text = |i: usize| -> &[u8] { &src[toks.lo_at(i) as usize..toks.hi_at(i) as usize] };
         let fdir = crate::program::dir_of(path).to_string();
         // inline `mod x { .. }` nesting: (brace depth inside it, its dir, its module path, active)
         let mut dirs: Vec<(u32, String, String, bool)> = vec![(0, dir.to_string(), mpath.to_string(), true)];
         let mut depth = 0u32;
         let mut i = 0;
-        while i < toks.len() {
-            let k = toks[i].kind;
+        let n = toks.len();
+        while i < n {
+            let k = toks.kind_at(i);
             match k {
                 T::OpenBrace => depth += 1,
                 T::CloseBrace => {
                     if dirs.len() > 1 && dirs.last().unwrap().0 == depth {
                         let closed = dirs.pop().unwrap();
-                        if let Some(it) = mod_items.iter_mut().rev().find(|(p, _)| *p == closed.2) { it.1.end = toks[i].hi; }
+                        if let Some(it) = mod_items.iter_mut().rev().find(|(p, _)| *p == closed.2) { it.1.end = toks.hi_at(i); }
                     }
                     depth = depth.saturating_sub(1);
                 }
@@ -1570,20 +1887,20 @@ fn scan_tokens(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cf
                     // rustc; macro calls inside that body see it -- the module's lookups also do
                     // here, which only matters if another module-level binding shadows it)
                     if attrs.active && dirs.last().map_or(true, |l| l.3) {
-                        let vis = scan_vis(&src, &toks, i, depth == dirs.last().unwrap().0);
+                        let vis = scan_vis_scan(&src, &toks, i, depth == dirs.last().unwrap().0);
                         let module = dirs.last().unwrap().2.clone();
                         let tx = |k: usize| String::from_utf8_lossy(text(k)).trim_start_matches("r#").to_string();
-                        use_tree(&tx, &toks, i + 1, j, &[], &module, &vis, &mut uses);
+                        use_tree_scan(&tx, &toks, i + 1, j, &[], &module, &vis, &mut uses);
                     }
                     if attrs.active && dirs.last().map_or(true, |l| l.3) {
                         let mut f = i + 1;
-                        while f < j && toks[f].kind == T::PathSep {
+                        while f < j && toks.kind_at(f) == T::PathSep {
                             f += 1;
                         }
                         let qual = if f < j { String::from_utf8_lossy(text(f)).into_owned() } else { String::new() };
                         let mut m = i + 1;
                         while m + 2 < j {
-                            if matches!(toks[m].kind, T::Ident | T::RawIdent) && text(m + 1) == b"as" && matches!(toks[m + 2].kind, T::Ident | T::RawIdent) {
+                            if matches!(toks.kind_at(m), T::Ident | T::RawIdent) && text(m + 1) == b"as" && matches!(toks.kind_at(m + 2), T::Ident | T::RawIdent) {
                                 let target = String::from_utf8_lossy(text(m)).trim_start_matches("r#").to_string();
                                 let alias = String::from_utf8_lossy(text(m + 2)).trim_start_matches("r#").to_string();
                                 if alias != "_" {
@@ -1598,7 +1915,7 @@ fn scan_tokens(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cf
                         let external = !matches!(qual.as_str(), "" | "std" | "core" | "alloc" | "crate" | "self" | "super");
                         if external {
                             for m in f + 1..j {
-                                let leaf = matches!(toks[m].kind, T::Ident | T::RawIdent) && (m + 1 >= j || matches!(toks[m + 1].kind, T::Comma | T::CloseBrace)) && text(m - 1) != b"as";
+                                let leaf = matches!(toks.kind_at(m), T::Ident | T::RawIdent) && (m + 1 >= j || matches!(toks.kind_at(m + 1), T::Comma | T::CloseBrace)) && text(m - 1) != b"as";
                                 if leaf {
                                     let name = String::from_utf8_lossy(text(m)).trim_start_matches("r#").to_string();
                                     if name != "self" {
@@ -1612,32 +1929,32 @@ fn scan_tokens(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cf
                 }
                 // `#[macro_use] extern crate dep;`: dep's exported macros in scope (rustc's
                 // macro_use prelude)
-                T::KwExtern if surface != ScanSurface::Modules && i + 2 < toks.len() && toks[i + 1].kind == T::KwCrate && matches!(toks[i + 2].kind, T::Ident | T::RawIdent | T::KwSelfValue) => {
+                T::KwExtern if surface != ScanSurface::Modules && i + 2 < n && toks.kind_at(i + 1) == T::KwCrate && matches!(toks.kind_at(i + 2), T::Ident | T::RawIdent | T::KwSelfValue) => {
                     let attrs = decl_attrs(&src, &toks, i, cfg);
-                    let n = String::from_utf8_lossy(text(i + 2)).trim_start_matches("r#").to_string();
+                    let n_name = String::from_utf8_lossy(text(i + 2)).trim_start_matches("r#").to_string();
                     if attrs.active && dirs.last().map_or(true, |l| l.3) {
                         // `extern crate x;` / `extern crate x as y;`: binds the crate in the module
-                        let bind = if i + 4 < toks.len() && text(i + 3) == b"as" { String::from_utf8_lossy(text(i + 4)).trim_start_matches("r#").to_string() } else { n.clone() };
-                        if n != "self" && bind != "_" {
+                        let bind = if i + 4 < n && text(i + 3) == b"as" { String::from_utf8_lossy(text(i + 4)).trim_start_matches("r#").to_string() } else { n_name.clone() };
+                        if n_name != "self" && bind != "_" {
                             let module = dirs.last().unwrap().2.clone();
-                            let vis = scan_vis(&src, &toks, i, depth == dirs.last().unwrap().0);
-                            uses.push(crate::macros::UseItem { module, path: vec![String::new(), n.clone()], bind: Some(bind), vis });
-                        } else if n == "self" && bind != "self" && bind != "_" {
+                            let vis = scan_vis_scan(&src, &toks, i, depth == dirs.last().unwrap().0);
+                            uses.push(crate::macros::UseItem { module, path: vec![String::new(), n_name.clone()], bind: Some(bind), vis });
+                        } else if n_name == "self" && bind != "self" && bind != "_" {
                             // `extern crate self as name;` (makepad-draw): the crate under another
                             // name -- bound in the module, and at the root in the extern prelude
                             // (the collector below adds it, UseItem path ["crate"])
                             let module = dirs.last().unwrap().2.clone();
-                            let vis = scan_vis(&src, &toks, i, depth == dirs.last().unwrap().0);
+                            let vis = scan_vis_scan(&src, &toks, i, depth == dirs.last().unwrap().0);
                             uses.push(crate::macros::UseItem { module, path: vec!["crate".to_string()], bind: Some(bind), vis });
                         }
                     }
                     if attrs.active && dirs.last().map_or(true, |l| l.3) && attrs.macro_use {
-                        if n != "self" && !macro_use.contains(&n) {
-                            macro_use.push(n);
+                        if n_name != "self" && !macro_use.contains(&n_name) {
+                            macro_use.push(n_name);
                         }
                     }
                 }
-                T::KwMod if i + 2 < toks.len() && matches!(toks[i + 1].kind, T::Ident | T::RawIdent) => {
+                T::KwMod if i + 2 < n && matches!(toks.kind_at(i + 1), T::Ident | T::RawIdent) => {
                     let name = String::from_utf8_lossy(text(i + 1)).trim_start_matches("r#").to_owned();
                     let (cur, cur_path, cur_active) = {
                         let l = dirs.last().unwrap();
@@ -1648,10 +1965,10 @@ fn scan_tokens(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cf
                     let active = attrs.active;
                     let pa = attrs.path;
                     if cur_active && active {
-                        let vis = scan_vis(&src, &toks, i, depth == dirs.last().unwrap().0);
-                        mod_items.push((child_path.clone(), crate::macros::ModItem { pos: toks[i].lo, end: toks[i + 2].hi, macro_use: attrs.macro_use, vis }));
+                        let vis = scan_vis_scan(&src, &toks, i, depth == dirs.last().unwrap().0);
+                        mod_items.push((child_path.clone(), crate::macros::ModItem { pos: toks.lo_at(i), end: toks.hi_at(i + 2), macro_use: attrs.macro_use, vis }));
                     }
-                    if toks[i + 2].kind == T::Semi {
+                    if toks.kind_at(i + 2) == T::Semi {
                         if cur_active && active {
                             let explicit_path = pa.is_some();
                             let cands = match pa {
@@ -1668,7 +1985,7 @@ fn scan_tokens(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cf
                                         format!("{}/{}", crate::program::dir_of(&c), crate::program::stem_of(&c))
                                     };
                                     if crate::why::enabled() {
-                                        crate::why::edge(&c, crate::why::Cause::new(path, crate::lexer::line_col(&src, toks[i].lo).0, "module-decl", &child_path));
+                                        crate::why::edge(&c, crate::why::Cause::new(path, crate::lexer::line_col(&src, toks.lo_at(i)).0, "module-decl", &child_path));
                                     }
                                     children.push((c, cdir, child_path.clone()));
                                     mods.push(child_path.clone());
@@ -1676,11 +1993,11 @@ fn scan_tokens(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cf
                                 }
                             }
                         }
-                    } else if toks[i + 2].kind == T::OpenBrace {
-                        let active = active && file_cfg_active(&src, &toks[i + 3..], cfg);
+                    } else if toks.kind_at(i + 2) == T::OpenBrace {
+                        let active = active && file_cfg_active_scan(&src, &toks, i + 3, cfg);
                         if cur_active && active {
                             mods.push(child_path.clone());
-                            if inner_macro_use(&src, &toks[i + 3..], cfg) { inner_macro_uses.push(child_path.clone()); }
+                            if inner_macro_use_scan(&src, &toks, i + 3, cfg) { inner_macro_uses.push(child_path.clone()); }
                         }
                         // at file level an explicit path is relative to the file, as a `mod x;`'s is, not
                         // to the module directory a non-mod.rs file implies
@@ -1695,11 +2012,11 @@ fn scan_tokens(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cf
                 // (A module the included file declares got no imports: relax issue 173.)
                 T::Ident
                     if text(i) == b"include"
-                        && i + 4 < toks.len()
-                        && toks[i + 1].kind == T::Not
-                        && toks[i + 2].kind == T::OpenParen
-                        && toks[i + 3].kind == T::Str
-                        && toks[i + 4].kind == T::CloseParen
+                        && i + 4 < n
+                        && toks.kind_at(i + 1) == T::Not
+                        && toks.kind_at(i + 2) == T::OpenParen
+                        && toks.kind_at(i + 3) == T::Str
+                        && toks.kind_at(i + 4) == T::CloseParen
                         && dirs.last().map_or(false, |l| l.0 == depth && l.3) =>
                 {
                     if let Some(name) = decl_attrs(&src, &toks, i, cfg).active.then(|| plain_str(text(i + 3))).flatten() {
@@ -1728,40 +2045,26 @@ fn scan_tokens(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cf
                     continue;
                 }
                 T::Ident
-                    if i + 2 < toks.len()
-                        && toks[i + 1].kind == T::Not
-                        && matches!(toks[i + 2].kind, T::OpenParen | T::OpenBracket | T::OpenBrace)
+                    if i + 2 < n
+                        && toks.kind_at(i + 1) == T::Not
+                        && matches!(toks.kind_at(i + 2), T::OpenParen | T::OpenBracket | T::OpenBrace)
                         && dirs.last().map_or(false, |l| l.0 == depth && l.3)
                         && crate::builtins::prescan_hosted(krate, &String::from_utf8_lossy(text(i))) =>
                 {
                     // item macros that may define macro_rules!: function-like proc macros of
                     // the JIT host called at item position (run here, their macro_rules! kept;
                     // builtins.rs prescan_defs)
-                    let close = lazy::demand::close(&toks, i + 2);
-                    if close < toks.len() && surface == ScanSurface::Macros && decl_attrs(&src, &toks, i, cfg).active {
-                        let arg = &src[toks[i + 2].hi as usize..toks[close].lo as usize];
+                    let close = close_delim_scan(&toks, i + 2);
+                    if close < n && surface == ScanSurface::Macros && decl_attrs(&src, &toks, i, cfg).active {
+                        let arg = &src[toks.hi_at(i + 2) as usize..toks.lo_at(close) as usize];
                         defs.extend(crate::builtins::prescan_defs(cfg, &String::from_utf8_lossy(text(i)), arg, krate));
                     }
                     i = close;
                 }
-                T::Ident if text(i) == b"macro_rules" && i + 3 < toks.len() && toks[i + 1].kind == T::Not => {
+                T::Ident if text(i) == b"macro_rules" && i + 3 < n && toks.kind_at(i + 1) == T::Not => {
                     let name = String::from_utf8_lossy(text(i + 2)).trim_start_matches("r#").to_string();
                     let open = i + 3;
-                    let mut d = 0i32;
-                    let mut close = open;
-                    while close < toks.len() {
-                        match toks[close].kind {
-                            T::OpenParen | T::OpenBracket | T::OpenBrace => d += 1,
-                            T::CloseParen | T::CloseBracket | T::CloseBrace => {
-                                d -= 1;
-                                if d == 0 {
-                                    break;
-                                }
-                            }
-                            _ => {}
-                        }
-                        close += 1;
-                    }
+                    let close = close_delim_scan(&toks, open);
                     // The demand outline only needs the definition's tokens.
                     // Building matcher trees here duplicates the real preload.
                     if surface != ScanSurface::Macros { i = close + 1; continue; }
@@ -1772,8 +2075,11 @@ fn scan_tokens(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cf
                         i = close + 1;
                         continue;
                     }
-                    let mt = crate::macros::definition_tokens(&toks[open + 1..close.min(toks.len())],
-                        |lo, hi| &src[lo as usize..hi as usize]);
+                    let end = close.min(n);
+                    let mt = match &toks {
+                        ScanToks::Soa(lt) => crate::macros::definition_tokens_soa(lt, open + 1, end, |lo, hi| &src[lo as usize..hi as usize]),
+                        ScanToks::Aos(v) => crate::macros::definition_tokens(&v[open + 1..end], |lo, hi| &src[lo as usize..hi as usize]),
+                    };
                     if let Ok(mut def) = crate::macros::parse_def(&name, krate, edition, &mt) {
                         def.exported = attrs.exported;
                         if attrs.local_inner {
@@ -1782,7 +2088,7 @@ fn scan_tokens(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cf
                         // the definition the file's own parse makes (MacroScope::define reuses
                         // it: lookups made ahead of load order then replay)
                         def.def_file = path.to_string();
-                        def.def_pos = toks[i + 2].lo;
+                        def.def_pos = toks.lo_at(i + 2);
                         def.def_mod = dirs.last().unwrap().2.clone();
                         defs.push(def);
                     }
@@ -1793,7 +2099,11 @@ fn scan_tokens(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cf
             i += 1;
         }
     }
-    Some(Scanned { src_len, src, toks: toks.into(), defs, children, probes, aliases, macro_use, uses, mods, mod_items, inner_macro_use: inner_macro_uses, recursion_limit, included })
+    let (aos, soa) = match toks {
+        ScanToks::Soa(lt) => (Vec::new(), Some(lt)),
+        ScanToks::Aos(v) => (v, None),
+    };
+    Some((Scanned { src_len, src, toks: aos.into(), defs, children, probes, aliases, macro_use, uses, mods, mod_items, inner_macro_use: inner_macro_uses, recursion_limit, included }, soa))
 }
 
 /// Starts the pipeline for `crates` (load order): scans (all crates at once, earliest crate
@@ -2182,7 +2492,7 @@ mod cold_tests {
             name: "test".into(), edition: 2021, cfg: cfg.clone(), table: Arc::default(), world: (false, false),
         });
         let collect = |deferred: bool| {
-            let job = Job { krate: 0, path: path.into(), mod_path: "test".into(), src: src.to_vec(), toks: toks.clone(), lazy_meta: Vec::new(), ctx: ctx.clone() };
+            let job = Job { krate: 0, path: path.into(), mod_path: "test".into(), src: src.to_vec().into(), src_len: src.len(), toks: ScanToks::Aos(toks.clone()), ctx: ctx.clone() };
             let (_, result) = parse_job(true, job, true, None);
             let (pf, _) = result.file.parsed.unwrap();
             assert!(pf.lazy.is_some() && pf.part.get().is_none());
@@ -2273,7 +2583,7 @@ mod cold_tests {
             context: crate::source_context::Context::new(path.0, Default::default(), &sess),
             name: "test".into(), edition: 2021, cfg, table: Arc::default(), world: (false, false),
         });
-        let job = Job { krate: 0, path: path.0.into(), mod_path: "test".into(), src: src.to_vec(), toks, lazy_meta: Vec::new(), ctx };
+        let job = Job { krate: 0, path: path.0.into(), mod_path: "test".into(), src: src.to_vec().into(), src_len: src.len(), toks: ScanToks::Aos(toks), ctx };
         let (_, preparsed) = parse_job(false, job, false, None);
         assert!(preparsed.file.parsed.is_some(), "worker discarded the fixture's parse");
         assert!(!crate::builtins::has_pre_derive_entries(path.0), "worker missed the seeded entry");
