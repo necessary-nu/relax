@@ -19,7 +19,7 @@ use crate::program::{DefKind, Program};
 use crate::tcx::Tcx;
 use crate::typeck::{Body, Res};
 use crate::types::TyKind;
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{HashMap, HashSet};
 
 const NONE: u32 = u32::MAX;
 
@@ -87,8 +87,8 @@ pub struct Cx<'a> {
     ast: &'a Ast,
     /// expression -> the locals its format string names (`{x}`)
     fmt_named: HashMap<u32, Vec<u32>>,
-    /// local -> locals' names for the token-scan fallback of macros without parsed arguments
-    locals_by_name: HashMap<String, Vec<u32>>,
+    /// local -> locals' names for the token-scan fallback of macros without parsed arguments (built lazily)
+    locals_by_name: Option<HashMap<String, Vec<u32>>>,
     scopes: Vec<Vec<Attr>>,
     reports: Vec<Report>,
     /// each unit's (parent unit, position of its closure expression); the body is unit 0
@@ -135,15 +135,11 @@ pub fn check(prog: &Program, tcx: &Tcx, body: &Body, params: &[(PatId, List<Attr
         if lint::is_automatically_derived(prog, owner) { return; }
     }
     let ast = &prog.files[body.file as usize].ast;
-    let mut fmt_named: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut fmt_named: HashMap<u32, Vec<u32>> = HashMap::default();
     for ((e, _), r) in body.fmt_named.iter() {
         if let Res::Local(l) = r { fmt_named.entry(*e).or_default().push(*l); }
     }
-    let mut locals_by_name: HashMap<String, Vec<u32>> = HashMap::new();
-    for (i, l) in body.locals.iter().enumerate() {
-        locals_by_name.entry(prog.syms.str(l.name).to_string()).or_default().push(i as u32);
-    }
-    let mut cx = Cx { prog, tcx, body, ast, fmt_named, locals_by_name, scopes: vec![Vec::new()], reports: Vec::new(), units: Vec::new(), closure_memo: HashMap::new(), pcx: None };
+    let mut cx = Cx { prog, tcx, body, ast, fmt_named, locals_by_name: None, scopes: vec![Vec::new()], reports: Vec::new(), units: Vec::new(), closure_memo: HashMap::default(), pcx: None };
     {
         let mut u = Unit::new(&mut cx, None);
         for &(p, attrs) in params {
@@ -194,8 +190,8 @@ impl<'c, 'a> Unit<'c, 'a> {
         let id = cx.units.len() as u32;
         cx.units.push((NONE, 0));
         let mut u = Unit { id,
-            cx, vars: Vec::new(), var_of: HashMap::new(), declared: HashSet::new(), nodes: Vec::new(), accesses: Vec::new(),
-            cur: None, entry: 0, exit: 0, loops: Vec::new(), scope_stack: vec![0], cur_scope: 0, closure, decl_scopes: HashMap::new(), pos0: 0,
+            cx, vars: Vec::new(), var_of: HashMap::default(), declared: HashSet::default(), nodes: Vec::new(), accesses: Vec::new(),
+            cur: None, entry: 0, exit: 0, loops: Vec::new(), scope_stack: vec![0], cur_scope: 0, closure, decl_scopes: HashMap::default(), pos0: 0,
         };
         let entry = u.new_node();
         u.entry = entry;
@@ -257,7 +253,14 @@ impl<'c, 'a> Unit<'c, 'a> {
     }
 
     fn use_all_named(&mut self, name: &str) {
-        let Some(ls) = self.cx.locals_by_name.get(name).cloned() else { return };
+        let map = self.cx.locals_by_name.get_or_insert_with(|| {
+            let mut m: HashMap<String, Vec<u32>> = HashMap::default();
+            for (i, l) in self.cx.body.locals.iter().enumerate() {
+                m.entry(self.cx.prog.syms.str(l.name).to_string()).or_default().push(i as u32);
+            }
+            m
+        });
+        let Some(ls) = map.get(name).cloned() else { return };
         for l in ls { self.use_local(l); }
     }
 
@@ -991,7 +994,7 @@ impl<'c, 'a> Unit<'c, 'a> {
         if let Some(m) = self.cx.closure_memo.get(&e.0) { return m.clone(); }
         let info = match self.cx.body.min_captures.get(&e.0) {
             Some(mc) => {
-                let mut by_ref: HashMap<u32, bool> = HashMap::new();
+                let mut by_ref: HashMap<u32, bool> = HashMap::default();
                 for cap in &mc.captures {
                     let r = matches!(cap.info.kind, crate::upvar::CaptureKind::ByRef(_));
                     let ent = by_ref.entry(cap.place.root).or_insert(true);
@@ -999,7 +1002,7 @@ impl<'c, 'a> Unit<'c, 'a> {
                 }
                 ClosureInfo { by_ref, fn_mut: mc.kind == crate::upvar::ClosureKind::FnMut }
             }
-            None => ClosureInfo { by_ref: HashMap::new(), fn_mut: false },
+            None => ClosureInfo { by_ref: HashMap::default(), fn_mut: false },
         };
         let scope = self.cur_scope;
         let pos0 = self.cx.ast.expr(e).lo;
@@ -1083,29 +1086,26 @@ impl<'c, 'a> Unit<'c, 'a> {
             }
         }
         let bit = |set: &[u64], v: u32| set[(v / 64) as usize] >> (v % 64) & 1 == 1;
-        let live_out = |this: &Self, n: u32| -> Vec<u64> {
-            let mut o = vec![0u64; w];
-            for &s in &this.nodes[n as usize].succ {
-                if !reach[s as usize] { continue; }
-                for k in 0..w { o[k] |= live_in[s as usize * w + k]; }
-            }
-            o
-        };
-        // ever live
-        let mut ever = vec![false; nv];
+        // ever live: live_out(n) is the union of live_in[s] for reachable successors s, so
+        // wordwise OR of live_in across reachable nodes yields the exact set of ever-live vars.
+        let mut ever_words = vec![0u64; w];
         for n in 0..nn {
             if !reach[n] { continue; }
-            let o = live_out(&self, n as u32);
-            for v in 0..nv as u32 {
-                if bit(&live_in[n * w..n * w + w], v) || bit(&o, v) { ever[v as usize] = true; }
-            }
+            for k in 0..w { ever_words[k] |= live_in[n * w + k]; }
         }
+        let ever = |v: usize| (ever_words[v / 64] >> (v % 64)) & 1 == 1;
         // the accesses, merged per variable and source span
         struct Merged { kind: AccessKind, key: (u32, u32), live: bool, direct: bool, scope: usize, init: bool }
         let mut per_var: Vec<Vec<Merged>> = (0..nv).map(|_| Vec::new()).collect();
         for a in &self.accesses {
             if !reach[a.node as usize] { continue; }
-            let live = if a.at_entry { bit(&live_in[self.entry as usize * w..self.entry as usize * w + w], a.var) } else { bit(&live_out(&self, a.node), a.var) };
+            let live = if a.at_entry {
+                bit(&live_in[self.entry as usize * w..self.entry as usize * w + w], a.var)
+            } else {
+                let word = (a.var / 64) as usize;
+                let mask = 1u64 << (a.var % 64);
+                self.nodes[a.node as usize].succ.iter().any(|&s| reach[s as usize] && (live_in[s as usize * w + word] & mask) != 0)
+            };
             match per_var[a.var as usize].iter_mut().find(|m| m.key == a.key) {
                 Some(m) => { m.live |= live; m.direct &= a.direct; m.init |= a.init; }
                 None => per_var[a.var as usize].push(Merged { kind: a.kind, key: a.key, live, direct: a.direct, scope: a.scope, init: a.init }),
@@ -1134,39 +1134,49 @@ impl<'c, 'a> Unit<'c, 'a> {
         // the body's own predicates: a generic local's drop glue normalizes in them (a field
         // `T::A` of a `W<S<N>>` needs `N: usize` to select `impl<const N: usize> Tr for S<N>`)
         let body = self.cx.body;
-        let env = crate::tcx::TypingEnv { limit: crate::tcx::RecursionLimit::for_item(prog, body.def), param_env: body.param_env.unwrap_or_default(), mode: crate::tcx::TypingMode::PostAnalysis };
+        let mut env_cache: Option<crate::tcx::TypingEnv> = None;
         for v in 0..nv {
             let var = &self.vars[v];
             if Self::ignored(&var.name) { continue; }
             let ty = self.cx.body.locals[var.local as usize].ty;
-            let drop_guard = || {
-                matches!(self.cx.tcx.tys.kind(ty), TyKind::Closure(..) | TyKind::Tuple(_) | TyKind::Adt(..) | TyKind::Dyn(..) | TyKind::Array(..) | TyKind::Slice(_))
-                    && self.cx.tcx.needs_drop(prog, env, ty)
+            let mut drop_guard_cache: Option<bool> = None;
+            let mut drop_guard = || -> bool {
+                *drop_guard_cache.get_or_insert_with(|| {
+                    if !matches!(self.cx.tcx.tys.kind(ty), TyKind::Closure(..) | TyKind::Tuple(_) | TyKind::Adt(..) | TyKind::Dyn(..) | TyKind::Array(..) | TyKind::Slice(_)) {
+                        return false;
+                    }
+                    let env = *env_cache.get_or_insert_with(|| crate::tcx::TypingEnv {
+                        limit: crate::tcx::RecursionLimit::for_item(prog, body.def),
+                        param_env: body.param_env.unwrap_or_default(),
+                        mode: crate::tcx::TypingMode::PostAnalysis,
+                    });
+                    self.cx.tcx.needs_drop(prog, env, ty)
+                })
             };
+            let ever_v = ever(v);
             let def_pos = var.intro.first().copied().unwrap_or(0);
-            let mut statements: Vec<&Merged> = per_var[v].iter().filter(|m| m.kind == AccessKind::Assign && !m.init).collect();
-            if var.own && !ever[v] {
+            if var.own && !ever_v {
                 if !self.scope_of_decl_ok(def_pos) { continue; }
+                let mut statements: Vec<&Merged> = per_var[v].iter().filter(|m| m.kind == AccessKind::Assign && !m.init).collect();
                 if statements.is_empty() {
                     if !referenced[v] { continue; }
                     let scope = self.decl_scope(v);
                     reports.push(Report { lint: &lint::UNUSED_VARIABLES, pos: def_pos, msg: format!("unused variable: `{}`", var.name), scope, unit: 0 });
                     continue;
                 }
-                if drop_guard() {
+                if statements.iter().any(|m| !m.direct) && drop_guard() {
                     statements.retain(|m| m.direct);
                     if statements.is_empty() { continue; }
                 }
                 let scope = self.decl_scope(v);
                 reports.push(Report { lint: &lint::UNUSED_VARIABLES, pos: def_pos, msg: format!("variable `{}` is assigned to, but never used", var.name), scope, unit: 0 });
             }
-            if !var.own && !ever[v] { continue; }
+            if !var.own && !ever_v { continue; }
             // dead assignments
-            let guard = drop_guard();
             for m in &per_var[v] {
                 // the initialisation of an unused variable is the unused variable itself
-                if m.init && var.own && !ever[v] { continue; }
-                let should = !m.live && (m.direct || !guard);
+                if m.init && var.own && !ever_v { continue; }
+                let should = !m.live && (m.direct || !drop_guard());
                 if !should { continue; }
                 match m.kind {
                     AccessKind::Assign => {
@@ -1175,7 +1185,7 @@ impl<'c, 'a> Unit<'c, 'a> {
                     }
                     AccessKind::Param => {
                         // an unused parameter is reported as an unused variable
-                        if var.own && !ever[v] { continue; }
+                        if var.own && !ever_v { continue; }
                         if lint::external(prog, file, m.key.0) { continue; }
                         reports.push(Report { lint: &lint::UNUSED_ASSIGNMENTS, pos: m.key.0, msg: format!("value passed to `{}` is never read", var.name), scope: m.scope, unit: 0 });
                     }
@@ -1189,7 +1199,7 @@ impl<'c, 'a> Unit<'c, 'a> {
         let unit = self.id;
         self.cx.reports.extend(reports.into_iter().filter(|r| !lint::external(prog, file, r.pos)).map(|r| Report { unit, ..r }));
         // the captures
-        (0..nv).filter(|&v| !self.vars[v].own).map(|v| (self.vars[v].local, !ever[v])).collect()
+        (0..nv).filter(|&v| !self.vars[v].own).map(|v| (self.vars[v].local, !ever(v))).collect()
     }
 
     fn scope_of_decl_ok(&self, _pos: u32) -> bool { true }

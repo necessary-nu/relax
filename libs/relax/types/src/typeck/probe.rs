@@ -362,7 +362,7 @@ impl Fcx<'_> {
             let mut instantiate = |t: TyId| {
                 let t = tys.set_aliases_to_non_rigid(t);
                 let t = if full.is_empty() { t } else { folder.fold_ty(tys, t, 1) };
-                if tys.flags(t).intersects(crate::types::TypeFlags::HAS_RE_BOUND) { tys.instantiate_bound_regions(t, |_| crate::types::RegionId::ERASED) } else { t }
+                if tys.flags(t).intersects(crate::types::TypeFlags::HAS_RE_BOUND) { tys.erase_bound_regions(t) } else { t }
             };
             (instantiate(sig.params(&tys)[0]), inherent.then(|| instantiate(sig.ret)))
         } else {
@@ -393,7 +393,17 @@ impl Fcx<'_> {
         }
         if !ocx.try_evaluate_obligations().is_empty() { return None; }
         // :2280-2368: the candidate must still hold with defining opaques rigid.
-        if let Some(goal) = trait_goal { if !self.infcx.root_goal_may_hold_opaque_types_jank(self.prog, goal) { return None; } }
+        // OpaqueTypesJank::ErrorIfRigidSelfTy is only produced in TypingMode::Typeck with at least
+        // one registered opaque type; otherwise `try_evaluate_obligations` already proved the goal.
+        if let Some(goal) = trait_goal {
+            if matches!(self.infcx.typing_mode.get(), crate::tcx::TypingMode::Typeck { .. })
+                && !self.infcx.opaque_types_empty()
+                && ocx.engine.has_pending_obligations()
+                && !self.infcx.root_goal_may_hold_opaque_types_jank(self.prog, goal)
+            {
+                return None;
+            }
+        }
         // :2317-2368: a defining opaque in the autoderef chain must remain
         // an unconstrained type variable after applying the candidate.
         for step in steps {

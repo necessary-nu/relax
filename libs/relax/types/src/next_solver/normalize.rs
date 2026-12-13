@@ -3,7 +3,7 @@
 use super::*;
 use super::eval_ctxt::EvalCtxt;
 use super::placeholder::{BoundVarReplacer, PlaceholderReplacer};
-use crate::types::{Types, TyKind, UniverseIndex};
+use crate::types::{Types, TyKind, TypeFlags, UniverseIndex};
 use crate::consts::{ConstKind, IsRigid};
 use crate::types::fold::{TypeFolder, super_fold_ty, super_fold_const};
 
@@ -49,8 +49,9 @@ impl NormalizationFolder<'_, '_, '_> {
     }
 }
 impl TypeFolder for NormalizationFolder<'_, '_, '_> {
+    fn fold_flags(&self) -> Option<TypeFlags> { Some(TypeFlags::HAS_ALIAS | TypeFlags::HAS_NON_REGION_INFER) }
     fn fold_ty(&mut self, tys: &Types, ty: TyId, depth: u32) -> TyId {
-        if self.error.is_some() { return ty; }
+        if self.error.is_some() || !tys.flags(ty).intersects(TypeFlags::HAS_ALIAS | TypeFlags::HAS_NON_REGION_INFER) { return ty; }
         let ty = self.ecx.delegate.shallow_resolve(ty);
         self.universes.resize(depth as usize, None);
         let ty = super_fold_ty(tys, ty, self, depth);
@@ -71,7 +72,7 @@ impl TypeFolder for NormalizationFolder<'_, '_, '_> {
         self.universes = universes; result
     }
     fn fold_const(&mut self, tys: &Types, ct: Const, depth: u32) -> Const {
-        if self.error.is_some() { return ct; }
+        if self.error.is_some() || tys.const_flags(ct).0 & (TypeFlags::HAS_ALIAS | TypeFlags::HAS_NON_REGION_INFER).bits() == 0 { return ct; }
         self.universes.resize(depth as usize, None);
         let ct = super_fold_const(tys, self.ecx.delegate.shallow_resolve_const(ct), self, depth);
         self.universes.resize(depth as usize, None);
@@ -93,9 +94,12 @@ impl TypeFolder for NormalizationFolder<'_, '_, '_> {
     }
 }
 fn max_universe_of_infer_vars(infcx: &crate::infer::InferCtxt<'_>, ty: TyId) -> UniverseIndex {
+    if !infcx.tcx.tys.flags(ty).intersects(TypeFlags::HAS_NON_REGION_INFER) { return UniverseIndex::ROOT; }
     struct MaxUniverse<'a, 'tcx> { infcx: &'a crate::infer::InferCtxt<'tcx>, max: UniverseIndex }
     impl TypeFolder for MaxUniverse<'_, '_> {
+        fn fold_flags(&self) -> Option<TypeFlags> { Some(TypeFlags::HAS_NON_REGION_INFER) }
         fn fold_ty(&mut self, tys: &Types, ty: TyId, depth: u32) -> TyId {
+            if !tys.flags(ty).intersects(TypeFlags::HAS_NON_REGION_INFER) { return ty; }
             let ty = self.infcx.shallow_resolve(ty);
             if let TyKind::Infer(v) = tys.kind(ty) { if let crate::infer::type_variable::TypeVariableValue::Unknown { universe } = self.infcx.inner.borrow_mut().type_variables().probe(*v) { self.max = self.max.max(universe); } }
             super_fold_ty(tys, ty, self, depth)
@@ -112,13 +116,17 @@ fn max_universe_of_infer_vars(infcx: &crate::infer::InferCtxt<'_>, ty: TyId) -> 
 }
 
 pub fn has_non_rigid_aliases(tys: &Types, ty: TyId) -> bool {
+    if !tys.flags(ty).intersects(TypeFlags::HAS_ALIAS) { return false; }
     struct Finder(bool);
     impl TypeFolder for Finder {
+        fn fold_flags(&self) -> Option<TypeFlags> { Some(TypeFlags::HAS_ALIAS) }
         fn fold_ty(&mut self, tys: &Types, t: TyId, depth: u32) -> TyId {
+            if self.0 || !tys.flags(t).intersects(TypeFlags::HAS_ALIAS) { return t; }
             self.0 |= matches!(tys.kind(t), TyKind::Alias(IsRigid::No, _));
             if !self.0 { super_fold_ty(tys, t, self, depth); } t
         }
         fn fold_const(&mut self, tys: &Types, c: Const, depth: u32) -> Const {
+            if self.0 { return c; }
             self.0 |= matches!(tys.const_kind(c), ConstKind::Alias(IsRigid::No, _));
             if !self.0 { super_fold_const(tys, c, self, depth); } c
         }

@@ -4,16 +4,17 @@ use crate::consts::Const;
 use crate::types::{Types, TyId, DebruijnIndex};
 use crate::types::fold::{TypeFolder, super_fold_ty};
 use crate::types::fold::super_fold_const;
-use std::collections::HashMap;
+use crate::fxhash::HashMap;
 
 pub struct DeepResolverIgnoringRegions<'a, 'tcx> {
     infcx: &'a InferCtxt<'tcx>,
     cache: HashMap<TyId, TyId>,
 }
 impl<'a, 'tcx> DeepResolverIgnoringRegions<'a, 'tcx> {
-    pub fn new(infcx: &'a InferCtxt<'tcx>) -> Self { Self { infcx, cache: HashMap::new() } }
+    pub fn new(infcx: &'a InferCtxt<'tcx>) -> Self { Self { infcx, cache: HashMap::default() } }
 }
 impl TypeFolder for DeepResolverIgnoringRegions<'_, '_> {
+    fn fold_flags(&self) -> Option<crate::types::TypeFlags> { Some(crate::types::TypeFlags::HAS_NON_REGION_INFER) }
     fn fold_const(&mut self, tys: &Types, ct: Const, depth: DebruijnIndex) -> Const {
         if !ct.has_non_region_infer(tys) { return ct; }
         super_fold_const(tys, self.infcx.shallow_resolve_const(ct), self, depth)
@@ -56,15 +57,16 @@ impl TypeFolder for DeepVariableResolver<'_, '_> {
 pub struct FixupError { pub unresolved: crate::next_solver::Term }
 struct FullTypeResolver<'a, 'tcx> { infcx: &'a InferCtxt<'tcx>, error: Option<FixupError> }
 impl TypeFolder for FullTypeResolver<'_, '_> {
+    fn fold_flags(&self) -> Option<crate::types::TypeFlags> { Some(crate::types::TypeFlags::HAS_ANY_INFER) }
     fn fold_ty(&mut self, tys: &Types, ty: TyId, depth: u32) -> TyId {
-        if self.error.is_some() { return ty; }
+        if self.error.is_some() || !tys.flags(ty).intersects(crate::types::TypeFlags::HAS_ANY_INFER) { return ty; }
         let ty = self.infcx.shallow_resolve(ty);
         if matches!(tys.kind(ty), crate::types::TyKind::Infer(_) | crate::types::TyKind::IntVar(_) | crate::types::TyKind::FloatVar(_)) {
             self.error = Some(FixupError { unresolved: crate::next_solver::Term::Ty(ty) }); ty
         } else { super_fold_ty(tys, ty, self, depth) }
     }
     fn fold_const(&mut self, tys: &Types, ct: Const, depth: u32) -> Const {
-        if self.error.is_some() { return ct; }
+        if self.error.is_some() || tys.const_flags(ct).0 & crate::types::TypeFlags::HAS_ANY_INFER.bits() == 0 { return ct; }
         let ct = self.infcx.shallow_resolve_const(ct);
         if matches!(tys.const_kind(ct), crate::consts::ConstKind::Infer(_)) {
             self.error = Some(FixupError { unresolved: crate::next_solver::Term::Const(ct) }); ct

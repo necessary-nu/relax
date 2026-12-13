@@ -63,7 +63,7 @@ impl EvalCtxt<'_, '_> {
         let self_ty = goal.self_ty(self); let tcx = self.delegate.tcx;
         let TyKind::Infer(var) = tcx.tys.kind(self_ty) else { unreachable!() };
         let mut opaque_types = Vec::new();
-        if matches!(self.delegate.typing_mode.get(), TypingMode::Typeck { .. }) {
+        if matches!(self.delegate.typing_mode.get(), TypingMode::Typeck { .. }) && !self.delegate.opaque_types_empty() {
             let values = self.delegate.inner.borrow_mut().opaque_types().iter_lookup_table().to_vec();
             for (key, hidden) in values {
                 if let TyKind::Infer(other) = tcx.tys.kind(self.delegate.shallow_resolve(hidden.ty)) {

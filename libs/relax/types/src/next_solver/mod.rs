@@ -322,7 +322,7 @@ mod unsize;
 pub mod coherence;
 
 pub mod sizedness;
-mod normalize_at;
+pub(crate) mod normalize_at;
 
 pub mod inspect;
 pub(crate) mod diagnostics;

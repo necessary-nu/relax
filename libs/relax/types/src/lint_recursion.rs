@@ -43,6 +43,10 @@ struct Rec<'a> {
     env: crate::tcx::TypingEnv,
     /// the function being checked
     caller: DefId,
+    /// trait implemented by `caller`'s parent impl, if `caller` is a trait impl method
+    caller_trait: Option<DefId>,
+    /// name of `caller`
+    caller_name: crate::program::Sym,
     /// its trait generics when it is a trait method (`GenericArgs::identity_for_item(..)[..n]`)
     trait_args: u32,
     escape: bool,
@@ -63,21 +67,24 @@ pub fn check(prog: &Program, tcx: &Tcx, body: &Body, block: BlockId) {
     let ItemKind::Fn(sig, _, _) = item.kind else { return };
     // an `async fn`'s body only builds the coroutine
     if ast.fn_sig(sig).asyncness { return; }
+    let caller_trait = if d.kind == DefKind::AssocFn && d.parent != crate::program::NO_DEF && prog.def(d.parent).kind == DefKind::Impl {
+        tcx.impl_trait(prog, d.parent)
+    } else { None };
+    let caller_name = d.name;
     let trait_args = if d.kind == DefKind::AssocFn && d.parent != crate::program::NO_DEF && prog.def(d.parent).kind == DefKind::Trait {
         tcx.fn_sig(prog, body.def).map_or(0, |s| s.n_parent_generics)
     } else { 0 };
     let env = crate::pattern_analysis::body_cx(prog, tcx, body).typing_env();
-    let mut r = Rec { prog, tcx, body, ast, env, caller: body.def, trait_args, escape: false, cycle: false, rec_seen: false, loops: Vec::new(), drop_for: None };
+    let mut r = Rec { prog, tcx, body, ast, env, caller: body.def, caller_trait, caller_name, trait_args, escape: false, cycle: false, rec_seen: false, loops: Vec::new(), drop_for: None };
     if r.block(block) { r.escape = true; }
     let mut found = !(r.escape || r.cycle || !r.rec_seen);
     // check_drop_recursion: `fn drop(&mut self)` of an impl of `Drop`, its one input `&mut T`
-    if !found && d.kind == DefKind::AssocFn && d.parent != crate::program::NO_DEF
-        && tcx.impl_trait(prog, d.parent).is_some_and(|t| tcx.lang_items.get(crate::lang_items::LangItem::Drop) == Some(t))
+    if !found && caller_trait.is_some_and(|t| tcx.lang_items.get(crate::lang_items::LangItem::Drop) == Some(t))
     {
         if let Some(sig) = tcx.fn_sig(prog, body.def) {
             if let [input] = sig.params(&tcx.tys)[..] {
                 if let TyKind::Ref(_, dropped, _) = *tcx.tys.kind(input) {
-                    let mut r = Rec { prog, tcx, body, ast, env, caller: body.def, trait_args, escape: false, cycle: false, rec_seen: false, loops: Vec::new(), drop_for: Some(tcx.tys.erase_regions(dropped)) };
+                    let mut r = Rec { prog, tcx, body, ast, env, caller: body.def, caller_trait, caller_name, trait_args, escape: false, cycle: false, rec_seen: false, loops: Vec::new(), drop_for: Some(tcx.tys.erase_regions(dropped)) };
                     if r.block(block) { r.escape = true; }
                     found = !(r.escape || r.cycle || !r.rec_seen);
                 }
@@ -104,25 +111,31 @@ impl<'a> Rec<'a> {
 
     /// `CallRecursion::is_recursive_terminator` for a call of `callee` with `args` and `n` operands.
     fn is_recursive(&self, callee: DefId, args: crate::types::TyList, n: usize) -> bool {
+        let d = self.prog.def(callee);
+        let is_trait_method = d.parent != crate::program::NO_DEF && self.prog.def(d.parent).kind == DefKind::Trait;
+        if callee != self.caller {
+            if !is_trait_method || self.caller_trait != Some(d.parent) || d.name != self.caller_name {
+                return false;
+            }
+        }
         // the operand count of the callee must be the caller's argument count
         let caller_sig = match self.tcx.fn_sig(self.prog, self.caller) { Some(s) => s, None => return false };
         if n != caller_sig.params(&self.tcx.tys).len() { return false; }
-        let args_v = self.tcx.tys.list(args).to_vec();
+        if !is_trait_method { return true; }
+        let args_slice = self.tcx.tys.list(args);
         let mut callee = callee;
-        let mut call_args = args_v.clone();
-        let d = self.prog.def(callee);
-        if d.parent != crate::program::NO_DEF && self.prog.def(d.parent).kind == DefKind::Trait
-            && !args_v.iter().any(|&a| self.tcx.tys.has_infer(a))
-        {
-            if let Ok(inst) = self.tcx.resolve_instance_raw(self.prog, self.env, callee, &args_v) {
+        let mut resolved_args: Option<Vec<TyId>> = None;
+        if !args_slice.iter().any(|&a| self.tcx.tys.has_infer(a)) {
+            if let Ok(inst) = self.tcx.resolve_instance_raw(self.prog, self.env, callee, args_slice) {
                 if let crate::instance::InstanceKind::Item(r) = inst.def {
                     callee = r;
-                    call_args = inst.args.iter().filter_map(|g| match g { crate::consts::GenericArg::Type(t) => Some(*t), _ => None }).collect();
+                    resolved_args = Some(inst.args.iter().filter_map(|g| match g { crate::consts::GenericArg::Type(t) => Some(*t), _ => None }).collect());
                 }
             }
         }
         if callee != self.caller { return false; }
         // a trait method: the trait's generic arguments must be the identity
+        let call_args = resolved_args.as_deref().unwrap_or(args_slice);
         for i in 0..self.trait_args as usize {
             match call_args.get(i).map(|&t| self.kind(t)) {
                 Some(TyKind::Param(p)) if p as usize == i => {}

@@ -113,6 +113,8 @@ impl<'a> InferCtxt<'a> {
         self.tainted.set(true);
     }
     pub fn first_taint(&self) -> Option<&'static Location<'static>> { self.first_taint.get() }
+    #[inline]
+    pub fn opaque_types_empty(&self) -> bool { self.inner.borrow().opaque_type_storage.is_empty() }
     pub fn register_ty_outlives(&self, ty: TyId, region: RegionId) {
         // rustc_infer outlives/obligations.rs register_type_outlives_constraint: a global type
         // (no params, inference variables, placeholders or non-'static free regions) has no

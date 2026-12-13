@@ -61,7 +61,9 @@ impl<'a, 'tcx> ReplaceAliasWithInfer<'a, 'tcx> {
     }
 }
 impl TypeFolder for ReplaceAliasWithInfer<'_, '_> {
+    fn fold_flags(&self) -> Option<crate::types::TypeFlags> { Some(crate::types::TypeFlags::HAS_ALIAS) }
     fn fold_ty(&mut self, tys: &Types, ty: TyId, depth: u32) -> TyId {
+        if !tys.flags(ty).intersects(crate::types::TypeFlags::HAS_ALIAS) { return ty; }
         self.universes.resize(depth as usize, None);
         let ty = super_fold_ty(tys, ty, self, depth);
         self.universes.resize(depth as usize, None);

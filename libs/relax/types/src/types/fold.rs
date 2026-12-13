@@ -5,7 +5,7 @@
 use crate::types::{AliasTy};
 use super::*;
 use crate::consts::{Const, ConstKind, GenericArg, Value, ValTree};
-use std::collections::HashMap;
+use crate::fxhash::HashMap;
 
 /// rustc_type_ir/src/binder.rs:345-349,650-668: declaration values lose
 /// context-local rigidness before substitution into a consumer environment.
@@ -163,7 +163,7 @@ pub struct BoundVarReplacer<R, T> {
 impl<R, T> BoundVarReplacer<R, T>
 where R: FnMut(BoundVar) -> RegionId, T: FnMut(BoundTy) -> TyId {
     pub fn new(regions: R, types: T) -> Self {
-        Self { regions, types, region_cache: HashMap::new(), type_cache: HashMap::new(), folded: HashMap::new() }
+        Self { regions, types, region_cache: HashMap::default(), type_cache: HashMap::default(), folded: HashMap::default() }
     }
 
     /// `value` is the binder's payload (the binder itself has been skipped).
@@ -236,6 +236,31 @@ impl Types {
     /// Panics if the removed binder also binds a type variable.
     pub fn instantiate_bound_regions(&self, value: TyId, regions: impl FnMut(BoundVar) -> RegionId) -> TyId {
         self.instantiate_bound_vars(value, regions, |b| panic!("unexpected bound type in region-only instantiation: {b:?}"))
+    }
+
+    /// Zero-allocation specialization of `instantiate_bound_regions(value, |_| RegionId::ERASED)`.
+    pub fn erase_bound_regions(&self, value: TyId) -> TyId {
+        if !self.has_vars_bound_at_or_above(value, 0) { return value; }
+        struct EraseBoundRegions;
+        impl TypeFolder for EraseBoundRegions {
+            fn fold_flags(&self) -> Option<TypeFlags> { Some(TypeFlags::HAS_BOUND_VARS) }
+            fn fold_ty(&mut self, tys: &Types, t: TyId, depth: DebruijnIndex) -> TyId {
+                if !tys.has_vars_bound_at_or_above(t, depth) { return t; }
+                match tys.kind(t) {
+                    TyKind::Bound(d, b) if *d == depth => panic!("unexpected bound type in region-only instantiation: {b:?}"),
+                    TyKind::Bound(d, b) if *d > depth => tys.intern(TyKind::Bound(d - 1, *b)),
+                    _ => super_fold_ty(tys, t, self, depth),
+                }
+            }
+            fn fold_region(&mut self, tys: &Types, r: RegionId, depth: DebruijnIndex) -> RegionId {
+                match tys.region_kind(r) {
+                    RegionKind::ReBound(d, _) if d == depth => RegionId::ERASED,
+                    RegionKind::ReBound(d, v) if d > depth => tys.intern_region(RegionKind::ReBound(d - 1, v)),
+                    _ => r,
+                }
+            }
+        }
+        self.fold_with(value, &mut EraseBoundRegions)
     }
 
     /// Instantiate one skipped binder with universally quantified type and

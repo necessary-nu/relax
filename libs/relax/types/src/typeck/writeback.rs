@@ -10,34 +10,77 @@ struct WritebackCx<'a, 'tcx> {
 }
 impl WritebackCx<'_, '_> {
     fn resolve(&mut self, ty: &mut TyId) {
+        use crate::types::TypeFlags;
+        let tys = &self.infcx.tcx.tys;
+        let mut flags = tys.flags(*ty);
+        let norm_flags = crate::next_solver::normalize_at::norm_bail_flags();
+        if !flags.intersects(norm_flags | TypeFlags::HAS_RE_INFER | TypeFlags::HAS_ERROR) {
+            debug_assert!(!ty.is_scratch(), "relax: scratch TyId survived writeback");
+            return;
+        }
         // writeback.rs:968-992: fulfillment may have unlocked projections.
         if self.normalize {
-            let mut ocx = crate::next_solver::fulfill::ObligationCtxt::new(self.infcx, self.prog);
-            *ty = match ocx.deeply_normalize_ty(&self.param_env, *ty) {
-                Ok(ty) => ty,
-                Err(_) => { self.unresolved = true; self.infcx.tcx.tys.error }
-            };
-        } else {
+            if flags.intersects(norm_flags) {
+                let mut ocx = crate::next_solver::fulfill::ObligationCtxt::new(self.infcx, self.prog);
+                *ty = match ocx.deeply_normalize_ty(&self.param_env, *ty) {
+                    Ok(ty) => ty,
+                    Err(_) => { self.unresolved = true; tys.error }
+                };
+                flags = tys.flags(*ty);
+            }
+        } else if flags.intersects(TypeFlags::HAS_NON_REGION_INFER) {
             *ty = self.infcx.deeply_resolve_ignoring_regions(*ty);
+            flags = tys.flags(*ty);
         }
         // writeback.rs Resolver::fold_region: the typeck's region variables mean nothing outside it; they are erased, and
         // borrowck takes each erased region of a closure's signature as an external universal region of the closure.
-        let tys = &self.infcx.tcx.tys;
-        *ty = tys.map_regions(*ty, &|r, _| if matches!(tys.region_kind(r), crate::types::RegionKind::ReVar(_)) { tys.intern_region(crate::types::RegionKind::ReErased) } else { r }, 0);
-        if self.infcx.tcx.tys.flags(*ty).intersects(crate::types::TypeFlags::HAS_NON_REGION_INFER) {
+        if flags.intersects(TypeFlags::HAS_RE_INFER) {
+            struct EraseReVars;
+            impl crate::types::fold::TypeFolder for EraseReVars {
+                fn fold_flags(&self) -> Option<TypeFlags> { Some(TypeFlags::HAS_RE_INFER) }
+                fn fold_region(&mut self, tys: &crate::types::Types, r: crate::types::RegionId, _: u32) -> crate::types::RegionId {
+                    if matches!(tys.region_kind(r), crate::types::RegionKind::ReVar(_)) {
+                        crate::types::RegionId::ERASED
+                    } else { r }
+                }
+            }
+            *ty = tys.fold_with(*ty, &mut EraseReVars);
+        }
+        if flags.intersects(TypeFlags::HAS_NON_REGION_INFER) {
             self.unresolved = true;
-            *ty = self.infcx.tcx.tys.error;
+            *ty = tys.error;
+            flags = tys.flags(*ty);
         }
         debug_assert!(!ty.is_scratch(), "relax: scratch TyId survived writeback");
         // rustc_hir_typeck/src/writeback.rs:868-872: taint final results containing errors.
-        if self.infcx.tcx.tys.flags(*ty).intersects(crate::types::TypeFlags::HAS_ERROR) { self.infcx.set_tainted_by_errors(); }
+        if flags.intersects(TypeFlags::HAS_ERROR) { self.infcx.set_tainted_by_errors(); }
     }
     fn resolve_args(&mut self, args: &mut [TyId]) { for ty in args { self.resolve(ty); } }
     fn resolve_list(&mut self, args: &mut crate::types::TyList) {
         if args.is_empty() { return; }
-        let mut v = self.infcx.tcx.tys.list(*args).to_vec();
-        self.resolve_args(&mut v);
-        *args = self.infcx.tcx.tys.mk_list(&v);
+        let tys = &self.infcx.tcx.tys;
+        let old = tys.list(*args);
+        let mut changed: Option<Vec<TyId>> = None;
+        for (i, &orig) in old.iter().enumerate() {
+            let mut resolved = orig;
+            self.resolve(&mut resolved);
+            match &mut changed {
+                Some(v) => v.push(resolved),
+                None if resolved != orig => {
+                    let mut v = Vec::with_capacity(old.len());
+                    v.extend_from_slice(&old[..i]);
+                    v.push(resolved);
+                    changed = Some(v);
+                }
+                None => {}
+            }
+        }
+        if let Some(v) = changed {
+            *args = tys.mk_list(&v);
+        } else if args.is_scratch() {
+            *args = tys.mk_list(old);
+        }
+        debug_assert!(!args.is_scratch(), "relax: scratch TyList survived writeback");
     }
     fn resolve_place(&mut self, place: &mut crate::expr_use::Place) {
         self.resolve(&mut place.root_ty);
