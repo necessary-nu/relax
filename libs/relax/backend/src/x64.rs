@@ -323,6 +323,13 @@ impl Asm {
         self.modrm_mem(dst, base, disp);
         self.neutral(p);
     }
+    fn lea32(&mut self, dst: u8, base: u8, disp: i32) {
+        let p = self.pos();
+        self.rex(false, dst, 0, base, false);
+        self.byte(0x8d);
+        self.modrm_mem(dst, base, disp);
+        self.neutral(p);
+    }
     /// `lea dst, [base + disp32]` with a zero disp32 in the long form, to be relocated: its
     /// position
     fn lea_disp32(&mut self, dst: u8, base: u8) -> usize {
@@ -1039,6 +1046,7 @@ fn keeps_rax(options: &relax_session::Options, f: &Func, i: &Inst) -> bool {
             Callee::Asm(_) => false,
         },
         Inst::SlotAddr(..) | Inst::FnAddr(..) | Inst::Mov(..) | Inst::Load(..) | Inst::Store(..) | Inst::LoadX(..) | Inst::StoreX(..) => true,
+        Inst::Copy(_, _, size) if *size >= 16 && *size <= 512 && *size % 16 == 0 && options.target != "x86_64-unknown-none" && !crate::stats::opt_off(options, "-x64clobber") => true,
         Inst::Conv(Conv::IntToInt(_), ..) | Inst::Sel(..) | Inst::SelCmp(..) => true,
         // scalar float arithmetic (Gen::inst arms and Gen::fma): float registers, r10 / r11 only;
         // vector ops (Gen::vinst, index_operands) and int <-> float conversions use rax
@@ -1138,6 +1146,7 @@ pub fn reg_config(options: &relax_session::Options) -> RegConfig {
     };
     RegConfig {
         int_caller, int_callee: CALLEE_SAVED.to_vec(), abi_arg_int: &INT_ARGS, abi_ret_int: &[RAX, RDX],
+        abi_arg_flt: &[0, 1, 2, 3, 4, 5, 6, 7], abi_ret_flt: &[0, 1],
         flt_caller: flt, flt_callee: Vec::new(), slot_index_free: true, clobbers: Some(x64_clobbers), sym_class: 0,
         store_imm: |k| k == k as i32 as i64, fconst_remat: false, remat_cost: |_| 1, float_windows: false, defers,
     }
@@ -1192,14 +1201,26 @@ fn x64_defers(b: &Block, k: usize, uses: &[u32]) -> bool {
         if k + 1 == ne {
             return match (&b.insts[k], cmp) {
                 (Inst::IBinI(IOp::And, _, t, x, _), Cmp::K(Cond::Eq | Cond::Ne, _, t2, 0)) => x != t && once(*t) && t2 == *t,
+                (Inst::IBin(IOp::And, _, t, x, y), Cmp::K(Cond::Eq | Cond::Ne, _, t2, 0)) => x != t && y != t && once(*t) && t2 == *t,
                 (Inst::Load(Mem::Int(_, _), t, base, _), Cmp::K(_, _, t2, _)) => base != t && once(*t) && t2 == *t,
+                (Inst::LoadX(Mem::Int(_, _), t, base, idx, sh, _), Cmp::K(_, _, t2, _)) => base != t && idx != t && *sh <= 3 && once(*t) && t2 == *t,
                 (Inst::Load(Mem::Int(sz, _), t, base, _), Cmp::R(_, _, x, y)) => base != t && once(*t) && *sz == 8 && (x == *t) != (y == *t),
+                (Inst::LoadX(Mem::Int(sz, _), t, base, idx, sh, _), Cmp::R(_, _, x, y)) => base != t && idx != t && *sh <= 3 && once(*t) && *sz == 8 && (x == *t) != (y == *t),
                 (Inst::Load(Mem::F32 | Mem::F64, t, _, _), Cmp::F(cond, _, x, y)) => once(*t) && fload_cmp_ok(cond, *t, x, y),
                 _ => false,
             };
         }
     }
     let n = b.insts.len();
+    if bcmp.is_none() && k + 1 == n {
+        if let Term::Branch(c, _, _) = b.term {
+            return match b.insts[k] {
+                Inst::Load(Mem::Int(_, _), t, base, _) => t == c && base != t && once(t),
+                Inst::LoadX(Mem::Int(_, _), t, base, idx, sh, _) => t == c && base != t && idx != t && sh <= 3 && once(t),
+                _ => false,
+            };
+        }
+    }
     if k + 1 >= n {
         return false;
     }
@@ -1583,17 +1604,18 @@ struct Gen<'a> {
     /// (t, base, off): a float Load of t that the next instruction (an AVX FBin or FMulAdd, t's
     /// only use) reads as its memory operand instead
     mem_load: Option<(VReg, VReg, i32)>,
-    /// the block ends `t = x & K; t ==/!= 0; branch`: emitted as test x, K (the And skipped)
-    test_fuse: Option<(VReg, i64)>,
+    /// the block ends `t = x & K` or `t = x & y`, and `t ==/!= 0; branch`: emitted as `test`
+    /// (the And skipped): `(x, Ok((y, w64)) | Err(K))`
+    test_fuse: Option<(VReg, Result<(VReg, bool), i64>)>,
     /// the block ends `s = m >> t; c = s & 1; branch c` (s, c used once): emitted as bt m, t
     /// (the bit-test switch clusters), the shift and mask skipped -- (m, t)
     bt_fuse: Option<(VReg, VReg)>,
-    /// `t = load [base + off]; c = t cmp K` feeding the branch (t used once): cmp [base + off], K
-    /// in the load's width -- (base, off, bytes, K)
-    load_fuse: Option<(VReg, i32, u8, i64)>,
-    /// `t = load64 [base + off]; c = t cmp r` (or `r cmp t`) feeding the branch (t used once):
-    /// cmp [base + off], r / cmp r, [base + off] -- (base, off, r, the load is the left operand)
-    load_cmp: Option<(VReg, i32, VReg, bool)>,
+    /// `t = load [base (+ idx << sh) + off]; c = t cmp K` feeding the branch (t used once):
+    /// cmp [mem], K in the load's width -- (base, idx_sh, off, bytes, K)
+    load_fuse: Option<(VReg, Option<(VReg, u8)>, i32, u8, i64)>,
+    /// `t = load64 [base (+ idx << sh) + off]; c = t cmp r` (or `r cmp t`) feeding the branch
+    /// (t used once): cmp [mem], r / cmp r, [mem] -- (base, idx_sh, off, r, the load is left)
+    load_cmp: Option<(VReg, Option<(VReg, u8)>, i32, VReg, bool)>,
     /// `t = load f32/f64 [base + off]; branch on fcmp with t`: (base, off, t) -- ucomiss reg, [mem]
     fload_cmp: Option<(VReg, i32, VReg)>,
     /// per block: its loop depth (a branch whose targets are both laid out above jumps
@@ -1613,6 +1635,8 @@ struct Gen<'a> {
     low_only: Vec<bool>,
     /// passes::zero_above: values whose register is zero above that many bits
     zero_above: Vec<u8>,
+    /// regalloc::sign_above: values whose register is sign-extended above that many bits
+    sign_above: Vec<u8>,
     /// switch::switch_in_range: per block, its Switch needs no range test
     switch_in_range: Vec<bool>,
     /// regalloc::copy_reuse: (use position, spilled vreg) -> the register of a copy holding it
@@ -2450,33 +2474,59 @@ impl<'a> Gen<'a> {
             // the compare the branch reads (fused into cmp + jcc): the instructions before it
             let (bcmp, ne) = regalloc::branch_compare(b, &self.al.uses);
             let fused = bcmp.is_some();
-            // `t = x & K` and a branch on `t ==/!= 0` (t used once): test x, K
+            // `t = x & K` or `t = x & y` and a branch on `t ==/!= 0` (t used once): test x, K / test x, y
             self.test_fuse = None;
             if let (Some(Cmp::K(Cond::Eq | Cond::Ne, _, t2, 0)), true) = (bcmp, ne >= 1) {
-                if let Inst::IBinI(IOp::And, it, t, x, k) = &b.insts[ne - 1] {
-                    // a mask within 32 bits tests the low half (test r32, imm32: any of its bits); a
-                    // negative imm32 is sign-extended by the 64-bit form, so only for 64-bit values
-                    // (a narrower value's mask must not reach its upper bits)
-                    let ok = (0..=u32::MAX as i64).contains(k) || (it.bits == 64 && (i32::MIN as i64..0).contains(k));
-                    if *t == t2 && *x != *t && self.al.uses[t.0 as usize] == 1 && ok && x64_defers(b, ne - 1, &self.al.uses) {
-                        self.test_fuse = Some((*x, *k));
+                match &b.insts[ne - 1] {
+                    Inst::IBinI(IOp::And, it, t, x, k) => {
+                        // a mask within 32 bits tests the low half (test r32, imm32: any of its bits); a
+                        // negative imm32 is sign-extended by the 64-bit form, so only for 64-bit values
+                        // (a narrower value's mask must not reach its upper bits)
+                        let ok = (0..=u32::MAX as i64).contains(k) || (it.bits == 64 && (i32::MIN as i64..0).contains(k));
+                        if *t == t2 && *x != *t && self.al.uses[t.0 as usize] == 1 && ok && x64_defers(b, ne - 1, &self.al.uses) {
+                            self.test_fuse = Some((*x, Err(*k)));
+                        }
                     }
+                    Inst::IBin(IOp::And, it, t, x, y) => {
+                        if *t == t2 && *x != *t && *y != *t && self.al.uses[t.0 as usize] == 1 && x64_defers(b, ne - 1, &self.al.uses) {
+                            self.test_fuse = Some((*x, Ok((*y, *it != U32))));
+                        }
+                    }
+                    _ => {}
                 }
             }
-            // `t = load [p + o]` and a branch on `t cmp K` (t used once): cmp [p + o], K
+            // `t = load [p (+ idx << sh) + o]` and a branch on `t cmp K` (t used once): cmp [mem], K
             self.load_fuse = None;
             if let (Some(Cmp::K(cond, signed, t2, k)), true, None) = (bcmp, ne >= 1, self.test_fuse) {
-                if let Inst::Load(Mem::Int(sz, sx), t, base, off) = &b.insts[ne - 1] {
-                    if *t == t2 && base != t && self.al.uses[t.0 as usize] == 1 && load_cmp_fits(*sz, *sx, cond, signed, k) && x64_defers(b, ne - 1, &self.al.uses) {
-                        self.load_fuse = Some((*base, *off, *sz, k));
+                match &b.insts[ne - 1] {
+                    Inst::Load(Mem::Int(sz, sx), t, base, off) => {
+                        if *t == t2 && base != t && self.al.uses[t.0 as usize] == 1 && load_cmp_fits(*sz, *sx, cond, signed, k) && x64_defers(b, ne - 1, &self.al.uses) {
+                            self.load_fuse = Some((*base, None, *off, *sz, k));
+                        }
                     }
+                    Inst::LoadX(Mem::Int(sz, sx), t, base, idx, sh, off) => {
+                        if *t == t2 && base != t && idx != t && *sh <= 3 && self.al.uses[t.0 as usize] == 1 && load_cmp_fits(*sz, *sx, cond, signed, k) && x64_defers(b, ne - 1, &self.al.uses) {
+                            self.load_fuse = Some((*base, Some((*idx, *sh)), *off, *sz, k));
+                        }
+                    }
+                    _ => {}
                 }
             }
             self.load_cmp = None;
             if let (Some(Cmp::R(_, _, x, y)), true) = (bcmp, ne >= 1) {
-                if let Inst::Load(Mem::Int(8, _), t, base, off) = &b.insts[ne - 1] {
-                    if !crate::stats::opt_off(options, "-loadcmp") && (x == *t) != (y == *t) && base != t && self.al.uses[t.0 as usize] == 1 && x64_defers(b, ne - 1, &self.al.uses) {
-                        self.load_cmp = Some((*base, *off, if x == *t { y } else { x }, x == *t));
+                if !crate::stats::opt_off(options, "-loadcmp") {
+                    match &b.insts[ne - 1] {
+                        Inst::Load(Mem::Int(8, _), t, base, off) => {
+                            if (x == *t) != (y == *t) && base != t && self.al.uses[t.0 as usize] == 1 && x64_defers(b, ne - 1, &self.al.uses) {
+                                self.load_cmp = Some((*base, None, *off, if x == *t { y } else { x }, x == *t));
+                            }
+                        }
+                        Inst::LoadX(Mem::Int(8, _), t, base, idx, sh, off) => {
+                            if (x == *t) != (y == *t) && base != t && idx != t && *sh <= 3 && self.al.uses[t.0 as usize] == 1 && x64_defers(b, ne - 1, &self.al.uses) {
+                                self.load_cmp = Some((*base, Some((*idx, *sh)), *off, if x == *t { y } else { x }, x == *t));
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -2499,12 +2549,16 @@ impl<'a> Gen<'a> {
                     }
                 }
             }
-            // a branch on a loaded value itself (a bool field): cmp [p + o], 0
+            // a branch on a loaded value itself (a bool field): cmp [p (+ idx << sh) + o], 0
             if !fused && n >= 1 {
-                if let (Term::Branch(c, _, _), Inst::Load(Mem::Int(sz, _), t, base, off)) = (&b.term, &b.insts[n - 1]) {
-                    if c == t && base != t && self.al.uses[t.0 as usize] == 1 {
-                        self.load_fuse = Some((*base, *off, *sz, 0));
+                match (&b.term, &b.insts[n - 1]) {
+                    (Term::Branch(c, _, _), Inst::Load(Mem::Int(sz, _), t, base, off)) if c == t && base != t && self.al.uses[t.0 as usize] == 1 && x64_defers(b, n - 1, &self.al.uses) => {
+                        self.load_fuse = Some((*base, None, *off, *sz, 0));
                     }
+                    (Term::Branch(c, _, _), Inst::LoadX(Mem::Int(sz, _), t, base, idx, sh, off)) if c == t && base != t && idx != t && *sh <= 3 && self.al.uses[t.0 as usize] == 1 && x64_defers(b, n - 1, &self.al.uses) => {
+                        self.load_fuse = Some((*base, Some((*idx, *sh)), *off, *sz, 0));
+                    }
+                    _ => {}
                 }
             }
             // a checked op that ends the block, its overflow the branch's: made once, flags kept
@@ -2628,7 +2682,7 @@ impl<'a> Gen<'a> {
                     self.fin_i(d, rd);
                     continue;
                 }
-                if x64_bmi1_andn_on(options) && ii + 1 < ne && x64_bmi1_andn_pair(inst, &b.insts[ii + 1], &self.al.uses).is_some() {
+                if x64_bmi1_andn_on(options) && ii + 1 < ne - usize::from(into_branch) && x64_bmi1_andn_pair(inst, &b.insts[ii + 1], &self.al.uses).is_some() {
                     andn_at = Some(ii);
                     continue;
                 }
@@ -4388,9 +4442,28 @@ impl<'a> Gen<'a> {
                     // the flags of the compare just made for its value (or a select on it)
                     Some(cmp @ (Cmp::R(..) | Cmp::K(..))) if self.sel_flags.is_some_and(|(fc, _)| fc == cmp) && (!self.sel_gap || self.a.flags_kept()) => self.sel_flags.map(|(_, cc)| cc),
                     Some(Cmp::R(cond, signed, _, _)) if self.load_cmp.is_some() => {
-                        let (base, off, other, load_lhs) = self.load_cmp.take().unwrap();
-                        let ro = self.use_i(options, other, R10);
-                        let (rb, disp) = self.base_disp(options, base, R11, off);
+                        let (base, idx, off, other, load_lhs) = self.load_cmp.take().unwrap();
+                        let (ro, rb, disp, sib) = match idx {
+                            None => {
+                                let ro = self.use_i(options, other, R10);
+                                let (rb, disp) = self.base_disp(options, base, R11, off);
+                                (ro, rb, disp, None)
+                            }
+                            Some((i, sh)) => {
+                                let ri = self.use_i(options, i, R10);
+                                let (rb, disp) = self.base_disp(options, base, R11, off);
+                                if ri == R10 && !matches!(self.uloc(other), Loc::Reg(_)) {
+                                    self.a.sib = Some((R10, sh));
+                                    self.a.lea(R11, rb, disp);
+                                    let ro = self.use_i(options, other, R10);
+                                    (ro, R11, 0, None)
+                                } else {
+                                    let ro = self.use_i(options, other, R10);
+                                    (ro, rb, disp, Some((ri, sh)))
+                                }
+                            }
+                        };
+                        self.a.sib = sib;
                         // REX.W 39 /r: cmp r/m64, r64 (load - r); REX.W 3B /r: cmp r64, r/m64 (r - load)
                         self.a.rex(true, ro, 0, rb, false);
                         self.a.byte(if load_lhs { 0x39 } else { 0x3b });
@@ -4402,13 +4475,15 @@ impl<'a> Gen<'a> {
                         Some(icc(cond, signed))
                     }
                     Some(Cmp::K(cond, signed, _, _)) if self.load_fuse.is_some() => {
-                        let (base, off, sz, k) = self.load_fuse.take().unwrap();
+                        let (base, idx, off, sz, k) = self.load_fuse.take().unwrap();
+                        let ri = idx.map(|(i, sh)| (self.use_i(options, i, R10), sh));
                         let (rb, disp) = self.base_disp(options, base, R11, off);
+                        self.a.sib = ri;
                         self.cmp_mem_imm(rb, disp, sz, k);
                         Some(icc(cond, signed))
                     }
                     Some(Cmp::K(cond, signed, x, k)) => match self.test_fuse.take() {
-                        Some((src, mask)) => {
+                        Some((src, Err(mask))) => {
                             // test src, imm32 (F7 /0 id): 32-bit for a mask within 32 bits, REX.W
                             // for a negative one (sign-extended to 64)
                             let rs = self.use_i(options, src, R10);
@@ -4416,6 +4491,19 @@ impl<'a> Gen<'a> {
                             self.a.byte(0xf7);
                             self.a.modrm_rr(0, rs);
                             self.a.u32(mask as i32 as u32);
+                            Some(icc(cond, signed))
+                        }
+                        Some((src, Ok((rhs, w64)))) => {
+                            // test src, rhs (85 /r): 64-bit for non-U32, 32-bit for U32
+                            let rx = self.use_i(options, src, R10);
+                            let ry = self.use_i(options, rhs, R11);
+                            if w64 {
+                                self.a.test_rr(rx, ry);
+                            } else {
+                                self.a.rex(false, ry, 0, rx, false);
+                                self.a.byte(0x85);
+                                self.a.modrm_rr(ry, rx);
+                            }
                             Some(icc(cond, signed))
                         }
                         None => {
@@ -4462,8 +4550,10 @@ impl<'a> Gen<'a> {
                         }
                     }
                     None if self.load_fuse.is_some() => {
-                        let (base, off, sz, k) = self.load_fuse.take().unwrap();
+                        let (base, idx, off, sz, k) = self.load_fuse.take().unwrap();
+                        let ri = idx.map(|(i, sh)| (self.use_i(options, i, R10), sh));
                         let (rb, disp) = self.base_disp(options, base, R11, off);
+                        self.a.sib = ri;
                         self.cmp_mem_imm(rb, disp, sz, k);
                         Some(CC_NE)
                     }
@@ -4764,10 +4854,23 @@ impl<'a> Gen<'a> {
                 let ra = self.use_i(options, *a, R10);
                 let rd = self.def_i(*d, R10);
                 self.a.mov_rr(rd, ra);
-                let ext = if matches!(i, Inst::INeg(..)) { 3 } else { 2 };
-                self.a.grp3(ext, rd);
-                if !self.low_only[d.0 as usize] {
-                    self.a.extend(rd, it.bits, it.signed);
+                let neg = matches!(i, Inst::INeg(..));
+                let ext = if neg { 3 } else { 2 };
+                if *it == U32 {
+                    self.a.rex(false, 0, 0, rd, false);
+                    self.a.byte(0xf7);
+                    self.a.modrm_rr(ext, rd);
+                    if neg {
+                        self.last_alu = Some((rd, self.a.pos()));
+                    }
+                } else {
+                    self.a.grp3(ext, rd);
+                    if neg && it.bits == 64 {
+                        self.last_alu = Some((rd, self.a.pos()));
+                    }
+                    if !self.low_only[d.0 as usize] {
+                        self.a.extend(rd, it.bits, it.signed);
+                    }
                 }
                 self.fin_i(*d, rd);
             }
@@ -5177,7 +5280,7 @@ impl<'a> Gen<'a> {
                     }
                     return;
                 }
-                if *size >= 32 && *size <= 512 && !integer_only {
+                if *size >= 16 && *size <= 512 && !integer_only {
                     // 16-byte movups through the float scratch (rep movsb's start-up costs
                     // ~30 cycles: Option<T> moves of a few hundred bytes in hot paths)
                     let size = *size as i32;
@@ -7179,6 +7282,16 @@ impl<'a> Gen<'a> {
         // the block's branch reads this op's overflow flag (ovf_op): the op at its type's width (a
         // 32-bit op for i32, then the extension), never lea or neg + add
         let ovf = std::mem::take(&mut self.ovf_form);
+        // Swap commutative (Stack, Reg) operands when d lives in b's register so b stays in place
+        // and the spilled operand is folded directly into the memory-operand instruction `op rd, [rbp + disp]`.
+        let (a, b) = match (self.uloc(a), self.uloc(b)) {
+            (Loc::Stack(_), Loc::Reg(rb))
+                if matches!(op, IOp::Add | IOp::Mul | IOp::And | IOp::Or | IOp::Xor) && self.def_i(d, R10) == rb =>
+            {
+                (b, a)
+            }
+            _ => (a, b),
+        };
         // a spilled first operand of a register result loads straight into it, unless b lives there
         // (uloc covers a spilled b's window; a rematerialised b's window register counts too: b's
         // last read can share d's register, and the load would overwrite b before the operation
@@ -7222,6 +7335,10 @@ impl<'a> Gen<'a> {
             }
             if (w || ovf) && it.bits < 64 && !matches!(op, IOp::And | IOp::Or | IOp::Xor) && !self.low_only[d.0 as usize] {
                 self.a.extend(rd, it.bits, it.signed);
+            } else if matches!(op, IOp::Add | IOp::Sub | IOp::And | IOp::Or | IOp::Xor)
+                && (it.bits == 64 || it == U32 || matches!(op, IOp::And | IOp::Or | IOp::Xor))
+            {
+                self.last_alu = Some((rd, self.a.pos()));
             }
             self.fin_i(d, rd);
             return;
@@ -7358,11 +7475,15 @@ impl<'a> Gen<'a> {
         // two-address form; when d aliases b, swap commutative operands or compute in rax
         let commutative = matches!(op, IOp::Add | IOp::Mul | IOp::And | IOp::Or | IOp::Xor);
         let (ra, rb) = if rd == rb && rd != ra && commutative { (rb, ra) } else { (ra, rb) };
-        // a 64-bit sum into a third register: lea rd, [ra + rb] (one instruction for mov + add;
-        // flags are not read after a register-register add, see last_alu)
-        if op == IOp::Add && it.bits == 64 && rd != ra && rd != rb && rb != RSP && !ovf {
+        // a 64-bit or u32 sum into a third register: lea rd, [ra + rb] (one instruction for mov + add;
+        // 32-bit lea zero-extends for u32; lea does not set flags)
+        if op == IOp::Add && (it.bits == 64 || it == U32) && rd != ra && rd != rb && rb != RSP && !ovf {
             self.a.sib = Some((rb, 0));
-            self.a.lea(rd, ra, 0);
+            if it == U32 {
+                self.a.lea32(rd, ra, 0);
+            } else {
+                self.a.lea(rd, ra, 0);
+            }
             self.fin_i(d, rd);
             return;
         }
@@ -7373,9 +7494,12 @@ impl<'a> Gen<'a> {
             self.a.modrm_rr(3, rd);
             if it == U32 {
                 self.a.alu_rr32(0x01, rd, ra);
+                self.last_alu = Some((rd, self.a.pos()));
             } else {
                 self.a.alu_rr(0x01, rd, ra);
-                if it.bits < 64 && !self.low_only[d.0 as usize] {
+                if it.bits == 64 {
+                    self.last_alu = Some((rd, self.a.pos()));
+                } else if !self.low_only[d.0 as usize] {
                     self.a.extend(rd, it.bits, it.signed);
                 }
             }
@@ -7410,6 +7534,9 @@ impl<'a> Gen<'a> {
                 self.a.extend(work, it.bits, it.signed);
             }
             self.a.mov_rr(rd, work);
+            if it == U32 && matches!(op, IOp::Add | IOp::Sub | IOp::And | IOp::Or | IOp::Xor) {
+                self.last_alu = Some((rd, self.a.pos()));
+            }
             self.fin_i(d, rd);
             return;
         }
@@ -7430,6 +7557,11 @@ impl<'a> Gen<'a> {
             self.a.extend(work, it.bits, it.signed);
         }
         self.a.mov_rr(rd, work);
+        if matches!(op, IOp::Add | IOp::Sub | IOp::And | IOp::Or | IOp::Xor)
+            && (it.bits == 64 || matches!(op, IOp::And | IOp::Or | IOp::Xor))
+        {
+            self.last_alu = Some((rd, self.a.pos()));
+        }
         self.fin_i(d, rd);
     }
 
@@ -7438,9 +7570,10 @@ impl<'a> Gen<'a> {
             Conv::IntToInt(it) => {
                 let rs = self.use_i(options, s, R10);
                 let rd = self.def_i(d, R10);
-                // zero above fewer bits than the target: the extension is the value itself
+                // zero- or sign-extended above fewer bits than the target: the extension is the value itself
                 let z = self.zero_above.get(s.0 as usize).copied().unwrap_or(0);
-                if !self.low_only[d.0 as usize] && !crate::passes::cast_is_move(z, it) {
+                let ext = self.sign_above.get(s.0 as usize).copied().unwrap_or(0);
+                if !self.low_only[d.0 as usize] && !crate::passes::cast_is_move(z, it) && !(it.signed && ext > 0 && ext <= it.bits) {
                     self.a.extend_from(rd, rs, it.bits, it.signed);
                 } else {
                     self.a.mov_rr(rd, rs);
@@ -7974,10 +8107,17 @@ impl<'a> Gen<'a> {
             match op {
                 IOp::Mul if lea.is_some() => self.a.mul_lea(false, rd, ra, lea.unwrap()),
                 IOp::Mul => {
+                    let k32 = k as i32;
                     self.a.rex(false, rd, 0, ra, false);
-                    self.a.byte(0x69);
-                    self.a.modrm_rr(rd, ra);
-                    self.a.u32(k as i32 as u32);
+                    if (-128..128).contains(&k32) {
+                        self.a.byte(0x6b);
+                        self.a.modrm_rr(rd, ra);
+                        self.a.byte(k32 as i8 as u8);
+                    } else {
+                        self.a.byte(0x69);
+                        self.a.modrm_rr(rd, ra);
+                        self.a.u32(k32 as u32);
+                    }
                 }
                 IOp::Shl | IOp::Shr | IOp::Rotl => {
                     self.a.mov_rr(rd, ra);
@@ -7985,6 +8125,10 @@ impl<'a> Gen<'a> {
                     self.a.byte(0xc1);
                     self.a.modrm_rr(match op { IOp::Shl => 4, IOp::Rotl => 0, _ => 5 }, rd);
                     self.a.byte((k & 31) as u8);
+                }
+                IOp::Add | IOp::Sub if rd != ra => {
+                    let disp = if op == IOp::Add { k as i32 } else { (k as i32).wrapping_neg() };
+                    self.a.lea32(rd, ra, disp);
                 }
                 _ => {
                     self.a.mov_rr(rd, ra);
@@ -7995,16 +8139,18 @@ impl<'a> Gen<'a> {
                         IOp::Sub => 5,
                         _ => 6, // Xor
                     };
+                    let k32 = k as i32;
                     self.a.rex(false, 0, 0, rd, false);
-                    if (-128..128).contains(&k) {
+                    if (-128..128).contains(&k32) {
                         self.a.byte(0x83);
                         self.a.modrm_rr(ext, rd);
-                        self.a.byte(k as i8 as u8);
+                        self.a.byte(k32 as i8 as u8);
                     } else {
                         self.a.byte(0x81);
                         self.a.modrm_rr(ext, rd);
-                        self.a.u32(k as i32 as u32);
+                        self.a.u32(k32 as u32);
                     }
+                    self.last_alu = Some((rd, self.a.pos()));
                 }
             }
             self.fin_i(d, rd);
@@ -8013,11 +8159,17 @@ impl<'a> Gen<'a> {
         match op {
             IOp::Mul if lea.is_some() => self.a.mul_lea(true, rd, ra, lea.unwrap()),
             IOp::Mul if k as i32 as i64 == k => {
-                // imul rd, ra, imm32
+                // imul rd, ra, imm8 / imm32
                 self.a.rex(true, rd, 0, ra, false);
-                self.a.byte(0x69);
-                self.a.modrm_rr(rd, ra);
-                self.a.u32(k as i32 as u32);
+                if (-128..128).contains(&k) {
+                    self.a.byte(0x6b);
+                    self.a.modrm_rr(rd, ra);
+                    self.a.byte(k as i8 as u8);
+                } else {
+                    self.a.byte(0x69);
+                    self.a.modrm_rr(rd, ra);
+                    self.a.u32(k as i32 as u32);
+                }
             }
             // a 64-bit operation's imm32 is sign-extended: a constant outside i32 (`x & 0xffff_ffff`
             // in place, `x + (1 << 40)`) is applied from the scratch register, never truncated
@@ -8524,6 +8676,7 @@ fn compile_freq_with(options: &relax_session::Options, f: &Func, env: &Env, freq
         win_start,
         low_only: crate::passes::low_bits_only(options, f),
         zero_above: Vec::new(),
+        sign_above: Vec::new(),
         switch_in_range: Vec::new(),
         copy_reg: FxHashMap::default(),
         non_nan_fconst: if !has_fconst || !has_fminmax {
@@ -8614,6 +8767,7 @@ fn compile_freq_with(options: &relax_session::Options, f: &Func, env: &Env, freq
     // read only at integer casts: a function without one needs no table
     if has_cast {
         g.zero_above = crate::passes::zero_above(options, g.f, &g.low_only);
+        g.sign_above = regalloc::sign_above(options, g.f, &g.low_only);
     }
     if env.opt_regs || g.f.full {
         g.copy_reg = regalloc::copy_reuse(options, g.f, &g.al);
@@ -10286,6 +10440,240 @@ mod cross_tests {
         // `adc reg, 0` (0x83 /2 0x00) and no `setb` (0x0f 0x92).
         assert_eq!(code.windows(3).filter(|w| w[0] == 0x83 && (w[1] & 0xf8) == 0xd0 && w[2] == 0x00).count(), 1, "expected adc reg, 0 in {code:02x?}");
         assert!(!code.windows(2).any(|w| w == [0x0f, 0x92]), "unexpected setb in {code:02x?}");
+    }
+}
+
+#[cfg(test)]
+mod cross_tests {
+    use super::*;
+
+    #[test]
+    fn x64_copy_16b_uses_simd_and_keeps_rax() {
+        let mut f = Func::new("copy16".into(), 0);
+        let [dst, src] = [f.vreg(Cls::I), f.vreg(Cls::I)];
+        f.params = vec![dst, src];
+        let bb = f.block() as usize;
+        f.blocks[bb].insts = vec![Inst::Copy(dst, src, 16)];
+        f.blocks[bb].pos = vec![0];
+        f.blocks[bb].term = Term::Ret(vec![]);
+        f.verify().unwrap();
+        let mut o = relax_session::Options::default();
+        o.opt.push("+checkra".into());
+        assert!(keeps_rax(&o, &f, &Inst::Copy(dst, src, 16)));
+        assert!(keeps_rax(&o, &f, &Inst::Copy(dst, src, 32)));
+        assert!(keeps_rax(&o, &f, &Inst::Copy(dst, src, 512)));
+        assert!(!keeps_rax(&o, &f, &Inst::Copy(dst, src, 24)));
+        assert!(!keeps_rax(&o, &f, &Inst::Copy(dst, src, 8)));
+        assert!(!keeps_rax(&o, &f, &Inst::Copy(dst, src, 528)));
+        let mut none_o = o.clone();
+        none_o.target = "x86_64-unknown-none".into();
+        assert!(!keeps_rax(&none_o, &f, &Inst::Copy(dst, src, 16)));
+        let body = compile(&o, &f, &Env::standalone(true)).unwrap();
+        let code = &body.code[..body.text_len as usize];
+        // movups xmm15, [src]; movups [dst], xmm15 (0x0f 0x10 and 0x0f 0x11)
+        assert!(code.windows(2).any(|w| w == [0x0f, 0x10]), "expected movups load in {code:02x?}");
+        assert!(code.windows(2).any(|w| w == [0x0f, 0x11]), "expected movups store in {code:02x?}");
+    }
+
+    #[test]
+    fn x64_peepholes_imul8_u32_lea_last_alu_sign_above_test_and_loadx() {
+        let mut o = relax_session::Options::default();
+        o.opt.push("+checkra".into());
+        let u64t = IntTy { bits: 64, signed: false };
+
+        // 1) 1-byte 0x6b for i8-fitting imul (both 64-bit and U32) instead of 0x69.
+        for ty in [u64t, U32] {
+            let mut f = Func::new("imul8".into(), 0);
+            let [a, d] = [f.vreg(Cls::I), f.vreg(Cls::I)];
+            f.params = vec![a];
+            f.rets = vec![Cls::I];
+            let bb = f.block() as usize;
+            f.blocks[bb].insts = vec![Inst::IBinI(IOp::Mul, ty, d, a, 7)];
+            f.blocks[bb].pos = vec![0];
+            f.blocks[bb].term = Term::Ret(vec![d]);
+            let body = compile(&o, &f, &Env::standalone(true)).unwrap();
+            let code = &body.code[..body.text_len as usize];
+            assert!(code.contains(&0x6b), "ty={ty:?}: expected imul imm8 (0x6b) in {code:02x?}");
+            assert!(!code.contains(&0x69), "ty={ty:?}: unexpected imul imm32 (0x69) in {code:02x?}");
+        }
+
+        // 2) 32-bit lea for U32 Add/Sub into a different register (0x8d without REX.W).
+        {
+            let mut f = Func::new("u32_lea".into(), 0);
+            let [a, b, d, e] = std::array::from_fn(|_| f.vreg(Cls::I));
+            f.params = vec![a, b];
+            f.rets = vec![Cls::I, Cls::I];
+            let bb = f.block() as usize;
+            // Both a and b stay live past Add (read by Xor), so d must go to a third register -> 32-bit lea!
+            f.blocks[bb].insts = vec![
+                Inst::IBin(IOp::Add, U32, d, a, b),
+                Inst::IBin(IOp::Xor, U32, e, a, b),
+            ];
+            f.blocks[bb].pos = vec![0, 1];
+            f.blocks[bb].term = Term::Ret(vec![d, e]);
+            let body = compile(&o, &f, &Env::standalone(true)).unwrap();
+            let code = &body.code[..body.text_len as usize];
+            assert!(code.contains(&0x8d), "expected 32-bit lea (0x8d) for U32 Add in {code:02x?}");
+        }
+        {
+            let mut f = Func::new("u32_lea_imm".into(), 0);
+            let [a, d] = [f.vreg(Cls::I), f.vreg(Cls::I)];
+            f.params = vec![a];
+            f.rets = vec![Cls::I, Cls::I];
+            let bb = f.block() as usize;
+            f.blocks[bb].insts = vec![Inst::IBinI(IOp::Sub, U32, d, a, 5)];
+            f.blocks[bb].pos = vec![0];
+            f.blocks[bb].term = Term::Ret(vec![d, a]);
+            let body = compile(&o, &f, &Env::standalone(true)).unwrap();
+            let code = &body.code[..body.text_len as usize];
+            assert!(code.contains(&0x8d), "expected 32-bit lea (0x8d) for U32 Sub imm in {code:02x?}");
+        }
+
+        // 3) last_alu elides redundant `test r, r` (0x85) after INeg and U32 ibin_imm.
+        for kind in 0..3 {
+            let mut f = Func::new(format!("last_alu_{kind}"), 0);
+            let [a, b, d, c, t, e] = std::array::from_fn(|_| f.vreg(Cls::I));
+            f.params = vec![a, b];
+            f.rets = vec![Cls::I];
+            for _ in 0..3 { f.block(); }
+            let alu = match kind {
+                0 => Inst::INeg(u64t, d, a),
+                1 => Inst::INeg(U32, d, a),
+                _ => Inst::IBinI(IOp::Xor, U32, d, a, 0x55),
+            };
+            f.blocks[0].insts = vec![alu, Inst::ICmpI(Cond::Eq, false, c, d, 0)];
+            f.blocks[0].term = Term::Branch(c, 1, 2);
+            f.blocks[1].insts = vec![Inst::Iconst(t, 1)];
+            f.blocks[1].term = Term::Ret(vec![t]);
+            f.blocks[2].insts = vec![Inst::Iconst(e, 2)];
+            f.blocks[2].term = Term::Ret(vec![e]);
+            for bl in &mut f.blocks { bl.pos.resize(bl.insts.len(), 0); }
+            let body = compile(&o, &f, &Env::standalone(true)).unwrap();
+            let code = &body.code[..body.text_len as usize];
+            assert!(!code.contains(&0x85), "kind={kind}: redundant test r, r (0x85) in {code:02x?}");
+        }
+
+        // 4) sign_above elides movsxd (0x63) on i16 load -> i32 cast.
+        {
+            let mut f = Func::new("x64_sign_above".into(), 0);
+            let [ptr, raw, wide] = std::array::from_fn(|_| f.vreg(Cls::I));
+            f.params = vec![ptr];
+            f.rets = vec![Cls::I];
+            let bb = f.block() as usize;
+            f.blocks[bb].insts = vec![
+                Inst::Load(Mem::Int(2, true), raw, ptr, 0),
+                Inst::Conv(Conv::IntToInt(IntTy { bits: 32, signed: true }), wide, raw),
+            ];
+            f.blocks[bb].pos = vec![0, 1];
+            f.blocks[bb].term = Term::Ret(vec![wide]);
+            let body = compile(&o, &f, &Env::standalone(true)).unwrap();
+            let code = &body.code[..body.text_len as usize];
+            assert!(!code.contains(&0x63), "unexpected movsxd (0x63) in {code:02x?}");
+        }
+
+        // 5) Register IBin(And) folds into `test r, r` (0x85) before BranchCmp(Eq/Ne, _, 0)
+        //    and does not drop a preceding INot when BMI1 is enabled.
+        for bmi1 in [false, true] {
+            let mut f = Func::new(format!("test_reg_bmi1_{bmi1}"), 0);
+            let [a, b, na, m, c, t, e] = std::array::from_fn(|_| f.vreg(Cls::I));
+            f.params = vec![a, b];
+            f.rets = vec![Cls::I];
+            for _ in 0..3 { f.block(); }
+            f.blocks[0].insts = vec![
+                Inst::INot(u64t, na, a),
+                Inst::IBin(IOp::And, u64t, m, b, na),
+                Inst::ICmpI(Cond::Ne, false, c, m, 0),
+            ];
+            f.blocks[0].term = Term::Branch(c, 1, 2);
+            f.blocks[1].insts = vec![Inst::Iconst(t, 1)];
+            f.blocks[1].term = Term::Ret(vec![t]);
+            f.blocks[2].insts = vec![Inst::Iconst(e, 2)];
+            f.blocks[2].term = Term::Ret(vec![e]);
+            for bl in &mut f.blocks { bl.pos.resize(bl.insts.len(), 0); }
+            let mut ob = o.clone();
+            ob.cpu.bmi1 = bmi1;
+            let body = compile(&ob, &f, &Env::standalone(true)).unwrap();
+            let code = &body.code[..body.text_len as usize];
+            // Must emit `not` (0xf7 /2) AND `test` (0x85), never `and` (0x21).
+            assert!(code.contains(&0x85), "bmi1={bmi1}: expected test (0x85) in {code:02x?}");
+            assert!(code.contains(&0xf7), "bmi1={bmi1}: INot was dropped in {code:02x?}");
+            assert!(!code.contains(&0x21), "bmi1={bmi1}: unexpected and (0x21) in {code:02x?}");
+        }
+
+        // 6) Inst::LoadX folds into load_fuse (`cmp [base + idx*8 + 16], 42`) and load_cmp (`cmp [base + idx*8 + 8], other`).
+        {
+            let mut f = Func::new("loadx_fuse_imm".into(), 0);
+            let [base, idx, v, c, t, e] = std::array::from_fn(|_| f.vreg(Cls::I));
+            f.params = vec![base, idx];
+            f.rets = vec![Cls::I];
+            for _ in 0..3 { f.block(); }
+            f.blocks[0].insts = vec![
+                Inst::LoadX(Mem::Int(8, false), v, base, idx, 3, 16),
+                Inst::ICmpI(Cond::Eq, false, c, v, 42),
+            ];
+            f.blocks[0].term = Term::Branch(c, 1, 2);
+            f.blocks[1].insts = vec![Inst::Iconst(t, 1)];
+            f.blocks[1].term = Term::Ret(vec![t]);
+            f.blocks[2].insts = vec![Inst::Iconst(e, 2)];
+            f.blocks[2].term = Term::Ret(vec![e]);
+            for bl in &mut f.blocks { bl.pos.resize(bl.insts.len(), 0); }
+            let body = compile(&o, &f, &Env::standalone(true)).unwrap();
+            let code = &body.code[..body.text_len as usize];
+            // `cmp qword [base + idx*8 + 16], 42`: 0x83 (ModRM 0x7c = /7 + SIB + disp8) ... 16, 42; no `mov reg, [mem]` (0x8b).
+            assert!(code.windows(2).any(|w| w == [0x83, 0x7c]), "expected SIB cmp [mem], imm8 in {code:02x?}");
+            assert!(!code.contains(&0x8b), "unexpected load mov (0x8b) in {code:02x?}");
+        }
+        {
+            let mut f = Func::new("loadx_fuse_cmp".into(), 0);
+            let [base, idx, other, v, c, t, e] = std::array::from_fn(|_| f.vreg(Cls::I));
+            f.params = vec![base, idx, other];
+            f.rets = vec![Cls::I];
+            for _ in 0..3 { f.block(); }
+            f.blocks[0].insts = vec![
+                Inst::LoadX(Mem::Int(8, false), v, base, idx, 3, 8),
+                Inst::ICmp(Cond::Lt, false, c, v, other),
+            ];
+            f.blocks[0].term = Term::Branch(c, 1, 2);
+            f.blocks[1].insts = vec![Inst::Iconst(t, 1)];
+            f.blocks[1].term = Term::Ret(vec![t]);
+            f.blocks[2].insts = vec![Inst::Iconst(e, 2)];
+            f.blocks[2].term = Term::Ret(vec![e]);
+            for bl in &mut f.blocks { bl.pos.resize(bl.insts.len(), 0); }
+            let body = compile(&o, &f, &Env::standalone(true)).unwrap();
+            let code = &body.code[..body.text_len as usize];
+            // `cmp [base + idx*8 + 8], other`: opcode 0x39 with SIB (mod=01, rm=4 -> (modrm & 0xc7) == 0x44); no `mov reg, [mem]` (0x8b).
+            assert!(code.windows(2).any(|w| w[0] == 0x39 && (w[1] & 0xc7) == 0x44), "expected SIB cmp [mem], reg (0x39) in {code:02x?}");
+            assert!(!code.contains(&0x8b), "unexpected load mov (0x8b) in {code:02x?}");
+        }
+
+        // 7) Commutative (Stack, Reg) swap in ibin when rd == rb compiles cleanly under spill pressure.
+        {
+            let mut f = Func::new("comm_spill_swap".into(), 0);
+            let ps: Vec<VReg> = (0..14).map(|_| f.vreg(Cls::I)).collect();
+            f.params = ps.clone();
+            f.rets = vec![Cls::I];
+            let bb = f.block() as usize;
+            let mut acc = ps[0];
+            for &p in &ps[1..] {
+                let next = f.vreg(Cls::I);
+                // Put earlier/spilled param on LHS and hot accumulator on RHS so rd == rb with (Stack, Reg).
+                f.blocks[bb].insts.push(Inst::IBin(IOp::Xor, u64t, next, p, acc));
+                acc = next;
+            }
+            // Keep all params live at the end so some must spill.
+            for &p in &ps {
+                let next = f.vreg(Cls::I);
+                f.blocks[bb].insts.push(Inst::IBin(IOp::Add, u64t, next, p, acc));
+                acc = next;
+            }
+            let n_insts = f.blocks[bb].insts.len();
+            f.blocks[bb].pos.resize(n_insts, 0);
+            f.blocks[bb].term = Term::Ret(vec![acc]);
+            let body = compile(&o, &f, &Env::standalone(true)).unwrap();
+            let code = &body.code[..body.text_len as usize];
+            // Should fold spilled operands directly into memory-operand xor (0x33) / add (0x03).
+            assert!(code.contains(&0x33) || code.contains(&0x03), "expected reg-mem xor/add (0x33/0x03) in {code:02x?}");
+        }
     }
 }
 

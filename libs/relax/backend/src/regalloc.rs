@@ -16,9 +16,11 @@ pub struct RegConfig {
     pub int_caller: Vec<u8>,
     /// allocatable callee-saved integer registers (saved once in the prologue)
     pub int_callee: Vec<u8>,
-    /// Integer argument and result registers in ABI order, for soft placement preferences.
+    /// Integer and float/vector argument and result registers in ABI order, for soft placement preferences.
     pub abi_arg_int: &'static [u8],
     pub abi_ret_int: &'static [u8],
+    pub abi_arg_flt: &'static [u8],
+    pub abi_ret_flt: &'static [u8],
     pub flt_caller: Vec<u8>,
     pub flt_callee: Vec<u8>,
     /// indexed accesses ([base + idx << k + disp]) take a stack-slot base for free (x64 [rbp + ..]);
@@ -1382,21 +1384,37 @@ fn place_vregs<'a>(options: &relax_session::Options, f: &'a Func, cfg: &RegConfi
         block_end.push(pos);
         pos += 2;
     }
+    let (wts, mut depth_cache) = block_weights_with_depth(options, f, &reach, freq, pre.depth);
     // call_res: (call position, a result of the call)
     let mut use_count = vec![0u32; nv as usize];
     let hint_abi = thorough && !crate::stats::opt_off(options, "-abihint");
-    let mut abi_pref = if hint_abi { vec![u8::MAX; nv as usize] } else { Vec::new() };
-    let mut hint = |vals: &[VReg], regs: &[u8]| {
-        let ints = vals.iter().filter(|v| f.vregs[v.0 as usize] == Cls::I);
-        for (v, &reg) in ints.zip(regs) {
+    // (preferred physical register, highest block weight seen for that ABI site)
+    let mut abi_pref = if hint_abi { vec![(u8::MAX, -1.0f32); nv as usize] } else { Vec::new() };
+    let mut hint = |vals: &[VReg], int_regs: &[u8], flt_regs: &[u8], w: f32| {
+        let mut ni = 0usize;
+        let mut nf = 0usize;
+        for v in vals {
+            let reg = match f.vregs[v.0 as usize] {
+                Cls::I => {
+                    let Some(&r) = int_regs.get(ni) else { continue };
+                    ni += 1;
+                    r
+                }
+                Cls::F32 | Cls::F64 | Cls::V128 => {
+                    let Some(&r) = flt_regs.get(nf) else { continue };
+                    nf += 1;
+                    r
+                }
+                Cls::V256 => continue,
+            };
             let pref = &mut abi_pref[v.0 as usize];
-            if *pref == u8::MAX {
-                *pref = reg;
+            if w > pref.1 {
+                *pref = (reg, w);
             }
         }
     };
     if hint_abi {
-        hint(&f.params, cfg.abi_arg_int);
+        hint(&f.params, cfg.abi_arg_int, cfg.abi_arg_flt, wts.first().copied().unwrap_or(1.0));
     }
     for (bi, b) in f.blocks.iter().enumerate() {
         if !reach[bi] {
@@ -1406,8 +1424,8 @@ fn place_vregs<'a>(options: &relax_session::Options, f: &'a Func, cfg: &RegConfi
         for (ii, i) in b.insts.iter().enumerate() {
             if hint_abi {
                 if let Inst::Call(Callee::Fn(_) | Callee::Host(_) | Callee::Indirect(_) | Callee::CFn(..) | Callee::CHost(..), args, rets) = i {
-                    hint(rets, cfg.abi_ret_int);
-                    hint(args, cfg.abi_arg_int);
+                    hint(rets, cfg.abi_ret_int, cfg.abi_ret_flt, wts[bi]);
+                    hint(args, cfg.abi_arg_int, cfg.abi_arg_flt, wts[bi]);
                 }
             }
             for &u in tab.uses(k0 + ii) {
@@ -1426,7 +1444,7 @@ fn place_vregs<'a>(options: &relax_session::Options, f: &'a Func, cfg: &RegConfi
         }
         if hint_abi {
             if let Term::Ret(vals) = &b.term {
-                hint(vals, cfg.abi_ret_int);
+                hint(vals, cfg.abi_ret_int, cfg.abi_ret_flt, wts[bi]);
             }
         }
         for &u in tab.uses(k0 + b.insts.len()) {
@@ -1449,7 +1467,6 @@ fn place_vregs<'a>(options: &relax_session::Options, f: &'a Func, cfg: &RegConfi
     for p in &f.params {
         start[p.0 as usize] = 0;
     }
-    let (wts, mut depth_cache) = block_weights_with_depth(options, f, &reach, freq, pre.depth);
     let aff = affinities(f, &reach, &block_start, &ranges, &wts);
     let (mut remat, base_only) = pre.remat.unwrap_or_else(|| {
         let depth = depth_cache.get_or_insert_with(|| loop_depths(f, &reach));
@@ -1861,12 +1878,19 @@ fn place_vregs<'a>(options: &relax_session::Options, f: &'a Func, cfg: &RegConfi
                 cands.insert(0, c);
             }
         }
-        // A hint only changes the order of the caller pool. Check the entire unit's hull
-        // against occupied registers (including instruction clobbers) before preferring it.
-        if hint_abi && is_int && !crossing && !is_cold(v) {
-            let pref = abi_pref[v as usize];
-            if caller.contains(&pref) && !occ.overlaps_range(pref as usize, r[0].0, r[r.len() - 1].1) {
-                cands.insert(0, pref);
+        // A hint only changes the order of the caller pool: pick the highest-weight ABI site
+        // across this unit (root + coalesced members) whose register is in `caller` and free
+        // over the unit's actual live-range segments (including instruction clobbers).
+        if hint_abi && !crossing && !is_cold(v) {
+            let mut best = (u8::MAX, -1.0f32);
+            for u in std::iter::once(v).chain(mv.iter().copied()) {
+                let (pref, w) = abi_pref[u as usize];
+                if w > best.1 && caller.contains(&pref) && is_free(pref) {
+                    best = (pref, w);
+                }
+            }
+            if best.0 != u8::MAX {
+                cands.insert(0, best.0);
             }
         }
         let mut chosen = None;
@@ -2534,17 +2558,24 @@ pub fn check_alloc(options: &relax_session::Options, f: &Func, cfg: &RegConfig, 
     // nobody reads, or its source zero above fewer bits: x64 / arm64 conv, the condition
     // equal_copies coalesces by); any other cast extends, a fresh value
     let any_cast = f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::Conv(Conv::IntToInt(_), ..))));
-    let (low, zero) = if any_cast {
+    let (low, zero, sign) = if any_cast {
         let low = crate::passes::low_bits_only(options, f);
         let zero = crate::passes::zero_above(options, f, &low);
-        (low, zero)
+        let sign = sign_above(options, f, &low);
+        (low, zero, sign)
     } else {
-        (Vec::new(), Vec::new())
+        (Vec::new(), Vec::new(), Vec::new())
     };
     let copy_of = |i: &Inst| -> Option<(VReg, VReg)> {
         match *i {
             Inst::Mov(d, s2) => Some((d, s2)),
-            Inst::Conv(Conv::IntToInt(it), d, s2) if low[d.0 as usize] || crate::passes::cast_is_move(zero[s2.0 as usize], it) => Some((d, s2)),
+            Inst::Conv(Conv::IntToInt(it), d, s2)
+                if low[d.0 as usize]
+                    || crate::passes::cast_is_move(zero[s2.0 as usize], it)
+                    || (it.signed && sign[s2.0 as usize] > 0 && sign[s2.0 as usize] <= it.bits) =>
+            {
+                Some((d, s2))
+            }
             _ => None,
         }
     };
@@ -4961,7 +4992,7 @@ fn remat_values(options: &relax_session::Options, f: &Func, reach: &[bool], dept
                 _ => {}
             }
         }
-        let is_param = |v: VReg| f.params.contains(&v);
+        let is_param = |v: VReg| bad[v.0 as usize];
         // round trips `t = v .. v = t` (t defined once, by that copy: the cold-call and loop
         // splits' save / restore pairs) give v back the value it had: per v, how many such defs
         let mut copy_of = vec![u32::MAX; nv];
@@ -5017,36 +5048,88 @@ fn remat_values(options: &relax_session::Options, f: &Func, reach: &[bool], dept
             }
         }
         if slot_base {
-            // a sum kept as a value (not recomputed, or read as one) reads its base in a register
-            loop {
-                let mut more = false;
+            // a sum kept as a value (not recomputed, or read as one) reads its base in a register.
+            // Propagate nonbase backwards along `d = b2 + k` edges in O(nv + |offsets|) via a
+            // worklist: every `d` with `Remat::Offset(..)` has `ndef[d] == 1`, so it appears at
+            // most once as the LHS in `offsets`.
+            let mut work = Vec::new();
+            if !offsets.is_empty() {
+                let mut back = vec![u32::MAX; nv];
                 for &(d, b2) in &offsets {
-                    let (d, b2) = (d as usize, b2 as usize);
-                    if !(matches!(remat[d], Remat::Offset(..)) && !nonbase[d]) && !nonbase[b2] {
-                        nonbase[b2] = true;
-                        more = true;
+                    let (du, bu) = (d as usize, b2 as usize);
+                    if !matches!(remat[du], Remat::Offset(..)) {
+                        if !nonbase[bu] {
+                            nonbase[bu] = true;
+                            work.push(b2);
+                        }
+                    } else {
+                        debug_assert_eq!(back[du], u32::MAX);
+                        back[du] = b2;
+                        if nonbase[du] && !nonbase[bu] {
+                            nonbase[bu] = true;
+                            work.push(b2);
+                        }
                     }
                 }
-                if !more {
-                    break;
+                while let Some(v) = work.pop() {
+                    let b2 = back[v as usize];
+                    if b2 != u32::MAX && !nonbase[b2 as usize] {
+                        nonbase[b2 as usize] = true;
+                        work.push(b2);
+                    }
                 }
             }
+            let mut any_slot = false;
             for v in 0..nv {
-                base_only[v] = !nonbase[v] && matches!(remat[v], Remat::Slot(..));
+                let is_slot = !nonbase[v] && matches!(remat[v], Remat::Slot(..));
+                base_only[v] = is_slot;
+                any_slot |= is_slot;
             }
             // a slot's address + k read only as a memory base is [frame + constant] too: no
-            // register, and nothing to spill or save around a call
-            loop {
-                let mut more = false;
+            // register, and nothing to spill or save around a call. Propagate forward along
+            // `b2 -> d` in O(nv + |offsets|).
+            if any_slot && !offsets.is_empty() {
+                let mut deg = vec![0u32; nv];
+                let mut n_edges = 0usize;
                 for &(d, b2) in &offsets {
-                    let (d, b2) = (d as usize, b2 as usize);
-                    if !base_only[d] && !nonbase[d] && base_only[b2] && matches!(remat[d], Remat::Offset(b3, _) if b3.0 as usize == b2) {
-                        base_only[d] = true;
-                        more = true;
+                    let (du, bu) = (d as usize, b2 as usize);
+                    if !nonbase[du] && matches!(remat[du], Remat::Offset(b3, _) if b3.0 as usize == bu) {
+                        deg[bu] += 1;
+                        n_edges += 1;
                     }
                 }
-                if !more {
-                    break;
+                if n_edges > 0 {
+                    let mut off = vec![0u32; nv + 1];
+                    for v in 0..nv {
+                        off[v + 1] = off[v] + deg[v];
+                    }
+                    let mut adj = vec![0u32; n_edges];
+                    let mut cur = off[..nv].to_vec();
+                    for &(d, b2) in &offsets {
+                        let (du, bu) = (d as usize, b2 as usize);
+                        if !nonbase[du] && matches!(remat[du], Remat::Offset(b3, _) if b3.0 as usize == bu) {
+                            adj[cur[bu] as usize] = d;
+                            cur[bu] += 1;
+                        }
+                    }
+                    work.clear();
+                    for v in 0..nv {
+                        if base_only[v] && deg[v] > 0 {
+                            work.push(v as u32);
+                        }
+                    }
+                    while let Some(b2) = work.pop() {
+                        let bu = b2 as usize;
+                        for &d in &adj[off[bu] as usize..off[bu + 1] as usize] {
+                            let du = d as usize;
+                            if !base_only[du] {
+                                base_only[du] = true;
+                                if deg[du] > 0 {
+                                    work.push(d);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -5389,12 +5472,13 @@ fn equal_copies(options: &relax_session::Options, f: &Func, reach: &[bool], tab:
     if cand.is_empty() {
         return Vec::new();
     }
-    let (low, zero) = if any_cast {
+    let (low, zero, sign) = if any_cast {
         let low = crate::passes::low_bits_only(options, f);
         let zero = crate::passes::zero_above(options, f, &low);
-        (low, zero)
+        let sign = sign_above(options, f, &low);
+        (low, zero, sign)
     } else {
-        (Vec::new(), Vec::new())
+        (Vec::new(), Vec::new(), Vec::new())
     };
     // definition counts of all vregs, plus flat CSR definition positions ONLY for candidate sources
     let mut ndef = vec![0u32; nv];
@@ -5458,9 +5542,14 @@ fn equal_copies(options: &relax_session::Options, f: &Func, reach: &[bool], tab:
         if ndef[d as usize] != 1 {
             continue;
         }
-        // a cast is a plain move: its upper bits nobody reads, or its source zero above fewer bits
-        if cast != 0 && !(low[d as usize] || crate::passes::cast_is_move(zero[s2 as usize], IntTy { bits: cast & 0x7f, signed: cast & 0x80 != 0 })) {
-            continue;
+        // a cast is a plain move: its upper bits nobody reads, or its source is already zero- or
+        // sign-extended above fewer bits than the target
+        if cast != 0 {
+            let it = IntTy { bits: cast & 0x7f, signed: cast & 0x80 != 0 };
+            let ext = sign[s2 as usize];
+            if !(low[d as usize] || crate::passes::cast_is_move(zero[s2 as usize], it) || (it.signed && ext > 0 && ext <= it.bits)) {
+                continue;
+            }
         }
         let rd = ranges.of(d);
         let qs = &sdef_pos[sdef_cnt[s2 as usize] as usize..sdef_cnt[s2 as usize + 1] as usize];
@@ -9896,4 +9985,168 @@ mod e1_tests {
         assert!(findings.is_empty(), "a self-cast emitted as a move preserves both register aliases: {findings:?}");
     }
 
+    #[test]
+    fn remat_values_linear_on_long_offset_and_slot_chains() {
+        let o = relax_session::Options::default();
+        let cfg = test_config(&o);
+        let u64t = IntTy { bits: 64, signed: false };
+        // 1) Long nonbase-propagating offset chain (50k chained adds ending in Ret).
+        let n = 50_000usize;
+        let mut f = Func::new("long_offset_chain".into(), 0);
+        let p = f.vreg(Cls::I);
+        f.params.push(p);
+        f.rets.push(Cls::I);
+        f.block();
+        let mut cur = p;
+        for _ in 0..n {
+            let next = f.vreg(Cls::I);
+            f.blocks[0].insts.push(Inst::IBinI(IOp::Add, u64t, next, cur, 1));
+            cur = next;
+        }
+        f.blocks[0].pos.resize(n, 0);
+        f.blocks[0].term = Term::Ret(vec![cur]);
+        let reach = vec![true];
+        let depth = vec![0u32];
+        let t0 = std::time::Instant::now();
+        let (remat, base_only) = remat_values(&o, &f, &reach, &depth, &cfg);
+        assert!(t0.elapsed().as_secs_f32() < 5.0, "remat_values took {:?}", t0.elapsed());
+        assert_eq!(remat.len(), n + 1);
+        assert!(base_only.iter().all(|&b| !b));
+        // The last vreg is returned (argret), so remat[cur] == No; every intermediate vreg is Offset.
+        assert!(!remat[cur.0 as usize].is_some());
+        assert!(matches!(remat[1], Remat::Offset(b, 1) if b == p));
+
+        // 2) Slot + chained offsets read only as memory bases in reverse block order.
+        let mut g = Func::new("slot_offset_chain".into(), 0);
+        let slot = g.slot(64, 8);
+        let [s, o1, o2, out] = std::array::from_fn(|_| g.vreg(Cls::I));
+        g.rets.push(Cls::I);
+        for _ in 0..3 { g.block(); }
+        // Place o2 before o1 in block order to verify order-independent forward propagation.
+        g.blocks[0].insts.push(Inst::SlotAddr(s, slot));
+        g.blocks[0].term = Term::Jump(2);
+        g.blocks[1].insts.push(Inst::IBinI(IOp::Add, u64t, o2, o1, 8));
+        g.blocks[1].insts.push(Inst::Load(Mem::Int(8, false), out, o2, 0));
+        g.blocks[1].term = Term::Ret(vec![out]);
+        g.blocks[2].insts.push(Inst::IBinI(IOp::Add, u64t, o1, s, 8));
+        g.blocks[2].term = Term::Jump(1);
+        for b in &mut g.blocks { b.pos.resize(b.insts.len(), 0); }
+        let (remat_g, base_only_g) = remat_values(&o, &g, &[true; 3], &[0; 3], &cfg);
+        assert!(matches!(remat_g[s.0 as usize], Remat::Slot(_)));
+        assert!(base_only_g[s.0 as usize]);
+        assert!(base_only_g[o1.0 as usize]);
+        assert!(base_only_g[o2.0 as usize]);
+        assert!(!base_only_g[out.0 as usize]);
+    }
+
+    #[test]
+    fn abi_pref_float_members_holes_and_hot_weight() {
+        let o = relax_session::Options::default();
+        let cfg = test_config(&o);
+
+        // 1) Float params & return stay in ABI registers v0 / v1 (not v16 / v17).
+        let mut f = Func::new("fp_abi".into(), 0);
+        let [a, b, sum] = std::array::from_fn(|_| f.vreg(Cls::F64));
+        f.params = vec![a, b];
+        f.rets = vec![Cls::F64];
+        f.block();
+        f.blocks[0].insts = vec![Inst::FBin(FOp::Add, true, sum, a, b)];
+        f.blocks[0].pos = vec![0];
+        f.blocks[0].term = Term::Ret(vec![sum]);
+        let al = allocate_with(&o, &f, &cfg, true, None);
+        check_or_fail(&o, &f, &cfg, &al, true).unwrap();
+        assert_eq!(al.loc[a.0 as usize], Loc::Flt(0), "first float param should get f0");
+        assert_eq!(al.loc[b.0 as usize], Loc::Flt(1), "second float param should get f1");
+        assert_eq!(al.loc[sum.0 as usize], Loc::Flt(0), "float return should get f0");
+
+        // 2) Coalesced unit where root has no ABI site, but merged member returns in f0.
+        let mut g = Func::new("fp_member_pref".into(), 0);
+        let ptr = g.vreg(Cls::I);
+        let root = g.vreg(Cls::F64);
+        let member = g.vreg(Cls::F64);
+        g.params = vec![ptr];
+        g.rets = vec![Cls::F64];
+        g.block();
+        g.blocks[0].insts = vec![
+            Inst::Load(Mem::F64, root, ptr, 0),
+            Inst::Mov(member, root),
+        ];
+        g.blocks[0].pos = vec![0, 1];
+        g.blocks[0].term = Term::Ret(vec![member]);
+        let al_g = allocate_with(&o, &g, &cfg, true, None);
+        check_or_fail(&o, &g, &cfg, &al_g, true).unwrap();
+        assert_eq!(al_g.loc[root.0 as usize], Loc::Flt(0), "coalesced unit should inherit member's f0 return hint");
+        assert_eq!(al_g.loc[member.0 as usize], Loc::Flt(0));
+
+        // 3) Hot ABI site outweighs cold ABI site: `x` enters in f1 (param 2) and returns in f0.
+        // When block 1 (return) is hotter than entry, `x` prefers f0; when entry is hotter, f1.
+        for (hot_ret, want_reg) in [(true, 0u8), (false, 1u8)] {
+            let mut h = Func::new("hot_abi_weight".into(), 0);
+            let cond = h.vreg(Cls::I);
+            let [dummy, x] = [h.vreg(Cls::F64), h.vreg(Cls::F64)];
+            h.params = vec![cond, dummy, x];
+            h.rets = vec![Cls::F64];
+            for _ in 0..3 { h.block(); }
+            h.blocks[0].term = Term::Branch(cond, 1, 2);
+            h.blocks[1].term = Term::Ret(vec![x]);
+            h.blocks[2].term = Term::Ret(vec![x]);
+            for b in &mut h.blocks { b.pos.resize(b.insts.len(), 0); }
+            let freq = if hot_ret { [0.1f32, 1.0, 0.1] } else { [1.0f32, 0.1, 0.1] };
+            h.blocks[0].count = if hot_ret { 1.0 } else { 100.0 };
+            h.blocks[1].count = if hot_ret { 100.0 } else { 1.0 };
+            h.blocks[2].count = 1.0;
+            let al_h = allocate_with(&o, &h, &cfg, true, Some(&freq));
+            check_or_fail(&o, &h, &cfg, &al_h, true).unwrap();
+            assert_eq!(al_h.loc[x.0 as usize], Loc::Flt(want_reg), "hot_ret={hot_ret}: expected f{want_reg}");
+        }
+
+        // 4) Live range with a hole where `pref` is occupied inside the hole (whole-hull overlap
+        // would reject it, `is_free` accepts it).
+        let mut k2 = Func::new("hole_abi_pref2".into(), 0);
+        let [cond2, ptr2] = [k2.vreg(Cls::I), k2.vreg(Cls::I)];
+        let [fb2, fa2] = [k2.vreg(Cls::F64), k2.vreg(Cls::F64)];
+        k2.params = vec![cond2, ptr2, fb2];
+        k2.rets = vec![Cls::F64];
+        for _ in 0..4 { k2.block(); }
+        k2.blocks[0].term = Term::Branch(cond2, 1, 2);
+        // b1 defines fa2 and jumps to b3 (fa2 is live in b1 and b3, hole across b2!).
+        k2.blocks[1].insts = vec![Inst::Load(Mem::F64, fa2, ptr2, 0)];
+        k2.blocks[1].term = Term::Jump(3);
+        // b2 uses fb2 (which gets f0 from param hint, occupying f0 inside fa2's hull!) then defines fa2.
+        k2.blocks[2].insts = vec![
+            Inst::Store(Mem::F64, ptr2, 8, fb2),
+            Inst::Load(Mem::F64, fa2, ptr2, 16),
+        ];
+        k2.blocks[2].term = Term::Jump(3);
+        k2.blocks[3].term = Term::Ret(vec![fa2]);
+        for b in &mut k2.blocks { b.pos.resize(b.insts.len(), 0); }
+        let al_k = allocate_with(&o, &k2, &cfg, true, None);
+        check_or_fail(&o, &k2, &cfg, &al_k, true).unwrap();
+        assert_eq!(al_k.loc[fb2.0 as usize], Loc::Flt(0), "fb2 should take f0");
+        assert_eq!(al_k.loc[fa2.0 as usize], Loc::Flt(0), "fa2 should also take f0 across its hole in b2");
+    }
+
+    #[test]
+    fn equal_copies_coalesces_signed_cast_via_sign_above() {
+        let o = relax_session::Options::default();
+        let cfg = test_config(&o);
+        let mut f = Func::new("sign_above_coalesce".into(), 0);
+        let [ptr, raw, wide, sum] = std::array::from_fn(|_| f.vreg(Cls::I));
+        f.params = vec![ptr];
+        f.rets = vec![Cls::I];
+        f.block();
+        let i32t = IntTy { bits: 32, signed: true };
+        let i64t = IntTy { bits: 64, signed: true };
+        f.blocks[0].insts = vec![
+            Inst::Load(Mem::Int(2, true), raw, ptr, 0),
+            Inst::Conv(Conv::IntToInt(i32t), wide, raw),
+            Inst::IBin(IOp::Add, i64t, sum, raw, wide),
+        ];
+        f.blocks[0].pos = vec![0, 1, 2];
+        f.blocks[0].term = Term::Ret(vec![sum]);
+        f.verify().unwrap();
+        let al = allocate_with(&o, &f, &cfg, true, None);
+        check_or_fail(&o, &f, &cfg, &al, true).unwrap();
+        assert_eq!(al.loc[raw.0 as usize], al.loc[wide.0 as usize], "sign-extended i16->i32 cast should coalesce with live source");
+    }
 }

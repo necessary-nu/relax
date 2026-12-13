@@ -97,7 +97,7 @@ const FLT_ARGS: usize = 8;
 /// arm64 isel switches for measurements: `RELAX_A64=none` or `-fuse,-fconst`.
 const A64_FUSE: u8 = 1;
 const A64_FCONST: u8 = 2;
-/// struct copies of >= 32 bytes through 16-byte vector pairs (off: 8-byte pieces; measurement switch)
+/// struct copies of >= 16 bytes through 16-byte vector moves / pairs (off: 8-byte pieces; measurement switch)
 const A64_QCOPY: u8 = 4;
 
 fn isel_flags(options: &relax_session::Options) -> u8 {
@@ -120,6 +120,8 @@ pub fn reg_config() -> RegConfig {
         int_callee: vec![19, 20, 21, 22, 23, 24, 25, 26, 27, 28],
         abi_arg_int: &[0, 1, 2, 3, 4, 5, 6, 7],
         abi_ret_int: &[0, 1],
+        abi_arg_flt: &[0, 1, 2, 3, 4, 5, 6, 7],
+        abi_ret_flt: &[0, 1],
         flt_caller: vec![16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 0, 1, 2, 3, 4, 5, 6, 7],
         flt_callee: vec![8, 9, 10, 11, 12, 13, 14, 15],
         slot_index_free: false,
@@ -205,6 +207,11 @@ fn arm64_defers(b: &Block, k: usize, uses: &[u32]) -> bool {
             _ => false,
         },
         Inst::IBit(BitOp::Bswap | BitOp::Rev, t, _) if once(t) => matches!(*next, Inst::IBinI(IOp::Shr, it, _, x, 32 | 48) if x == t && it.bits == 64 && !it.signed),
+        Inst::Addr(p, _) if once(p) => match *next {
+            Inst::Load(_, _, b, _) => b == p,
+            Inst::Store(_, b, _, v) => b == p && v != p,
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -1851,7 +1858,8 @@ impl<'a> Gen<'a> {
                         || self.bit_not_op(options, first, inst, true).is_some()
                         || self.narrow_bswap(options, first, inst, true).is_some()
                         || self.mul_add(options, first, inst, true).is_some()
-                        || self.carry_or_lane(options, first, inst, true).is_some();
+                        || self.carry_or_lane(options, first, inst, true).is_some()
+                        || self.dom_mem(options, first, inst, true).is_some();
                     debug_assert!(done, "a deferred pair no longer matches");
                     continue;
                 }
@@ -1874,7 +1882,8 @@ impl<'a> Gen<'a> {
                             || self.bit_not_op(options, inst, &b.insts[ii + 1], false).is_some()
                             || self.narrow_bswap(options, inst, &b.insts[ii + 1], false).is_some()
                             || self.mul_add(options, inst, &b.insts[ii + 1], false).is_some()
-                            || self.carry_or_lane(options, inst, &b.insts[ii + 1], false).is_some())
+                            || self.carry_or_lane(options, inst, &b.insts[ii + 1], false).is_some()
+                            || self.dom_mem(options, inst, &b.insts[ii + 1], false).is_some())
                     {
                         deferred = Some(ii);
                         continue;
@@ -2974,6 +2983,70 @@ impl<'a> Gen<'a> {
             self.ldr_reloc(IP1, Reloc::Sym(off));
         }
         self.a.rrr(0x8B00_0000, rd, base, IP1);
+    }
+
+    /// `dom_addr` + immediately following `Load` / `Store` (`p` used once): fold the `add rd, base,
+    /// x17` into a register-offset access `ldr/str t, [base, x17]` (3 insns vs 4 for `movz/movk`,
+    /// 2 vs 3 for pool offsets) while keeping full `DOMAIN_IMM_LIMIT` relocation compatibility.
+    fn dom_mem(&mut self, options: &relax_session::Options, first: &Inst, next: &Inst, emit: bool) -> Option<()> {
+        let Inst::Addr(p, sym) = *first else { return None };
+        if self.al.uses[p.0 as usize] != 1 || isel_flags(options) & A64_FUSE == 0 || SymClass::of(self.sym_class, sym.id) != SymClass::Domain {
+            return None;
+        }
+        let load_base_offset = |g: &mut Self, sym2: Sym| -> u8 {
+            let base = match g.dom_reg {
+                Some(r) => r,
+                None => {
+                    g.a.ldst(LDRX, 8, IP0, SP, g.dom_slot);
+                    IP0
+                }
+            };
+            if crate::rir::domain_off_fits_imm(sym2) {
+                g.imm32_reloc(IP1, Reloc::Sym(sym2));
+            } else {
+                g.ldr_reloc(IP1, Reloc::Sym(sym2));
+            }
+            base
+        };
+        match *next {
+            Inst::Load(m, d, b, off) if b == p => {
+                let sym2 = Sym { id: sym.id, off: sym.off.checked_add(off as i64)? };
+                if !emit {
+                    return Some(());
+                }
+                let base = load_base_offset(self, sym2);
+                let (op, size) = mem_op(m, true);
+                match m {
+                    Mem::Int(..) => {
+                        let rd = self.def_i(d, S0);
+                        self.ldst_x(op, size, rd, base, Some((IP1, false)), 0);
+                        self.fin_i(d, rd);
+                    }
+                    _ => {
+                        let xd = self.def_f(d, FS0);
+                        self.ldst_x(op, size, xd, base, Some((IP1, false)), 0);
+                        self.fin_f(d, xd);
+                    }
+                }
+                Some(())
+            }
+            Inst::Store(m, b, off, src) if b == p && src != p => {
+                let sym2 = Sym { id: sym.id, off: sym.off.checked_add(off as i64)? };
+                if !emit {
+                    return Some(());
+                }
+                // Load stored value first: a far stack reload uses IP1 as its offset scratch.
+                let (op, size) = mem_op(m, false);
+                let rs = match m {
+                    Mem::Int(..) => self.use_stored(src, S0),
+                    _ => self.use_f(src, FS0),
+                };
+                let base = load_base_offset(self, sym2);
+                self.ldst_x(op, size, rs, base, Some((IP1, false)), 0);
+                Some(())
+            }
+            _ => None,
+        }
     }
 
     /// `movz xd, #lo; movk xd, #hi, lsl #16`: a relocated value within 32 bits, no load.
@@ -4541,6 +4614,12 @@ impl<'a> Gen<'a> {
         } else if (-4095..0).contains(&v) {
             // cmn xn, #-imm
             self.a.e(0xB100_001F | ((-v) as u32) << 10 | (ra as u32) << 5);
+        } else if v > 0 && (v as u64 & 0xfff) == 0 && (v as u64 >> 12) < 4096 {
+            // cmp xn, #(imm >> 12), lsl #12
+            self.a.e(0xF140_001F | ((v as u64 >> 12) as u32) << 10 | (ra as u32) << 5);
+        } else if v < 0 && (v.unsigned_abs() & 0xfff) == 0 && (v.unsigned_abs() >> 12) < 4096 {
+            // cmn xn, #(-imm >> 12), lsl #12
+            self.a.e(0xB140_001F | ((v.unsigned_abs() >> 12) as u32) << 10 | (ra as u32) << 5);
         } else {
             self.a.mov_imm(S1, v);
             self.a.cmp(ra, S1);
@@ -4799,6 +4878,12 @@ impl<'a> Gen<'a> {
                         let (yes, no) = if zero_to_tt { (CondBr::Z(r), CondBr::Nz(r)) } else { (CondBr::Nz(r), CondBr::Z(r)) };
                         self.branch_pair(yes, no, *tt, *ff, bi);
                     }
+                    // signed compare with zero for < 0 / >= 0: tbnz / tbz x, #63, no flags
+                    Some(Cmp::K(cnd @ (Cond::Lt | Cond::Ge), true, a, 0)) if self.tbz => {
+                        let r = self.use_i(a, S0);
+                        let (yes, no) = if cnd == Cond::Lt { (CondBr::Tnz(r, 63), CondBr::Tz(r, 63)) } else { (CondBr::Tz(r, 63), CondBr::Tnz(r, 63)) };
+                        self.branch_pair(yes, no, *tt, *ff, bi);
+                    }
                     Some(cmp) => {
                         let cc = self.cmp_flags(cmp);
                         // the condition codes come in true/false pairs: cc ^ 1 negates
@@ -4986,13 +5071,21 @@ impl<'a> Gen<'a> {
             Inst::INeg(it, d, a) | Inst::INot(it, d, a) => {
                 let ra = self.use_i(*a, S0);
                 let rd = self.def_i(*d, S0);
-                if matches!(i, Inst::INeg(..)) {
-                    self.a.rrr(0xCB00_0000, rd, ZR, ra);
+                if *it == U32 {
+                    if matches!(i, Inst::INeg(..)) {
+                        self.a.rrr(0x4B00_0000, rd, ZR, ra);
+                    } else {
+                        self.a.rrr(0x2A20_0000, rd, ZR, ra);
+                    }
                 } else {
-                    self.a.rrr(0xAA20_0000, rd, ZR, ra);
-                }
-                if !self.low_only(*d) {
-                    self.a.extend(rd, rd, it.bits, it.signed);
+                    if matches!(i, Inst::INeg(..)) {
+                        self.a.rrr(0xCB00_0000, rd, ZR, ra);
+                    } else {
+                        self.a.rrr(0xAA20_0000, rd, ZR, ra);
+                    }
+                    if !self.low_only(*d) {
+                        self.a.extend(rd, rd, it.bits, it.signed);
+                    }
                 }
                 self.fin_i(*d, rd);
             }
@@ -5204,7 +5297,8 @@ impl<'a> Gen<'a> {
                 }
             }
             Inst::Copy(dst, src, size) if *size > 256 => {
-                // x8 = dst, x17 = src, x16 = 16-byte chunks: ldp/stp post-index loop
+                // x8 = dst, x17 = src, x16 = chunk count: 32B/iter NEON ldp/stp q30, q31 when
+                // qcopy is enabled, else 16B/iter integer ldp/stp x14, x15
                 let rd = self.use_i(*dst, S0);
                 let rs = self.use_i(*src, S1);
                 let rs = if rs == X8 {
@@ -5216,21 +5310,50 @@ impl<'a> Gen<'a> {
                 self.a.mov(X8, rd);
                 self.a.mov(IP1, rs);
                 let size = *size as i64;
-                self.a.mov_imm(IP0, size / 16);
-                let top = self.a.pos();
-                self.a.ldp_post(S0, S1, IP1, 16);
-                // stp x14, x15, [x8], #16
-                self.a.e(0xA880_0000 | (2u32 << 15) | (S1 as u32) << 10 | (X8 as u32) << 5 | S0 as u32);
-                // subs x16, x16, #1 ; b.ne top
-                self.a.e(0xF100_0400 | (IP0 as u32) << 5 | IP0 as u32);
-                let p = self.a.bcond(NE);
-                self.a.patch(p, top);
                 let mut o = 0i64;
-                let rest = size % 16;
+                let rest = if self.qcopy {
+                    self.a.mov_imm(IP0, size / 32);
+                    let top = self.a.pos();
+                    // ldp q30, q31, [x17], #32 ; stp q30, q31, [x8], #32
+                    self.a.e(0xACC0_0000 | (2u32 << 15) | (FS1 as u32) << 10 | (IP1 as u32) << 5 | FS0 as u32);
+                    self.a.e(0xAC80_0000 | (2u32 << 15) | (FS1 as u32) << 10 | (X8 as u32) << 5 | FS0 as u32);
+                    // subs x16, x16, #1 ; b.ne top
+                    self.a.e(0xF100_0400 | (IP0 as u32) << 5 | IP0 as u32);
+                    let p = self.a.bcond(NE);
+                    self.a.patch(p, top);
+                    let rest = size % 32;
+                    if o + 16 <= rest {
+                        self.vldst(true, FS0, IP1, o);
+                        self.vldst(false, FS0, X8, o);
+                        o += 16;
+                    }
+                    rest
+                } else {
+                    self.a.mov_imm(IP0, size / 16);
+                    let top = self.a.pos();
+                    self.a.ldp_post(S0, S1, IP1, 16);
+                    // stp x14, x15, [x8], #16
+                    self.a.e(0xA880_0000 | (2u32 << 15) | (S1 as u32) << 10 | (X8 as u32) << 5 | S0 as u32);
+                    // subs x16, x16, #1 ; b.ne top
+                    self.a.e(0xF100_0400 | (IP0 as u32) << 5 | IP0 as u32);
+                    let p = self.a.bcond(NE);
+                    self.a.patch(p, top);
+                    size % 16
+                };
                 while o + 8 <= rest {
                     self.a.ldst(LDRX, 8, S0, IP1, o);
                     self.a.ldst(STRX, 8, S0, X8, o);
                     o += 8;
+                }
+                while o + 4 <= rest {
+                    self.a.ldst(LDRW, 4, S0, IP1, o);
+                    self.a.ldst(STRW, 4, S0, X8, o);
+                    o += 4;
+                }
+                while o + 2 <= rest {
+                    self.a.ldst(LDRH, 2, S0, IP1, o);
+                    self.a.ldst(STRH, 2, S0, X8, o);
+                    o += 2;
                 }
                 while o < rest {
                     self.a.ldst(LDRB, 1, S0, IP1, o);
@@ -5240,11 +5363,18 @@ impl<'a> Gen<'a> {
             }
             Inst::Copy(dst, src, size) => {
                 let size = *size as i64;
-                let q = size >= 32 && self.qcopy;
+                let q = size >= 16 && self.qcopy;
+                let qpair = size >= 32 && self.qcopy;
                 // a slot or `base + k` end is addressed off sp / the base with its offset (no `add`
                 // first) when every piece's offset encodes: q pairs a multiple of 16 in -1024..=1008
-                // (scaled imm7), else the 8/4/1-byte pieces' unsigned scaled or unscaled range
-                let fits = |o: i64| if q { o % 16 == 0 && o >= -1024 && o + size - 16 <= 1008 } else { o >= 0 && o % 8 == 0 && o + size <= 4096 * 4 || o >= -256 && o + size <= 256 };
+                // (scaled imm7), else single q / 8/4/2/1-byte pieces' unsigned scaled or unscaled range
+                let fits = |o: i64| if qpair {
+                    o % 16 == 0 && o >= -1024 && o + size - 16 <= 1008
+                } else if q {
+                    (o >= 0 && o % 16 == 0 && o + size <= 4096 * 4) || (o >= -256 && o + size <= 256)
+                } else {
+                    (o >= 0 && o % 8 == 0 && o + size <= 4096 * 4) || (o >= -256 && o + size <= 256)
+                };
                 let (rd, od) = {
                     let (b, o) = self.resolve_off(*dst, 0);
                     match self.slot_base(b) {
@@ -5276,7 +5406,7 @@ impl<'a> Gen<'a> {
                         self.vldst(false, FS0, rd, od + o);
                         o += 16;
                     }
-                    // the tail falls through to the 8/4/1-byte pieces below, not one overlapping
+                    // the tail falls through to the 8/4/2/1-byte pieces below, not one overlapping
                     // 16-byte move: a value moved through several temporaries is copied with the
                     // same pieces each time, so every load reads exactly one earlier store (an
                     // overlapping tail made the next copy's load span two stores)
@@ -5290,6 +5420,11 @@ impl<'a> Gen<'a> {
                     self.a.ldst(LDRW, 4, IP0, rs, os + o);
                     self.a.ldst(STRW, 4, IP0, rd, od + o);
                     o += 4;
+                }
+                while o + 2 <= size {
+                    self.a.ldst(LDRH, 2, IP0, rs, os + o);
+                    self.a.ldst(STRH, 2, IP0, rd, od + o);
+                    o += 2;
                 }
                 while o < size {
                     self.a.ldst(LDRB, 1, IP0, rs, os + o);
@@ -5682,10 +5817,10 @@ impl<'a> Gen<'a> {
             }
             IOp::And | IOp::Or | IOp::Xor => {
                 let fields = if it == U32 { bitmask_imm32(imm as u32).map(|(r, s)| (0, r, s)) }
-                    else if it.bits == 64 { bitmask_imm(imm as u64) } else { None };
+                    else { bitmask_imm(imm as u64) };
                 if let Some((n, immr, imms)) = fields {
                     let base = match op { IOp::And => 0x1200_0000, IOp::Or => 0x3200_0000, _ => 0x5200_0000 };
-                    self.a.e(base | (u32::from(it.bits == 64) << 31) | n << 22 | immr << 16 | imms << 10 | (ra as u32) << 5 | rd as u32);
+                    self.a.e(base | (u32::from(it != U32) << 31) | n << 22 | immr << 16 | imms << 10 | (ra as u32) << 5 | rd as u32);
                 } else {
                     done = false;
                 }
@@ -7665,9 +7800,12 @@ mod tests {
         let offsets: Vec<_> = body.relocs.iter().filter(|r| r.kind == RelocKind::A64MovzMovk).collect();
         assert_eq!(offsets.len(), 2);
         for r in offsets {
-            let add = words[r.at as usize / 4 + 2];
-            assert_eq!(add & !0x3ff, 0x8B00_0000 | (IP1 as u32) << 16);
-            assert_eq!((add >> 5) & 31, 28, "each domain address reads x28 directly");
+            let op = words[r.at as usize / 4 + 2];
+            assert!(
+                op & !0x3ff == 0x8B00_0000 | (IP1 as u32) << 16 || op & !0x3ff == 0xF860_6800 | (IP1 as u32) << 16,
+                "expected add or fused ldr using IP1: {:08x}", op
+            );
+            assert_eq!((op >> 5) & 31, 28, "each domain address reads x28 directly");
         }
         assert!(info.saved.contains(&28), "the domain register must survive a call");
     }
@@ -7947,24 +8085,33 @@ mod tests {
     /// A domain-static leaf has no frame, keeps the base in a register, builds the offsets in
     /// x17 and calls `tls_slow` from a stub after the body. Run on a thread with no block yet (a
     /// TSD slot of the test's own), the stub's call keeps the arguments and lr. With
-    /// RELAX_OPT=-frameless the same code runs in a frame; eight arguments leave no register
-    /// free for the base (their homes take x9..x13 and x2..x4), which then has its frame word.
+    /// RELAX_OPT=-frameless the same code runs in a frame; with RELAX_OPT=-abihint, eight
+    /// arguments spill into x9..x13 and leave no register free for the base, which then has its
+    /// frame word.
     #[test]
     fn domain_leaf_is_frameless_and_survives_its_cold_tls_read() {
         let classes = [SymClass::Domain as u8; 2];
         let values = [16u64, 40];
-        for (args, off, frameless) in [(6, false, true), (6, true, false), (8, false, false)] {
-            let case = format!("{args} arguments, -frameless {off}");
+        for (args, off, no_abi_hint, frameless, has_frame) in [
+            (6, false, false, true, false),
+            (6, true, false, false, false),
+            (8, false, false, true, false),
+            (8, false, true, false, true),
+        ] {
+            let case = format!("{args} arguments, -frameless {off}, -abihint {no_abi_hint}");
             let mut options = relax_session::Options::default();
             if off {
                 options.opt.push("-frameless".into());
+            }
+            if no_abi_hint {
+                options.opt.push("-abihint".into());
             }
             let env = Env { syms: values.as_ptr() as u64, sym_class: classes.as_ptr() as u64, ..Env::standalone(true) };
             let body = compile(&options, &crate::rir::domain_leaf(args), &env).unwrap();
             let first = u32::from_le_bytes(body.code[..4].try_into().unwrap());
             // stp x29, x30, [sp, #-16]!
             assert_eq!(first == 0xA9BF_7BFD, !frameless, "prologue ({case}): {first:08x}");
-            assert_eq!(body.frame_size == 0, args == 6, "the base takes a frame word only without a free register ({case})");
+            assert_eq!(body.frame_size > 0, has_frame, "the base takes a frame word only without a free register ({case})");
             let of = |kind: RelocKind| body.relocs.iter().filter(|r| r.kind == kind).map(|r| r.target).collect::<Vec<_>>();
             let immediates = of(RelocKind::A64MovzMovk);
             assert!(immediates.contains(&Reloc::Sym(Sym::new(0))) && immediates.contains(&Reloc::Sym(Sym::new(1))), "offsets in movz / movk ({case}): {immediates:?}");
@@ -8505,5 +8652,186 @@ mod tests {
                 assert_eq!((got.0, got.1), (want as u64, (want >> 64) as u64));
             }
         }
+    }
+
+    #[test]
+    fn arm64_copy_16b_simd_2b_tail_and_32b_neon_loop() {
+        // 1) 16B, 18B, 24B, 31B copies use 16B NEON moves and 2B LDRH/STRH tail (no 2x LDRB/STRB).
+        for size in [16u32, 18, 24, 31, 256, 257, 300, 319] {
+            let mut f = Func::new(format!("copy_{size}"), 0);
+            let [dst, src] = [f.vreg(Cls::I), f.vreg(Cls::I)];
+            f.params = vec![dst, src];
+            block(&mut f, vec![Inst::Copy(dst, src, size)], Term::Ret(vec![]));
+            let body = emit(&f, &[]);
+            let ws = words(&body);
+            if size <= 256 {
+                // Uses 16B Q load (LDR Q = 0x3DC0_0000 or LDUR Q = 0x3CC0_0000 or LDP Q = 0xAD40_0000).
+                assert!(
+                    ws.iter().any(|w| *w & 0xFFC0_0000 == 0x3DC0_0000 || *w & 0xFFE0_0C00 == 0x3CC0_0000 || *w & 0xFFC0_0000 == 0xAD40_0000),
+                    "size={size}: expected 16B NEON load in {:08x?}", ws
+                );
+                if size == 18 {
+                    // 16B Q + 2B LDRH/STRH (0x7940_0000 / 0x7900_0000) and zero LDRB (0x3940_0000).
+                    assert!(ws.iter().any(|w| *w & 0xFFC0_0000 == LDRH), "size=18: expected LDRH in {:08x?}", ws);
+                    assert!(ws.iter().any(|w| *w & 0xFFC0_0000 == STRH), "size=18: expected STRH in {:08x?}", ws);
+                    assert!(!ws.iter().any(|w| *w & 0xFFC0_0000 == LDRB), "size=18: unexpected LDRB in {:08x?}", ws);
+                }
+            } else {
+                // >256B uses 32B/iter post-index NEON ldp/stp q30, q31, [reg], #32 (0xACC0_0000 / 0xAC80_0000).
+                assert!(ws.iter().any(|w| *w & 0xFFC0_0000 == 0xACC0_0000), "size={size}: expected post-index NEON LDP in {:08x?}", ws);
+                assert!(ws.iter().any(|w| *w & 0xFFC0_0000 == 0xAC80_0000), "size={size}: expected post-index NEON STP in {:08x?}", ws);
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                let code = crate::exec::Code::new(&body.code).unwrap();
+                let run: extern "C" fn(*mut u8, *const u8) = unsafe { std::mem::transmute(code.ptr()) };
+                let src_buf: Vec<u8> = (0..size as usize).map(|i| (i.wrapping_mul(37) ^ 0x5a) as u8).collect();
+                let mut dst_buf = vec![0xEEu8; size as usize + 32];
+                run(unsafe { dst_buf.as_mut_ptr().add(16) }, src_buf.as_ptr());
+                assert!(dst_buf[..16].iter().all(|&b| b == 0xEE), "size={size}: leading guard clobbered");
+                assert_eq!(&dst_buf[16..16 + size as usize], &src_buf[..], "size={size}: copied bytes mismatch");
+                assert!(dst_buf[16 + size as usize..].iter().all(|&b| b == 0xEE), "size={size}: trailing guard clobbered");
+            }
+        }
+        // Verify -qcopy falls back to integer ldp/stp loop for >256B and still copies accurately.
+        let mut f = Func::new("copy_300_no_qcopy".into(), 0);
+        let [dst, src] = [f.vreg(Cls::I), f.vreg(Cls::I)];
+        f.params = vec![dst, src];
+        block(&mut f, vec![Inst::Copy(dst, src, 300)], Term::Ret(vec![]));
+        let mut o = relax_session::Options::default();
+        o.a64.push("-qcopy".into());
+        o.opt.push("+checkra".into());
+        let body = compile(&o, &f, &Env::standalone(true)).unwrap();
+        let ws = words(&body);
+        assert!(!ws.iter().any(|w| *w & 0xFFC0_0000 == 0xACC0_0000), "unexpected NEON LDP with -qcopy");
+        #[cfg(target_arch = "aarch64")]
+        {
+            let code = crate::exec::Code::new(&body.code).unwrap();
+            let run: extern "C" fn(*mut u8, *const u8) = unsafe { std::mem::transmute(code.ptr()) };
+            let src_buf: Vec<u8> = (0..300usize).map(|i| (i * 13 + 7) as u8).collect();
+            let mut dst_buf = vec![0u8; 300];
+            run(dst_buf.as_mut_ptr(), src_buf.as_ptr());
+            assert_eq!(dst_buf, src_buf);
+        }
+    }
+
+    #[test]
+    fn arm64_peepholes_sign_tbz_narrow_bitmask_u32_neg_not_cmp_lsl12_dom_mem() {
+        // 1) Signed `< 0` / `>= 0` branch -> 1-insn tbnz / tbz x, #63 (0xB7F8_0000 / 0xB6F8_0000).
+        for cond in [Cond::Lt, Cond::Ge] {
+            let mut f = Func::new(format!("sign_br_{cond:?}"), 0);
+            let [x, c, t, e] = std::array::from_fn(|_| f.vreg(Cls::I));
+            f.params = vec![x];
+            f.rets = vec![Cls::I];
+            block(&mut f, vec![Inst::ICmpI(cond, true, c, x, 0)], Term::Branch(c, 1, 2));
+            block(&mut f, vec![Inst::Iconst(t, 11)], Term::Ret(vec![t]));
+            block(&mut f, vec![Inst::Iconst(e, 22)], Term::Ret(vec![e]));
+            let body = emit(&f, &[]);
+            let ws = words(&body);
+            // TBNZ / TBZ bit 63: bits[31]=1, bits[30:25]=011011, bits[23:19]=11111 -> mask 0xFEF8_0000 == 0xB6F8_0000.
+            assert!(ws.iter().any(|w| *w & 0xFEF8_0000 == 0xB6F8_0000), "cond={cond:?}: expected tbz/tbnz #63 in {:08x?}", ws);
+            #[cfg(target_arch = "aarch64")]
+            {
+                let code = crate::exec::Code::new(&body.code).unwrap();
+                let run: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(code.ptr()) };
+                for v in [i64::MIN, -1, 0, 1, i64::MAX] {
+                    let want = if (cond == Cond::Lt) == (v < 0) { 11 } else { 22 };
+                    assert_eq!(run(v), want, "cond={cond:?} v={v}");
+                }
+            }
+        }
+
+        // 2) Narrow IBinI(And | Or | Xor) with bitmask_imm emits 1-insn 64-bit logical immediate.
+        let i8t = IntTy { bits: 8, signed: true };
+        let mut f = Func::new("narrow_bitmask".into(), 0);
+        let [x, d] = [f.vreg(Cls::I), f.vreg(Cls::I)];
+        f.params = vec![x];
+        f.rets = vec![Cls::I];
+        block(&mut f, vec![Inst::IBinI(IOp::Xor, i8t, d, x, 0x0f)], Term::Ret(vec![d]));
+        let body = emit(&f, &[]);
+        let ws = words(&body);
+        // 64-bit EOR immediate: 0xD200_0000 (mask 0xFF80_0000).
+        assert!(ws.iter().any(|w| *w & 0xFF80_0000 == 0xD200_0000), "expected 64-bit EOR imm in {:08x?}", ws);
+        #[cfg(target_arch = "aarch64")]
+        {
+            let code = crate::exec::Code::new(&body.code).unwrap();
+            let run: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(code.ptr()) };
+            for v in [-128i8, -1, 0, 0x55, 127] {
+                assert_eq!(run(v as i64), (v ^ 0x0f) as i64);
+            }
+        }
+
+        // 3) U32 INeg / INot emit 1-insn 32-bit sub/orn wd, wzr, wa (free zero-extend).
+        for is_neg in [true, false] {
+            let mut g = Func::new(if is_neg { "u32_neg" } else { "u32_not" }.into(), 0);
+            let [x, d] = [g.vreg(Cls::I), g.vreg(Cls::I)];
+            g.params = vec![x];
+            g.rets = vec![Cls::I];
+            let inst = if is_neg { Inst::INeg(U32, d, x) } else { Inst::INot(U32, d, x) };
+            block(&mut g, vec![inst], Term::Ret(vec![d]));
+            let body = emit(&g, &[]);
+            let ws = words(&body);
+            let want_op = if is_neg { 0x4B00_03E0 } else { 0x2A20_03E0 };
+            assert!(ws.iter().any(|w| *w & 0xFFE0_FFE0 == want_op), "is_neg={is_neg}: expected 32-bit neg/mvn in {:08x?}", ws);
+            assert_eq!(ws.len(), 2, "expected 2 instructions (op + ret), got {:08x?}", ws);
+            #[cfg(target_arch = "aarch64")]
+            {
+                let code = crate::exec::Code::new(&body.code).unwrap();
+                let run: extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(code.ptr()) };
+                for v in [0u64, 1, 0xdead_beef_1234_5678, 0xffff_ffff_ffff_ffff] {
+                    let lo = v as u32;
+                    let want = if is_neg { lo.wrapping_neg() } else { !lo } as u64;
+                    assert_eq!(run(v), want, "is_neg={is_neg} v={v:#x}");
+                }
+            }
+        }
+
+        // 4) cmp_imm with lsl #12 for multiples of 4096 (positive and negative) + i64::MIN safety.
+        for (imm, expect_lsl12) in [(4096i64, true), (-4096, true), (0x123000, true), (-0x123000, true), (i64::MIN, false)] {
+            let mut h = Func::new(format!("cmp_lsl12_{imm}"), 0);
+            let [x, d] = [h.vreg(Cls::I), h.vreg(Cls::I)];
+            h.params = vec![x];
+            h.rets = vec![Cls::I];
+            block(&mut h, vec![Inst::ICmpI(Cond::Eq, true, d, x, imm)], Term::Ret(vec![d]));
+            let body = emit(&h, &[]);
+            let ws = words(&body);
+            let has_lsl12 = ws.iter().any(|w| *w & 0xBFC0_001F == 0xB140_001F);
+            assert_eq!(has_lsl12, expect_lsl12, "imm={imm:#x}: ws={:08x?}", ws);
+            #[cfg(target_arch = "aarch64")]
+            {
+                let code = crate::exec::Code::new(&body.code).unwrap();
+                let run: extern "C" fn(i64) -> u64 = unsafe { std::mem::transmute(code.ptr()) };
+                assert_eq!(run(imm), 1, "imm={imm:#x}");
+                assert_eq!(run(imm.wrapping_add(1)), 0, "imm={imm:#x}");
+            }
+        }
+
+        // 5) dom_addr + Load / Store fuses into register-offset ldr/str [base, x17] (3 insns vs 4).
+        let mut dm = Func::new("dom_mem_fuse".into(), 0);
+        let [p0, v, p1] = std::array::from_fn(|_| dm.vreg(Cls::I));
+        dm.rets = vec![Cls::I];
+        block(
+            &mut dm,
+            vec![
+                Inst::Addr(p0, Sym::new(0)),
+                Inst::Load(Mem::Int(8, false), v, p0, 0),
+                Inst::Addr(p1, Sym::new(1)),
+                Inst::Store(Mem::Int(8, false), p1, 8, v),
+            ],
+            Term::Ret(vec![v]),
+        );
+        let classes = [SymClass::Domain as u8; 2];
+        let env = Env { sym_class: classes.as_ptr() as u64, ..Env::standalone(true) };
+        let mut o = relax_session::Options::default();
+        o.opt.push("+checkra".into());
+        let body = compile(&o, &dm, &env).unwrap();
+        let ws = words(&body);
+        let movz_relocs: Vec<_> = body.relocs.iter().filter(|r| r.kind == RelocKind::A64MovzMovk).collect();
+        assert_eq!(movz_relocs.len(), 2);
+        // First reloc: movz x17; movk x17; ldr xd, [base, x17]
+        assert_eq!(ws[movz_relocs[0].at as usize / 4 + 2] & !0x3ff, 0xF860_6800 | (IP1 as u32) << 16);
+        // Second reloc (folded +8 offset!): movz x17; movk x17; str xs, [base, x17]
+        assert_eq!(movz_relocs[1].target, Reloc::Sym(Sym::new(1).plus(8)));
+        assert_eq!(ws[movz_relocs[1].at as usize / 4 + 2] & !0x3ff, 0xF820_6800 | (IP1 as u32) << 16);
     }
 }
