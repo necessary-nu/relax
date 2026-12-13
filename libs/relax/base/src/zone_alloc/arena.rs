@@ -470,7 +470,16 @@ pub struct ScratchGuard(bool, PhantomData<*mut ()>);
 impl Drop for ScratchGuard {
     fn drop(&mut self) {
         if self.0 {
-            let _ = DEPTH.try_with(|d| d.set(d.get() - 1));
+            let left = DEPTH
+                .try_with(|d| {
+                    let n = d.get() - 1;
+                    d.set(n);
+                    n
+                })
+                .unwrap_or(1);
+            if !COMPILER && left == 0 && !arenas_closed() {
+                unsafe { DEFAULT.drain_thread_remotes() };
+            }
         }
     }
 }
@@ -605,10 +614,10 @@ struct Owned {
     /// How far the bump may go without committing more (`State::committed`)
     limit: usize,
 }
-/// Compiler arena: a chunk is attached to at most one thread, the one that has it as its current
-/// chunk for the class (`remote != NONE` while attached). That thread allocates and frees its own
-/// blocks lock-free through `owned`; frees from other threads are pushed onto `remote`, and the
-/// chunk lock is taken only to attach, hand off or free into a detached chunk.
+/// A chunk is attached to at most one thread, the one that has it as its current chunk for the
+/// class (`remote != NONE` while attached). That thread allocates and frees its own blocks
+/// lock-free through `owned`; frees from other threads are pushed onto `remote`, and the chunk
+/// lock is taken only to attach, hand off or free into a detached chunk.
 /// Remote frees publish into a different cache line from the owner's bump pointer and accounting.
 #[repr(C)]
 struct Chunk {
@@ -895,8 +904,8 @@ struct SubOwner {
     /// The arena's trim epoch at the attach.
     trim_seen: AtomicU32,
 }
-/// A sub-chunk's state under its lock: all of it while detached; the burst arena works here
-/// throughout. An attached sub-chunk of the compiler arena keeps its lists in `SubOwned`.
+/// A sub-chunk's state under its lock while detached; an attached sub-chunk keeps its lists in
+/// `SubOwned`.
 #[repr(C)]
 struct SubState {
     free_head: [u32; SUB_GRANULES],
@@ -906,7 +915,7 @@ struct SubState {
     generation: u64,
     bump: u32,
     committed: u32, // 0 or SUB_CHUNK
-    bytes: u32,     // requested bytes live here (burst arena stats only)
+    bytes: u32,     // reserved (live requested bytes live in `owner.account - shared.remote_bytes`)
     trim_live: u32,
     stride: u16,
     class: u8,
@@ -929,7 +938,8 @@ struct SubShared {
     part_class: UnsafeCell<u8>,
     in_part: AtomicBool,
     old: AtomicBool,
-    _pad: u8,
+    /// Size class index of this sub-chunk while live (mirrors `SubState::class` for lock-free checks).
+    class: AtomicU8,
     state: Mutex<SubState>,
 }
 #[repr(C)]
@@ -1798,7 +1808,7 @@ impl Arena {
     fn cache_here(&self) -> bool {
         // a checked program heap has no thread chunk caches: every block goes through the
         // locked paths, which keep the live bits
-        self.cache_fast() && (self.dynamic || !EXITED.with(|e| e.get())) && self.live_bits.load(Ordering::Relaxed) == 0
+        self.cache_fast() && (self.dynamic || !EXITED.try_with(|e| e.get()).unwrap_or(true)) && self.live_bits.load(Ordering::Relaxed) == 0
     }
     /// RELAX_HEAP_CHECK: sets (`live`) or clears the live bit of the block at `p`; returns
     /// whether it was set before. No-op (true for a clear, false for a set) when the check is off.
@@ -1878,7 +1888,7 @@ impl Arena {
         s.trim_live = usize::MAX;
         if o.live.load(Ordering::Relaxed) == 0 {
             self.release_empty(index, s);
-        } else if s.free != 0 || s.bump + s.stride <= CHUNK {
+        } else if COMPILER && (s.free != 0 || s.bump + s.stride <= CHUNK) {
             self.partial_push(index, s.class);
         }
     }
@@ -2095,10 +2105,19 @@ impl Arena {
             heap_check_fail(b"a chunk with no live block by its count still holds the block at", p, index, s.stride);
         }
         s.released = true;
+        s.attached = false;
         if h.shared.in_part.load(Ordering::Relaxed) {
             lock(&self.partial).unlink(index, &self.headers);
         }
-        if s.stride != 0 && s.bump <= WARM_TOUCHED_MAX && self.warm_put(index, s.bump) {
+        if !COMPILER && s.stride != 0 && s.committed != 0 && s.units == 1
+            && s.bump <= BURST_WARM_TOUCHED_MAX && s.dropped == 0
+            && lock(burst_warm_slot()).put_chunk(index, s.committed)
+        {
+            return;
+        }
+        if s.stride != 0 && s.committed != 0 && s.units == 1 && s.bump <= WARM_TOUCHED_MAX
+            && s.dropped == 0 && self.warm_put(index, s.bump)
+        {
             return;
         }
         if self.dynamic && s.stride == 0 && index == s.run && s.committed <= WARM_LARGE_ONE_MAX && self.warm_large_put(index, s.committed, s.units) {
@@ -2194,11 +2213,7 @@ impl Arena {
             self.counts.committed.load(Ordering::Relaxed),
             // live bytes are kept per chunk: a process-wide counter was one contended cache line
             // written by every compile thread on every alloc and free
-            if COMPILER {
-                self.requested_bytes()
-            } else {
-                self.headers.iter().map(|h| lock(&h.shared.state).bytes).sum::<usize>() + self.subs().map(|(_, h)| lock(&h.shared.state).bytes as usize).sum::<usize>()
-            },
+            self.requested_bytes(),
             self.counts.chunks.load(Ordering::Relaxed) + self.counts.sub_chunks.load(Ordering::Relaxed).div_ceil(SUBS_PER_CHUNK),
         )
     }
@@ -2214,7 +2229,7 @@ impl Arena {
             }
             if s.stride == 0 {
                 large += s.committed;
-            } else if COMPILER && s.attached {
+            } else if s.attached && !s.released {
                 // the owner thread updates these without the lock: a racy, approximate read
                 let o = h.owner.owned.get();
                 unsafe {
@@ -2265,7 +2280,7 @@ impl Arena {
                 }
                 continue;
             }
-            let (bump, live) = if COMPILER && s.attached {
+            let (bump, live) = if s.attached && !s.released {
                 // the owner thread updates these without the lock: a racy, approximate read
                 let o = h.owner.owned.get();
                 unsafe { ((*o).bump.load(Ordering::Relaxed).min(CHUNK), (*o).live.load(Ordering::Relaxed)) }
@@ -2300,7 +2315,7 @@ impl Arena {
     fn sub_carved_live(h: &SubChunk, s: &SubState) -> (usize, usize) {
         if s.released {
             (s.bump as usize, 0)
-        } else if COMPILER && s.attached {
+        } else if s.attached {
             // the owner thread updates these without the lock: a racy, approximate read
             let o = h.owner.owned.get();
             unsafe { ((*o).bump.load(Ordering::Relaxed) as usize, (*o).live.load(Ordering::Relaxed) as usize) }
@@ -2483,12 +2498,12 @@ impl Arena {
             // whole free granules in the carved part (what a page release could give back): an
             // attached chunk's owned list is read racily (bounded, every link checked)
             if row == 0 || row == 1 {
-                let head = if row == 0 && COMPILER { unsafe { (*h.owner.owned.get()).free } } else { s.free };
+                let head = if row == 0 { unsafe { (*h.owner.owned.get()).free } } else { s.free };
                 c[24 + row] += Self::free_granule_bytes(base + index * CHUNK, bump, s.stride, head);
             }
             // attached chunks: the requested bytes of their live blocks, and the blocks other
             // threads freed that wait on the remote list for the owner (racy, bounded walk)
-            if row == 0 && COMPILER {
+            if row == 0 {
                 c[26] += h.owner.account.load(Ordering::Relaxed).wrapping_sub(h.shared.remote_bytes.load(Ordering::Relaxed)) as isize as usize;
                 let (chunk, end) = (base + index * CHUNK, base + index * CHUNK + bump);
                 let mut p = h.shared.remote.load(Ordering::Acquire);
@@ -2510,7 +2525,7 @@ impl Arena {
             let res = unsafe { os::resident(at, SUB_CHUNK) };
             let stride = s.stride as usize;
             let (bump, live) = Self::sub_carved_live(h, &s);
-            let owned = COMPILER && s.attached && !s.released;
+            let owned = s.attached && !s.released;
             let row = if s.released {
                 2
             } else if s.attached {
@@ -2796,44 +2811,17 @@ impl Arena {
         let n = if COMPILER && align <= 16 { need } else { need.next_power_of_two() };
         class_for(n)
     }
-    /// A slot of the thread's current chunk of `class`, or null (no chunk, full, older generation).
+    /// A slot of the thread's current chunk of `class`, or null (no chunk, full).
     #[inline(always)]
-    unsafe fn from_current(&self, class: usize, size: usize, accounted: usize) -> *mut u8 {
+    unsafe fn from_current(&self, class: usize, _size: usize, accounted: usize) -> *mut u8 {
         let c = self.current_of(class);
         if c.index == NONE {
             return null_mut();
         }
         if self.subbed(class) {
-            return if COMPILER { self.pop_sub_owned(c.index, class, accounted) } else { self.pop_sub_shared(c, size) };
+            return self.pop_sub_owned(c.index, class, accounted);
         }
-        if COMPILER {
-            return self.pop_owned(c.index, class, accounted);
-        }
-        let h = &self.headers[c.index];
-        let mut s = lock(&h.shared.state);
-        // Even if the address was freed/reassigned, this permanent header is safe to read.
-        if s.generation != c.stamp || s.released {
-            return null_mut();
-        }
-        let p = if s.free != 0 {
-            let p = s.free as *mut u8;
-            s.free = *(p as *const usize);
-            p
-        } else if s.bump + s.stride <= CHUNK {
-            if s.bump + s.stride > s.committed && !self.commit_rest(c.index, &mut s) {
-                return null_mut();
-            }
-            let p = (self.base.load(Ordering::Relaxed) + c.index * CHUNK + s.bump) as *mut u8;
-            s.bump += s.stride;
-            p
-        } else {
-            // full: the thread moves on, later frees into this chunk make it listable
-            s.attached = false;
-            return null_mut();
-        };
-        h.shared.live.fetch_add(1, Ordering::Relaxed);
-        s.bytes += size;
-        p
+        self.pop_owned(c.index, class, accounted)
     }
     /// A slot of the calling thread's own chunk `index` of `class` (compiler arena layout: owned
     /// free list, then bump), or null when the chunk is full (it is handed back).
@@ -2924,8 +2912,12 @@ impl Arena {
         let live = o.live.load(Ordering::Relaxed) - 1;
         o.live.store(live, Ordering::Relaxed);
         h.owner.account.store(h.owner.account.load(Ordering::Relaxed).wrapping_sub(requested), Ordering::Relaxed);
-        if tick_at(live) && o.bump.load(Ordering::Relaxed) > OWNED_KEEP_MAX {
-            self.owned_tick(index, class, live);
+        if COMPILER {
+            if tick_at(live) && o.bump.load(Ordering::Relaxed) > OWNED_KEEP_MAX {
+                self.owned_tick(index, class, live);
+            }
+        } else if live == 0 {
+            self.release_emptied(index, class);
         }
     }
     /// The program allocator's fast path (`domain_alloc`): this is the domain arena the calling
@@ -3149,10 +3141,10 @@ impl Arena {
         put(b"\n");
         unsafe { write(2, b.as_ptr().cast(), k) };
     }
-    /// A trim ran since this thread last handed its current chunks back (compiler arena).
+    /// A trim ran since this thread last handed its current chunks back (static arenas).
     #[inline]
     fn hand_back_due(&self) -> bool {
-        COMPILER && !self.dynamic && HAND_SEEN.try_with(|e| e.get()).map_or(false, |e| e != HAND_BACK.load(Ordering::Relaxed))
+        !self.dynamic && HAND_SEEN.try_with(|e| e.get()).map_or(false, |e| e != HAND_BACK.load(Ordering::Relaxed))
     }
     #[cold]
     /// `may_grow`: a domain heap that has no room here tries its other regions (`grow`).
@@ -3169,7 +3161,7 @@ impl Arena {
         }
         let stride = if small { STRIDE[class] } else { 0 };
         let cache = small && self.cache_here();
-        if cache && COMPILER && !self.dynamic {
+        if cache && !self.dynamic {
             self.register_exit();
         }
         if small && self.subbed(class) {
@@ -3287,15 +3279,11 @@ impl Arena {
                 self.counts.committed.fetch_add(committed - kept, Ordering::Relaxed);
                 self.counts.chunks.fetch_add((committed + CHUNK - 1) / CHUNK - (kept + CHUNK - 1) / CHUNK, Ordering::Relaxed);
             }
-            if COMPILER {
-                h.owner.account.fetch_add(requested, Ordering::Relaxed);
-                if s.attached {
-                    self.attach(h, &s);
-                } else if small {
-                    self.partial_push(index, class);
-                }
-            } else {
-                s.bytes = l.size();
+            h.owner.account.fetch_add(requested, Ordering::Relaxed);
+            if s.attached {
+                self.attach(h, &s);
+            } else if COMPILER && small {
+                self.partial_push(index, class);
             }
         }
         if cache {
@@ -3307,10 +3295,10 @@ impl Arena {
         p
     }
     /// A thread is ending: its current chunks go back to the shared state (the partial list, or the
-    /// pool when empty), so what it left free in them is reused (compiler arena).
+    /// warm/buddy pool when empty), so what it left free in them is reused or reclaimed.
     pub fn detach_thread(&self) {
         if arenas_closed() { return; }
-        if !COMPILER || !self.cache_fast() {
+        if !self.cache_fast() {
             return;
         }
         if self.dynamic {
@@ -3379,22 +3367,20 @@ impl Arena {
         let address = (p as usize) & !(CHUNK - 1);
         let index = (address - self.base.load(Ordering::Relaxed)) / CHUNK;
         let h = &self.headers[index];
-        if COMPILER {
-            // a block of the thread's own current chunk: no lock
-            let need = old.size().max(old.align()).max(16);
-            let c = if need <= 1 << MAX_SHIFT && self.cache_fast() { self.current_of(self.class_idx(need, old.align())) } else { NO_CURRENT };
-            if c.index == index {
-                let o = &mut *h.owner.owned.get();
-                if new_size.max(old.align()) <= 1 << MAX_SHIFT && self.class_of(new_size, old.align()).1 == o.stride {
-                    h.owner.account.store(h.owner.account.load(Ordering::Relaxed).wrapping_sub(old.size()).wrapping_add(new_size), Ordering::Relaxed);
-                    return true;
-                }
-                return false;
+        // a block of the thread's own current chunk: no lock
+        let need = old.size().max(old.align()).max(16);
+        let c = if need <= 1 << MAX_SHIFT && self.cache_fast() { self.current_of(self.class_idx(need, old.align())) } else { NO_CURRENT };
+        if c.index == index {
+            let o = &mut *h.owner.owned.get();
+            if new_size.max(old.align()) <= 1 << MAX_SHIFT && self.class_of(new_size, old.align()).1 == o.stride {
+                h.owner.account.store(h.owner.account.load(Ordering::Relaxed).wrapping_sub(old.size()).wrapping_add(new_size), Ordering::Relaxed);
+                return true;
             }
+            return false;
         }
         let mut s = lock(&h.shared.state);
         // another thread's current chunk: the block moves
-        if COMPILER && s.attached {
+        if s.attached {
             return false;
         }
         let need = new_size.max(old.align()).max(16);
@@ -3432,11 +3418,7 @@ impl Arena {
             }
         };
         if same {
-            if COMPILER {
-                h.owner.account.fetch_add(new_size.wrapping_sub(old.size()), Ordering::Relaxed);
-            } else {
-                s.bytes = s.bytes.wrapping_sub(old.size()).wrapping_add(new_size);
-            }
+            h.owner.account.fetch_add(new_size.wrapping_sub(old.size()), Ordering::Relaxed);
         }
         same
     }
@@ -3450,65 +3432,54 @@ impl Arena {
         if !self.dynamic && need <= SMALL_MAX {
             // a static arena's small block lives in a sub-chunk
             let idx = (p as usize - self.base.load(Ordering::Relaxed)) >> SUB_SHIFT;
-            if COMPILER {
-                let class = self.class_idx(need, l.align());
-                if self.current_of(class).index == idx {
-                    self.push_sub_owned(idx, class, p, requested);
-                    return;
-                }
+            let class = self.class_idx(need, l.align());
+            if self.current_of(class).index == idx {
+                self.push_sub_owned(idx, class, p, requested);
+                return;
             }
             return self.dealloc_sub_slow(p, l, requested, idx);
         }
         let index = (p as usize - self.base.load(Ordering::Relaxed)) / CHUNK;
-        if COMPILER {
-            // a block of the thread's own current chunk of its class goes back on the owned list
-            if need <= 1 << MAX_SHIFT && self.cache_fast() {
-                let class = self.class_idx(need, l.align());
-                if self.current_of(class).index == index {
-                    self.push_owned(index, class, p, requested);
-                    return;
-                }
+        // a block of the thread's own current chunk of its class goes back on the owned list
+        if need <= 1 << MAX_SHIFT && self.cache_fast() {
+            let class = self.class_idx(need, l.align());
+            if self.current_of(class).index == index {
+                self.push_owned(index, class, p, requested);
+                return;
             }
         }
         self.dealloc_slow(p, l, requested, index);
     }
     #[cold]
-    unsafe fn dealloc_slow(&self, p: *mut u8, l: Layout, requested: usize, index: usize) {
+    unsafe fn dealloc_slow(&self, p: *mut u8, _l: Layout, requested: usize, index: usize) {
         // the child of a plain fork comes here for every free of an arena block (its thread forgot
         // its chunks): the block stays where it is, no arena lock taken
         if arenas_closed() { return; }
-        let address = self.base.load(Ordering::Relaxed) + index * CHUNK;
         let h = &self.headers[index];
         if !self.mark(p as usize, false) {
             heap_check_fail(b"free of a block that is not live (a double free, or not a block start) at", p as usize, index, lock(&h.shared.state).stride);
         }
-        if COMPILER {
-            // Publish accounting before the block: after publication the owner may recycle
-            // the slot or even release its mapping, so this producer never touches it again.
-            h.shared.remote_bytes.fetch_add(requested, Ordering::Relaxed);
-            let mut head = h.shared.remote.load(Ordering::Acquire);
-            while head != NONE {
-                *(p as *mut usize) = head;
-                match h.shared.remote.compare_exchange_weak(head, p as usize, Ordering::Release, Ordering::Acquire) {
-                    Ok(_) => return,
-                    Err(next) => head = next,
-                }
+        // Publish accounting before the block: after publication the owner may recycle
+        // the slot or even release its mapping, so this producer never touches it again.
+        h.shared.remote_bytes.fetch_add(requested, Ordering::Relaxed);
+        let mut head = h.shared.remote.load(Ordering::Acquire);
+        while head != NONE {
+            *(p as *mut usize) = head;
+            match h.shared.remote.compare_exchange_weak(head, p as usize, Ordering::Release, Ordering::Acquire) {
+                Ok(_) => return,
+                Err(next) => head = next,
             }
         }
         let mut s = lock(&h.shared.state);
-        if COMPILER {
-            // The owner may have attached while this free was waiting for the lock. Attach and
-            // handoff happen under the lock, so the chunk stays as it is found now.
-            let mut head = h.shared.remote.load(Ordering::Relaxed);
-            while head != NONE {
-                *(p as *mut usize) = head;
-                match h.shared.remote.compare_exchange_weak(head, p as usize, Ordering::Release, Ordering::Relaxed) {
-                    Ok(_) => return,
-                    Err(next) => head = next,
-                }
+        // The owner may have attached while this free was waiting for the lock. Attach and
+        // handoff happen under the lock, so the chunk stays as it is found now.
+        let mut head = h.shared.remote.load(Ordering::Relaxed);
+        while head != NONE {
+            *(p as *mut usize) = head;
+            match h.shared.remote.compare_exchange_weak(head, p as usize, Ordering::Release, Ordering::Relaxed) {
+                Ok(_) => return,
+                Err(next) => head = next,
             }
-        } else {
-            s.bytes -= l.size();
         }
         let live = h.shared.live.fetch_sub(1, Ordering::Relaxed) - 1;
         if live != 0 {
@@ -3526,40 +3497,7 @@ impl Arena {
             }
             return;
         }
-        if COMPILER {
-            self.release_empty(index, &mut s);
-            return;
-        }
-        s.released = true;
-        // Released chunks cannot be reached through an old current slot, even while their
-        // pages stay warm; only a new generation may allocate from them.
-        if s.stride != 0 && s.committed != 0 && s.units == 1 && s.bump <= BURST_WARM_TOUCHED_MAX
-            && s.dropped == 0 && lock(burst_warm_slot()).put_chunk(index, s.committed) {
-            return;
-        }
-        if s.stride != 0 && s.committed != 0 && s.units == 1 && s.bump <= WARM_TOUCHED_MAX {
-            let touched = s.bump;
-            drop(s);
-            if self.warm_put(index, touched) {
-                return;
-            }
-            s = lock(&h.shared.state);
-        }
-        // A chunk of any kind goes back to the shared pool, where a later large block expects zeros
-        // (alloc_zeroed skips the write): on macOS only the `zero` form guarantees that.
-        // No live blocks and no allocation can pass this lock while decommitting. An old
-        // TLS cache subsequently sees released or a different generation after reuse.
-        event(E_DECOMMIT);
-        if !os::decommit(address as *mut u8, s.committed, COMPILER) {
-            // Quarantine an OS failure: do not claim reclaimed bytes or reuse this mapping.
-            return;
-        }
-        self.counts.committed.fetch_sub(s.committed, Ordering::Relaxed);
-        self.counts.chunks.fetch_sub((s.committed + CHUNK - 1) / CHUNK, Ordering::Relaxed);
-        s.committed = 0;
-        let (run, units) = (s.run, s.units);
-        drop(s);
-        self.give_back(run, units);
+        self.release_empty(index, &mut s);
     }
     fn warm_take(&self) -> Option<usize> {
         let mut w = lock(&self.warm);
@@ -3624,11 +3562,103 @@ impl Arena {
                 }
             });
         }
+        if !COMPILER {
+            unsafe { self.owner_trim_burst() };
+            let _ = HAND_SEEN.try_with(|e| e.set(HAND_BACK.fetch_add(1, Ordering::Relaxed) + 1));
+        }
         self.warm_drain();
         // burst arena too: blocks that outlived their compile pin the chunks they were carved
         // in (a game: 925 MB touched in 636 chunks held 6.5 MB of live blocks); the free
         // granules around them go back
         self.release_free_pages();
+    }
+    /// Drains remote frees queued on the calling thread's attached burst chunks/sub-chunks at the
+    /// end of a scratch scope, releasing any unit whose live count drops to zero while keeping
+    /// units with survivors attached (for `quarantine_thread_survivors`).
+    unsafe fn drain_thread_remotes(&self) {
+        if self.base.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        for class in 0..CLASSES {
+            let c = self.current_of(class);
+            if c.index == NONE {
+                continue;
+            }
+            if self.subbed(class) {
+                let h = self.sub_hdr(c.index);
+                if h.shared.remote.load(Ordering::Relaxed) != 0 {
+                    self.drain_sub(h, h.shared.remote.swap(0, Ordering::Acquire));
+                    if (*h.owner.owned.get()).live.load(Ordering::Relaxed) == 0 {
+                        self.release_emptied_sub(c.index, class);
+                    }
+                }
+            } else {
+                let h = self.headers.get_unchecked(c.index);
+                if h.shared.remote.load(Ordering::Relaxed) != 0 {
+                    self.drain(h, h.shared.remote.swap(0, Ordering::Acquire));
+                    if (*h.owner.owned.get()).live.load(Ordering::Relaxed) == 0 {
+                        self.release_emptied(c.index, class);
+                    }
+                }
+            }
+        }
+    }
+    /// Trims the calling thread's attached burst chunks/sub-chunks in place: drains remote frees,
+    /// releases any that emptied (so `warm_drain` decommits them immediately), and releases empty
+    /// granules from units that still have live blocks without detaching them from this thread.
+    unsafe fn owner_trim_burst(&self) {
+        let base = self.base.load(Ordering::Relaxed);
+        if base == 0 {
+            return;
+        }
+        for class in 0..CLASSES {
+            let c = self.current_of(class);
+            if c.index == NONE {
+                continue;
+            }
+            if self.subbed(class) {
+                let h = self.sub_hdr(c.index);
+                if h.shared.remote.load(Ordering::Relaxed) != 0 {
+                    self.drain_sub(h, h.shared.remote.swap(0, Ordering::Acquire));
+                }
+                let o = &mut *h.owner.owned.get();
+                if o.live.load(Ordering::Relaxed) == 0 {
+                    self.release_emptied_sub(c.index, class);
+                    continue;
+                }
+                let _s = lock(&h.shared.state);
+                let mut bump = o.bump.load(Ordering::Relaxed);
+                drop_empty_granules_raw(
+                    self.sub_addr(c.index),
+                    o.stride as usize,
+                    &mut bump,
+                    &mut o.free_head,
+                    &o.granule_live,
+                    &mut o.active_mask,
+                    &mut o.unlinked_mask,
+                    &mut o.released_mask,
+                );
+                o.bump.store(bump, Ordering::Relaxed);
+            } else {
+                let h = self.headers.get_unchecked(c.index);
+                if h.shared.remote.load(Ordering::Relaxed) != 0 {
+                    self.drain(h, h.shared.remote.swap(0, Ordering::Acquire));
+                }
+                let o = &mut *h.owner.owned.get();
+                if o.live.load(Ordering::Relaxed) == 0 {
+                    self.release_emptied(c.index, class);
+                    continue;
+                }
+                if o.free != 0 {
+                    let mut s = lock(&h.shared.state);
+                    let bump = o.bump.load(Ordering::Relaxed);
+                    let chunk = base + c.index * CHUNK;
+                    if let Some(head) = self.drop_free_granules(c.index, &mut s, chunk, o.stride, bump, o.free) {
+                        o.free = head;
+                    }
+                }
+            }
+        }
     }
     fn warm_drain(&self) {
         loop {
@@ -3711,8 +3741,8 @@ impl Arena {
         for index in 0..N {
             let h = &self.headers[index];
             let mut s = lock(&h.shared.state);
-            if COMPILER && s.attached {
-                if self.dynamic && s.stride != 0 && s.committed != 0 && !s.released {
+            if s.attached {
+                if COMPILER && self.dynamic && s.stride != 0 && s.committed != 0 && !s.released {
                     unsafe { self.settle_for_waiting_owner(index, h, &mut s, epoch, true) };
                 }
                 continue;
@@ -4044,7 +4074,7 @@ impl Arena {
         s.trim_live = u32::MAX;
         if live == 0 {
             self.release_empty_sub(idx, s);
-        } else if s.has_room() {
+        } else if COMPILER && s.has_room() {
             self.partial_push_sub(idx, s.class as usize);
         }
     }
@@ -4074,32 +4104,8 @@ impl Arena {
             self.sub_give_back(idx);
         }
     }
-    /// The burst arena's slot of the thread's current sub-chunk `c`, under its lock (null: not the
-    /// thread's any more, or full).
-    #[inline]
-    unsafe fn pop_sub_shared(&self, c: Current, size: usize) -> *mut u8 {
-        let h = self.sub_hdr(c.index);
-        let mut s = lock(&h.shared.state);
-        // Even if the sub-chunk was freed or reassigned, its permanent header is safe to read.
-        if s.generation != c.stamp || s.released {
-            return null_mut();
-        }
-        let base = self.sub_addr(c.index);
-        match s.take(base) {
-            Some(off) => {
-                h.shared.live.fetch_add(1, Ordering::Relaxed);
-                s.bytes += size as u32;
-                (base + off) as *mut u8
-            }
-            None => {
-                // full: the thread moves on
-                s.attached = false;
-                null_mut()
-            }
-        }
-    }
-    /// A slot of the calling thread's own sub-chunk `idx` of `class` (compiler arena): a listed
-    /// slot of the lowest granule that has one, then the bump; everything else is the slow path.
+    /// A slot of the calling thread's own sub-chunk `idx` of `class`: a listed slot of the lowest
+    /// granule that has one, then the bump; everything else is the slow path.
     #[inline(always)]
     unsafe fn pop_sub_owned(&self, idx: usize, class: usize, accounted: usize) -> *mut u8 {
         let h = self.sub_hdr(idx);
@@ -4178,8 +4184,12 @@ impl Arena {
         let live = o.live.load(Ordering::Relaxed) - 1;
         o.live.store(live, Ordering::Relaxed);
         h.owner.account.store(h.owner.account.load(Ordering::Relaxed).wrapping_sub(requested), Ordering::Relaxed);
-        if tick_at(live as usize) {
-            self.owned_sub_tick(idx, class, live as usize);
+        if COMPILER {
+            if tick_at(live as usize) {
+                self.owned_sub_tick(idx, class, live as usize);
+            }
+        } else if live == 0 {
+            self.release_emptied_sub(idx, class);
         }
     }
     /// The owner freed a block of its current sub-chunk, leaving `live` (`tick_at`). An emptied one
@@ -4222,7 +4232,7 @@ impl Arena {
     /// `alloc_slow` for a class that lives in sub-chunks: a listed sub-chunk with a free slot, a
     /// warm one, or a fresh one.
     #[cold]
-    unsafe fn alloc_slow_sub(&self, l: Layout, class: usize, requested: usize, cache: bool) -> *mut u8 {
+    unsafe fn alloc_slow_sub(&self, _l: Layout, class: usize, requested: usize, cache: bool) -> *mut u8 {
         let stride = STRIDE[class];
         if COMPILER && !FRESH.try_with(|f| f.get()).unwrap_or(false) {
             while let Some(i) = self.partial_pop_sub(class) {
@@ -4262,7 +4272,7 @@ impl Arena {
                 generation,
                 bump: stride as u32,
                 committed: SUB_CHUNK as u32,
-                bytes: if COMPILER { 0 } else { l.size() as u32 },
+                bytes: 0,
                 trim_live: u32::MAX,
                 stride: stride as u16,
                 class: class as u8,
@@ -4274,13 +4284,12 @@ impl Arena {
             };
             h.shared.live.store(1, Ordering::Relaxed);
             h.shared.old.store(false, Ordering::Relaxed);
-            if COMPILER {
-                h.owner.account.fetch_add(requested, Ordering::Relaxed);
-                if cache {
-                    self.attach_sub(h, &s);
-                } else {
-                    self.partial_push_sub(idx, class);
-                }
+            h.shared.class.store(class as u8, Ordering::Relaxed);
+            h.owner.account.fetch_add(requested, Ordering::Relaxed);
+            if cache {
+                self.attach_sub(h, &s);
+            } else if COMPILER {
+                self.partial_push_sub(idx, class);
             }
         }
         if cache {
@@ -4289,41 +4298,44 @@ impl Arena {
         self.sub_addr(idx) as *mut u8
     }
     /// `dealloc_slow` for a block of sub-chunk `idx`: another thread's current one takes it on its
-    /// remote list; a detached one (and every one of the burst arena) under its lock.
+    /// remote list; a detached one under its lock.
     #[cold]
-    unsafe fn dealloc_sub_slow(&self, p: *mut u8, l: Layout, requested: usize, idx: usize) {
+    unsafe fn dealloc_sub_slow(&self, p: *mut u8, _l: Layout, requested: usize, idx: usize) {
         // (the child of a plain fork: the block stays where it is, no arena lock taken)
         if arenas_closed() {
             return;
         }
         let h = self.sub_hdr(idx);
-        if COMPILER {
-            // Publish accounting before the block: after publication the owner may recycle
-            // the slot or even release its mapping, so this producer never touches it again.
-            h.shared.remote_bytes.fetch_add(requested, Ordering::Relaxed);
-            let mut head = h.shared.remote.load(Ordering::Acquire);
-            while head != NONE {
-                *(p as *mut usize) = head;
-                match h.shared.remote.compare_exchange_weak(head, p as usize, Ordering::Release, Ordering::Acquire) {
-                    Ok(_) => return,
-                    Err(next) => head = next,
-                }
+        if !COMPILER {
+            // Direct callers (e.g. non-power-of-two burst test helpers) may reach here for the
+            // calling thread's own current sub-chunk; route them through the owner path.
+            let class = h.shared.class.load(Ordering::Relaxed) as usize;
+            if class < SUB_CLASSES && self.current_of(class).index == idx {
+                self.push_sub_owned(idx, class, p, requested);
+                return;
+            }
+        }
+        // Publish accounting before the block: after publication the owner may recycle
+        // the slot or even release its mapping, so this producer never touches it again.
+        h.shared.remote_bytes.fetch_add(requested, Ordering::Relaxed);
+        let mut head = h.shared.remote.load(Ordering::Acquire);
+        while head != NONE {
+            *(p as *mut usize) = head;
+            match h.shared.remote.compare_exchange_weak(head, p as usize, Ordering::Release, Ordering::Acquire) {
+                Ok(_) => return,
+                Err(next) => head = next,
             }
         }
         let mut s = lock(&h.shared.state);
-        if COMPILER {
-            // The owner may have attached while this free was waiting for the lock. Attach and
-            // handoff happen under the lock, so the sub-chunk stays as it is found now.
-            let mut head = h.shared.remote.load(Ordering::Relaxed);
-            while head != NONE {
-                *(p as *mut usize) = head;
-                match h.shared.remote.compare_exchange_weak(head, p as usize, Ordering::Release, Ordering::Relaxed) {
-                    Ok(_) => return,
-                    Err(next) => head = next,
-                }
+        // The owner may have attached while this free was waiting for the lock. Attach and
+        // handoff happen under the lock, so the sub-chunk stays as it is found now.
+        let mut head = h.shared.remote.load(Ordering::Relaxed);
+        while head != NONE {
+            *(p as *mut usize) = head;
+            match h.shared.remote.compare_exchange_weak(head, p as usize, Ordering::Release, Ordering::Relaxed) {
+                Ok(_) => return,
+                Err(next) => head = next,
             }
-        } else {
-            s.bytes -= l.size() as u32;
         }
         let live = h.shared.live.fetch_sub(1, Ordering::Relaxed) - 1;
         if live == 0 {
@@ -4342,38 +4354,32 @@ impl Arena {
         let idx = (p as usize - self.base.load(Ordering::Relaxed)) >> SUB_SHIFT;
         let h = self.sub_hdr(idx);
         let same = |stride: usize| new_size.max(old.align()).max(16) <= 1 << MAX_SHIFT && self.class_of(new_size, old.align()).1 == stride;
-        if COMPILER {
-            // a block of the thread's own current sub-chunk: no lock
-            let class = self.class_idx(old.size().max(old.align()).max(16), old.align());
-            if self.current_of(class).index == idx {
-                if same((*h.owner.owned.get()).stride as usize) {
-                    h.owner.account.store(h.owner.account.load(Ordering::Relaxed).wrapping_sub(old.size()).wrapping_add(new_size), Ordering::Relaxed);
-                    return true;
-                }
-                return false;
+        // a block of the thread's own current sub-chunk: no lock
+        let class = self.class_idx(old.size().max(old.align()).max(16), old.align());
+        if self.current_of(class).index == idx {
+            if same((*h.owner.owned.get()).stride as usize) {
+                h.owner.account.store(h.owner.account.load(Ordering::Relaxed).wrapping_sub(old.size()).wrapping_add(new_size), Ordering::Relaxed);
+                return true;
             }
+            return false;
         }
-        let mut s = lock(&h.shared.state);
+        let s = lock(&h.shared.state);
         // another thread's current sub-chunk: the block moves
-        if COMPILER && s.attached {
+        if s.attached {
             return false;
         }
         let same = same(s.stride as usize);
         if same {
-            if COMPILER {
-                h.owner.account.fetch_add(new_size.wrapping_sub(old.size()), Ordering::Relaxed);
-            } else {
-                s.bytes = (s.bytes as usize).wrapping_sub(old.size()).wrapping_add(new_size) as u32;
-            }
+            h.owner.account.fetch_add(new_size.wrapping_sub(old.size()), Ordering::Relaxed);
         }
         same
     }
     /// The trim's page release for the sub-chunks: every one nobody allocates in lock-free gives
-    /// its empty granules back (a compiler thread's current ones are its own: `owned_sub_tick`).
+    /// its empty granules back (a thread's current ones are its own: `owned_sub_tick` / `owner_trim_burst`).
     fn release_free_pages_sub(&self) {
         for (idx, h) in self.subs() {
             let mut s = lock(&h.shared.state);
-            if s.committed == 0 || s.released || COMPILER && s.attached || h.shared.live.load(Ordering::Relaxed) == 0 {
+            if s.committed == 0 || s.released || s.attached || h.shared.live.load(Ordering::Relaxed) == 0 {
                 continue;
             }
             unsafe { s.drop_empty(self.sub_addr(idx)) };
@@ -4401,11 +4407,17 @@ impl Arena {
             if class < SUB_CLASSES {
                 let h = self.sub_hdr(c.index);
                 let mut s = lock(&h.shared.state);
-                let live = h.shared.live.load(Ordering::Relaxed) as usize;
-                if s.generation != c.stamp || s.released || live == 0 {
+                if s.generation != c.stamp || s.committed == 0 || !s.attached {
                     continue;
                 }
-                s.attached = false;
+                unsafe { self.handoff_sub(c.index, &mut s) };
+                if s.released {
+                    continue;
+                }
+                let live = h.shared.live.load(Ordering::Relaxed) as usize;
+                if live == 0 {
+                    continue;
+                }
                 q.2 += unsafe { s.drop_empty(self.sub_addr(c.index)) };
                 q.0 += 1;
                 q.1 += live;
@@ -4413,11 +4425,17 @@ impl Arena {
             } else {
                 let h = &self.headers[c.index];
                 let mut s = lock(&h.shared.state);
-                let live = h.shared.live.load(Ordering::Relaxed);
-                if s.generation != c.stamp || s.released || s.stride == 0 || s.committed == 0 || live == 0 {
+                if s.generation != c.stamp || s.committed == 0 || !s.attached {
                     continue;
                 }
-                s.attached = false;
+                unsafe { self.handoff(c.index, &mut s) };
+                if s.released || s.stride == 0 || s.committed == 0 {
+                    continue;
+                }
+                let live = h.shared.live.load(Ordering::Relaxed);
+                if live == 0 {
+                    continue;
+                }
                 if s.free != 0 {
                     let before = s.dropped;
                     let (stride, bump, free) = (s.stride, s.bump, s.free);
@@ -4993,7 +5011,7 @@ pub(super) fn sub_probe(p: *const u8) -> SubProbe {
         subdivided,
         free_mask,
     };
-    if COMPILER && s.attached && !s.released {
+    if s.attached && !s.released {
         let o = unsafe { &*h.owner.owned.get() };
         probe.free_head = o.free_head;
         probe.granule_live = o.granule_live;
@@ -5065,4 +5083,391 @@ pub(super) fn sub_check(p: *const u8) -> Vec<usize> {
 #[cfg(test)]
 pub(super) fn resident(at: usize, len: usize) -> usize {
     unsafe { os::resident(at, len) }
+}
+
+#[cfg(test)]
+mod burst_fast_path_tests {
+    use super::*;
+    use crate::zone_alloc::RelaxAlloc;
+    use std::alloc::GlobalAlloc;
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn burst_owner_fast_path_accounting_and_reuse() {
+        if COMPILER {
+            return;
+        }
+        let _serial = crate::zone_alloc::test_serial();
+        trim();
+        let before = stats();
+        let _phase = crate::zone_alloc::compiler();
+        let _scratch = enter_scratch();
+        unsafe {
+            // Cover both sub-chunk classes (16..=4096) and whole-chunk classes (8192..=131072).
+            let sizes = [16usize, 48, 128, 512, 2048, 4096, 8192, 32768, 131072];
+            let mut anchors = Vec::new();
+            let mut expected_live = 0usize;
+            for &sz in &sizes {
+                let l = Layout::from_size_align(sz, 16).unwrap();
+                let p = RelaxAlloc.alloc(l);
+                assert!(!p.is_null() && owns(p));
+                std::ptr::write_bytes(p, 0xa5, sz);
+                anchors.push((p, l));
+                expected_live += sz;
+            }
+            assert_eq!(stats().1, before.1 + expected_live);
+
+            // Repeated alloc/free cycles while anchors keep every unit attached (owner fast path).
+            let mut batch = Vec::with_capacity(64);
+            for round in 0..32u8 {
+                for &sz in &sizes {
+                    let l = Layout::from_size_align(sz, 16).unwrap();
+                    let count = if sz <= SMALL_MAX { 16 } else { 4 };
+                    for k in 0..count {
+                        let p = RelaxAlloc.alloc(l);
+                        assert!(!p.is_null() && owns(p) && (p as usize) % 16 == 0);
+                        let tag = round.wrapping_add(k as u8).wrapping_add(1);
+                        std::ptr::write_bytes(p, tag, sz);
+                        batch.push((p, l, tag));
+                        expected_live += sz;
+                    }
+                }
+                assert_eq!(stats().1, before.1 + expected_live);
+                for (p, l, tag) in batch.drain(..) {
+                    assert!(std::slice::from_raw_parts(p, l.size()).iter().all(|&b| b == tag));
+                    RelaxAlloc.dealloc(p, l);
+                    expected_live -= l.size();
+                }
+                assert_eq!(stats().1, before.1 + expected_live);
+            }
+
+            // Anchors must still be completely intact.
+            for (p, l) in anchors {
+                assert!(std::slice::from_raw_parts(p, l.size()).iter().all(|&b| b == 0xa5));
+                RelaxAlloc.dealloc(p, l);
+            }
+        }
+        drop(_scratch);
+        drop(_phase);
+        trim();
+        assert_eq!(stats(), before);
+    }
+
+    #[test]
+    fn burst_multithreaded_concurrent_alloc_free_and_cross_thread_frees() {
+        if COMPILER {
+            return;
+        }
+        let _serial = crate::zone_alloc::test_serial();
+        trim();
+        let before = stats();
+        const THREADS: usize = 8;
+        let barrier = Arc::new(Barrier::new(THREADS + 1));
+        let stop_trim = Arc::new(AtomicBool::new(false));
+        let mut txs = Vec::with_capacity(THREADS);
+        let mut rxs = Vec::with_capacity(THREADS);
+        for _ in 0..THREADS {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Layout, u8)>(128);
+            txs.push(tx);
+            rxs.push(Some(rx));
+        }
+
+        let trimmer_barrier = barrier.clone();
+        let trimmer_stop = stop_trim.clone();
+        let trimmer = std::thread::spawn(move || {
+            trimmer_barrier.wait();
+            while !trimmer_stop.load(Ordering::Relaxed) {
+                trim();
+                std::thread::yield_now();
+            }
+        });
+
+        let mut handles = Vec::with_capacity(THREADS);
+        for tid in 0..THREADS {
+            let rx = rxs[tid].take().unwrap();
+            let peer_tx = txs[(tid + 1) % THREADS].clone();
+            let my_barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                my_barrier.wait();
+                let _phase = crate::zone_alloc::compiler();
+                let sizes = [16usize, 32, 64, 192, 512, 2048, 4096, 8192, 32768, 300_000];
+                let mut local = Vec::with_capacity(128);
+                let mut escaped = Vec::new();
+                for round in 0..4usize {
+                    let _scratch = enter_scratch();
+                    for i in 0..1500usize {
+                        let sz = sizes[(i + tid + round) % sizes.len()];
+                        let align = if i % 11 == 0 { 64 } else { 16 };
+                        let l = Layout::from_size_align(sz, align).unwrap();
+                        let tag = ((tid * 31 + i + round) & 0xff) as u8;
+                        unsafe {
+                            let p = RelaxAlloc.alloc(l);
+                            assert!(!p.is_null() && owns(p) && (p as usize) % align == 0);
+                            std::ptr::write_bytes(p, tag, sz.min(128));
+                            *p.add(sz - 1) = tag;
+                            if i % 5 == 0 {
+                                // Send to peer thread for cross-thread free while owner runs.
+                                if peer_tx.try_send((p as usize, l, tag)).is_err() {
+                                    RelaxAlloc.dealloc(p, l);
+                                }
+                            } else if i % 97 == 0 {
+                                escaped.push((p as usize, l, tag));
+                            } else {
+                                local.push((p, l, tag));
+                            }
+                            if local.len() >= 64 {
+                                for (lp, ll, lt) in local.drain(..32) {
+                                    assert_eq!(*lp, lt);
+                                    assert_eq!(*lp.add(ll.size() - 1), lt);
+                                    RelaxAlloc.dealloc(lp, ll);
+                                }
+                            }
+                            while let Ok((rp, rl, rt)) = rx.try_recv() {
+                                let ptr = rp as *mut u8;
+                                assert_eq!(*ptr, rt);
+                                assert_eq!(*ptr.add(rl.size() - 1), rt);
+                                RelaxAlloc.dealloc(ptr, rl);
+                            }
+                        }
+                    }
+                    for (lp, ll, lt) in local.drain(..) {
+                        unsafe {
+                            assert_eq!(*lp, lt);
+                            assert_eq!(*lp.add(ll.size() - 1), lt);
+                            RelaxAlloc.dealloc(lp, ll);
+                        }
+                    }
+                    if round % 2 == 1 {
+                        let _ = quarantine_thread_survivors();
+                    }
+                }
+                drop(peer_tx);
+                // Drain remaining messages sent to us after our peer finishes.
+                for (rp, rl, rt) in rx {
+                    unsafe {
+                        let ptr = rp as *mut u8;
+                        assert_eq!(*ptr, rt);
+                        assert_eq!(*ptr.add(rl.size() - 1), rt);
+                        RelaxAlloc.dealloc(ptr, rl);
+                    }
+                }
+                escaped
+            }));
+        }
+        drop(txs);
+
+        let mut all_escaped = Vec::new();
+        for h in handles {
+            all_escaped.extend(h.join().unwrap());
+        }
+        stop_trim.store(true, Ordering::Relaxed);
+        trimmer.join().unwrap();
+
+        for (p, l, tag) in all_escaped {
+            unsafe {
+                let ptr = p as *mut u8;
+                assert_eq!(*ptr, tag);
+                assert_eq!(*ptr.add(l.size() - 1), tag);
+                RelaxAlloc.dealloc(ptr, l);
+            }
+        }
+        trim();
+        assert_eq!(stats(), before);
+    }
+
+    #[test]
+    fn burst_resize_in_place_same_thread_and_cross_thread() {
+        if COMPILER {
+            return;
+        }
+        let _serial = crate::zone_alloc::test_serial();
+        trim();
+        let before = stats();
+        let _phase = crate::zone_alloc::compiler();
+        let _scratch = enter_scratch();
+        unsafe {
+            // Sub-chunk (64 B class: 33..=64) and whole-chunk (16 KB class: 8193..=16384).
+            for (init_sz, grow_sz, shrink_sz, next_class_sz) in [
+                (40usize, 64usize, 33usize, 100usize),
+                (10_000usize, 16_384usize, 9_000usize, 20_000usize),
+            ] {
+                let l0 = Layout::from_size_align(init_sz, 16).unwrap();
+                let p = RelaxAlloc.alloc(l0);
+                assert!(!p.is_null() && owns(p));
+                std::ptr::write_bytes(p, 0x42, init_sz);
+                assert_eq!(stats().1, before.1 + init_sz);
+
+                // Same-thread fast path grow within class.
+                assert!(resize_in_place(p, l0, grow_sz));
+                assert_eq!(stats().1, before.1 + grow_sz);
+                assert!(std::slice::from_raw_parts(p, init_sz).iter().all(|&b| b == 0x42));
+
+                // Same-thread fast path shrink within class.
+                let l1 = Layout::from_size_align(grow_sz, 16).unwrap();
+                assert!(resize_in_place(p, l1, shrink_sz));
+                assert_eq!(stats().1, before.1 + shrink_sz);
+
+                // Different size class returns false.
+                let l2 = Layout::from_size_align(shrink_sz, 16).unwrap();
+                assert!(!resize_in_place(p, l2, next_class_sz));
+                assert_eq!(stats().1, before.1 + shrink_sz);
+
+                // Cross-thread resize_in_place on an attached unit must return false (no race with owner).
+                let addr = p as usize;
+                let cross_attached = std::thread::spawn(move || resize_in_place(addr as *mut u8, l2, grow_sz))
+                    .join()
+                    .unwrap();
+                assert!(!cross_attached, "cross-thread resize_in_place must refuse attached owner unit");
+                assert_eq!(stats().1, before.1 + shrink_sz);
+
+                // After detaching, cross-thread resize_in_place within the same class succeeds and updates accounting.
+                detach_thread();
+                let cross_detached = std::thread::spawn(move || resize_in_place(addr as *mut u8, l2, grow_sz))
+                    .join()
+                    .unwrap();
+                assert!(cross_detached, "cross-thread resize_in_place should succeed on detached unit");
+                assert_eq!(stats().1, before.1 + grow_sz);
+
+                // Cross-thread realloc on an attached unit via RelaxAlloc moves cleanly.
+                RelaxAlloc.dealloc(p, l1);
+                assert_eq!(stats().1, before.1);
+            }
+
+            // Large block (> 256 KB): same PAGE-rounded size stays in place, larger moves.
+            let large_l = Layout::from_size_align(300_000, 16).unwrap();
+            let lp = RelaxAlloc.alloc(large_l);
+            assert!(!lp.is_null() && owns(lp));
+            std::ptr::write_bytes(lp, 0x77, 300_000);
+            assert_eq!(stats().1, before.1 + 300_000);
+            assert!(resize_in_place(lp, large_l, 310_000));
+            assert_eq!(stats().1, before.1 + 310_000);
+            let large_l2 = Layout::from_size_align(310_000, 16).unwrap();
+            assert!(!resize_in_place(lp, large_l2, 500_000));
+            RelaxAlloc.dealloc(lp, large_l2);
+            assert_eq!(stats().1, before.1);
+        }
+        drop(_scratch);
+        drop(_phase);
+        trim();
+        assert_eq!(stats(), before);
+    }
+
+    #[test]
+    fn burst_remote_frees_drain_on_scope_end_trim_and_exit() {
+        if COMPILER {
+            return;
+        }
+        let _serial = crate::zone_alloc::test_serial();
+        trim();
+        let before = stats();
+        let _phase = crate::zone_alloc::compiler();
+
+        // 1. All blocks freed remotely before ScratchGuard drops: drain_thread_remotes releases them.
+        unsafe {
+            let mut ptrs = Vec::new();
+            {
+                let _scratch = enter_scratch();
+                for &sz in &[64usize, 16384] {
+                    let l = Layout::from_size_align(sz, 16).unwrap();
+                    for _ in 0..8 {
+                        let p = RelaxAlloc.alloc(l);
+                        assert!(!p.is_null() && owns(p));
+                        ptrs.push((p as usize, l));
+                    }
+                }
+                let to_free = std::mem::take(&mut ptrs);
+                std::thread::spawn(move || {
+                    for (p, l) in to_free {
+                        RelaxAlloc.dealloc(p as *mut u8, l);
+                    }
+                })
+                .join()
+                .unwrap();
+                // ScratchGuard drops here and drains remote lists.
+            }
+            trim();
+            assert_eq!(stats(), before);
+        }
+
+        // 2. All blocks freed remotely while scope stays open: owner's trim() drains and reclaims.
+        unsafe {
+            let _scratch = enter_scratch();
+            let mut to_free = Vec::new();
+            for &sz in &[64usize, 16384] {
+                let l = Layout::from_size_align(sz, 16).unwrap();
+                for _ in 0..8 {
+                    let p = RelaxAlloc.alloc(l);
+                    assert!(!p.is_null() && owns(p));
+                    to_free.push((p as usize, l));
+                }
+            }
+            std::thread::spawn(move || {
+                for (p, l) in to_free {
+                    RelaxAlloc.dealloc(p as *mut u8, l);
+                }
+            })
+            .join()
+            .unwrap();
+            trim();
+            assert_eq!(stats(), before);
+        }
+
+        // 3. Remote frees + one survivor + quarantine_thread_survivors: drains remotes and counts only survivor.
+        unsafe {
+            let _scratch = enter_scratch();
+            let l = Layout::from_size_align(64, 16).unwrap();
+            let survivor = RelaxAlloc.alloc(l);
+            assert!(!survivor.is_null() && owns(survivor));
+            std::ptr::write_bytes(survivor, 0x99, 64);
+            let mut to_free = Vec::new();
+            for _ in 0..512 {
+                let p = RelaxAlloc.alloc(l);
+                assert!(!p.is_null() && owns(p));
+                to_free.push((p as usize, l));
+            }
+            std::thread::spawn(move || {
+                for (p, l) in to_free {
+                    RelaxAlloc.dealloc(p as *mut u8, l);
+                }
+            })
+            .join()
+            .unwrap();
+            let (chunks, live_blocks, _released, _by_class) = quarantine_thread_survivors();
+            assert_eq!((chunks, live_blocks), (1, 1), "quarantine must drain remote frees before counting survivors");
+            assert!(std::slice::from_raw_parts(survivor, 64).iter().all(|&b| b == 0x99));
+            RelaxAlloc.dealloc(survivor, l);
+            drop(_scratch);
+            trim();
+            assert_eq!(stats(), before);
+        }
+
+        // 4. Departed thread's ExitGuard hands back attached chunks so freeing escaped blocks reclaims everything.
+        let exits_before = EXIT_COUNTS[1].load(Ordering::Relaxed);
+        let escaped = std::thread::spawn(|| {
+            let _phase = crate::zone_alloc::compiler();
+            let _scratch = enter_scratch();
+            let mut out = Vec::new();
+            unsafe {
+                for &sz in &[64usize, 16384] {
+                    let l = Layout::from_size_align(sz, 16).unwrap();
+                    let p = RelaxAlloc.alloc(l);
+                    assert!(!p.is_null() && owns(p));
+                    std::ptr::write_bytes(p, 0x55, sz);
+                    out.push((p as usize, l));
+                }
+            }
+            out
+        })
+        .join()
+        .unwrap();
+        assert!(EXIT_COUNTS[1].load(Ordering::Relaxed) > exits_before, "burst thread must run ExitGuard on exit");
+        for (p, l) in escaped {
+            unsafe {
+                assert!(std::slice::from_raw_parts(p as *const u8, l.size()).iter().all(|&b| b == 0x55));
+                RelaxAlloc.dealloc(p as *mut u8, l);
+            }
+        }
+        trim();
+        assert_eq!(stats(), before);
+    }
 }
