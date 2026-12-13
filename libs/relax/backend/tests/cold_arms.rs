@@ -8,15 +8,13 @@ use relax_backend::{exec::Code, regalloc, rir::*};
 fn compile(o: &mut relax_session::Options, f: &Func) -> Vec<u8> {
     o.cpu = relax_backend::x64::detect_cpu(o);
     let env = relax_backend::x64::Env::standalone(true);
-    let c = relax_backend::x64::compile(o, f, &env).unwrap();
-    c.code[..c.text_len as usize].to_vec()
+    relax_backend::x64::compile(o, f, &env).unwrap().code
 }
 
 #[cfg(target_arch = "aarch64")]
 fn compile(o: &mut relax_session::Options, f: &Func) -> Vec<u8> {
     let env = relax_backend::arm64::Env::standalone(true);
-    let c = relax_backend::arm64::compile(o, f, &env).unwrap();
-    c.code[..c.text_len as usize].to_vec()
+    relax_backend::arm64::compile(o, f, &env).unwrap().code
 }
 
 fn block(f: &mut Func, count: f32, insts: Vec<Inst>, term: Term) {

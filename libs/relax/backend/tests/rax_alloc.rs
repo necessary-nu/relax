@@ -16,8 +16,7 @@ fn options(off: &[&str]) -> relax_session::Options {
 
 fn compile(o: &relax_session::Options, f: &Func, thorough: bool) -> Vec<u8> {
     let env = relax_backend::x64::Env::standalone(thorough);
-    let c = relax_backend::x64::compile_freq(o, f, &env, None).unwrap();
-    c.code[..c.text_len as usize].to_vec()
+    relax_backend::x64::compile_freq(o, f, &env, None).unwrap().code
 }
 
 const W: IntTy = IntTy { bits: 64, signed: false };

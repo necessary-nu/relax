@@ -132,7 +132,15 @@ pub fn reg_config() -> RegConfig {
         remat_cost: arm64_remat_cost,
         float_windows: true,
         defers: arm64_defers,
+        two_addr: arm64_two_addr,
     }
+}
+
+/// RegConfig::two_addr: ARM64 scalar ALU, FP, select and scalar FMA instructions all take a
+/// separate destination register; only in-place NEON accumulation (`VFma`) needs destination-source
+/// coalescing to avoid a register copy.
+fn arm64_two_addr(i: &Inst) -> bool {
+    matches!(i, Inst::VFma(..))
 }
 
 /// Allocatable registers for a body, including ABI restrictions on aggregate result moves.
@@ -1110,8 +1118,8 @@ struct Gen<'a> {
     switch_in_range: Vec<bool>,
     /// regalloc::copy_reuse: (use position, spilled vreg) -> the register of a copy holding it
     copy_reg: FxHashMap<(u32, u32), u8>,
-    /// table words to fill once blocks are placed: (word index, table start, target block)
-    jt_fix: Vec<(usize, usize, u32)>,
+    /// post-text jump tables to emit once blocks are placed: (switch site word index, index reg, table)
+    jtpool: Vec<(usize, u8, std::sync::Arc<SwitchTable>)>,
     a: Asm,
     f: &'a Func,
     al: Alloc,
@@ -2074,10 +2082,6 @@ impl<'a> Gen<'a> {
         if self.fixups.capacity() == 0 {
             self.fixups = kept;
         }
-        for (at, start, t) in std::mem::take(&mut self.jt_fix) {
-            let rel = (self.block_pos[t as usize] as i64 - start as i64) * 4;
-            self.a.w[at] = rel as i32 as u32;
-        }
         self.tls_cold_stubs();
         // asm! branches to symbols: one veneer per distinct symbol (ldr x16, =sym; br x16)
         let mut veneers: Vec<(Sym, usize)> = Vec::new();
@@ -2099,6 +2103,92 @@ impl<'a> Gen<'a> {
             self.a.w[at] = (self.a.w[at] & 0xFC00_0000) | (rel as u32 & 0x03FF_FFFF);
         }
         self.text_words = self.a.pos();
+        // jump table pool (post-text, 4-byte aligned; compact 1B/2B word-distance entries when offsets fit)
+        if !self.jtpool.is_empty() {
+            for (at, idx, tab) in std::mem::take(&mut self.jtpool) {
+                let table_start = self.a.pos();
+                let idx = idx as u32;
+                if self.long {
+                    let delta = ((table_start - at) * 4) as u32;
+                    if delta >= 1 << 24 {
+                        BRANCH_RANGE.with(|c| c.set(true));
+                    }
+                    self.a.w[at + 1] |= ((delta >> 12) & 0xFFF) << 10;
+                    self.a.w[at + 2] |= (delta & 0xFFF) << 10;
+                    for &t in &tab.targets {
+                        let target = self.block_pos[self.thru(t) as usize];
+                        let rel = (target as i64 - table_start as i64) * 4;
+                        self.a.e(rel as i32 as u32);
+                    }
+                } else {
+                    let rel_words = table_start as i64 - at as i64;
+                    if !(-(1i64 << 18)..(1i64 << 18)).contains(&rel_words) {
+                        BRANCH_RANGE.with(|c| c.set(true));
+                    }
+                    let immhi = (rel_words as u32) & 0x7_FFFF;
+                    self.a.w[at] = 0x1000_0000 | (immhi << 5) | IP1 as u32; // adr x17, table
+                    // Every reachable target block precedes text_words <= table_start, so the
+                    // word distance `table_start - target` is non-negative for both forward and
+                    // backward switch targets.
+                    let mut max_dist = 0usize;
+                    for &t in &tab.targets {
+                        let target = self.block_pos[self.thru(t) as usize];
+                        debug_assert!(target <= table_start, "jump table target {target} after table {table_start}");
+                        max_dist = max_dist.max(table_start - target);
+                    }
+                    if max_dist <= u8::MAX as usize {
+                        // 1-byte entries: word distance up to 255 (1020 bytes)
+                        self.a.w[at + 1] = 0x3860_6800 | (idx << 16) | ((IP1 as u32) << 5) | IP0 as u32; // ldrb w16, [x17, idx]
+                        self.a.w[at + 2] = 0xCB00_0800 | ((IP0 as u32) << 16) | ((IP1 as u32) << 5) | IP1 as u32; // sub x17, x17, x16, lsl #2
+                        let mut word = 0u32;
+                        let mut shift = 0u32;
+                        for &t in &tab.targets {
+                            let target = self.block_pos[self.thru(t) as usize];
+                            let dist = (table_start - target) as u8;
+                            word |= (dist as u32) << shift;
+                            shift += 8;
+                            if shift == 32 {
+                                self.a.e(word);
+                                word = 0;
+                                shift = 0;
+                            }
+                        }
+                        if shift != 0 {
+                            self.a.e(word);
+                        }
+                    } else if max_dist <= u16::MAX as usize {
+                        // 2-byte entries: word distance up to 65535 (262,140 bytes)
+                        self.a.w[at + 1] = 0x7860_7800 | (idx << 16) | ((IP1 as u32) << 5) | IP0 as u32; // ldrh w16, [x17, idx, lsl #1]
+                        self.a.w[at + 2] = 0xCB00_0800 | ((IP0 as u32) << 16) | ((IP1 as u32) << 5) | IP1 as u32; // sub x17, x17, x16, lsl #2
+                        let mut word = 0u32;
+                        let mut shift = 0u32;
+                        for &t in &tab.targets {
+                            let target = self.block_pos[self.thru(t) as usize];
+                            let dist = (table_start - target) as u16;
+                            word |= (dist as u32) << shift;
+                            shift += 16;
+                            if shift == 32 {
+                                self.a.e(word);
+                                word = 0;
+                                shift = 0;
+                            }
+                        }
+                        if shift != 0 {
+                            self.a.e(word);
+                        }
+                    } else {
+                        // 4-byte entries: signed byte offset (up to +-2 GB)
+                        self.a.w[at + 1] = 0xB8A0_7800 | (idx << 16) | ((IP1 as u32) << 5) | IP0 as u32; // ldrsw x16, [x17, idx, lsl #2]
+                        self.a.w[at + 2] = 0x8B00_0000 | ((IP0 as u32) << 16) | ((IP1 as u32) << 5) | IP1 as u32; // add x17, x17, x16
+                        for &t in &tab.targets {
+                            let target = self.block_pos[self.thru(t) as usize];
+                            let rel = (target as i64 - table_start as i64) * 4;
+                            self.a.e(rel as i32 as u32);
+                        }
+                    }
+                }
+            }
+        }
         // float literal pool (8-byte aligned entries, deduplicated)
         if !self.fpool.is_empty() {
             if self.a.pos() % 2 != 0 {
@@ -4914,16 +5004,24 @@ impl<'a> Gen<'a> {
                     self.cmp_imm(idx, tab.targets.len() as i64 - 1);
                     self.cond_branch(CondBr::B(HI), tab.default);
                 }
-                self.a.e(0x1000_0000 | (4 << 5) | IP1 as u32); // adr x17, .+16
-                self.a.e(0xB8A0_7800 | (idx as u32) << 16 | (IP1 as u32) << 5 | IP0 as u32); // ldrsw x16, [x17, idx, lsl #2]
-                self.a.rrr(0x8B00_0000, IP1, IP1, IP0); // add x17, x17, x16
-                self.a.e(0xD61F_0000 | (IP1 as u32) << 5); // br x17
-                let start = self.a.pos();
-                for &t in &tab.targets {
-                    let at = self.a.pos();
+                let at = self.a.pos();
+                if self.long {
+                    // past +-1 MB: adr x17, .; add x17, x17, #hi, lsl #12; add x17, x17, #lo;
+                    // ldrsw x16, [x17, idx, lsl #2]; add x17, x17, x16; br x17
+                    self.a.e(0x1000_0000 | IP1 as u32);
+                    self.a.e(0x9140_0000 | (IP1 as u32) << 5 | IP1 as u32);
+                    self.a.e(0x9100_0000 | (IP1 as u32) << 5 | IP1 as u32);
+                    self.a.e(0xB8A0_7800 | (idx as u32) << 16 | (IP1 as u32) << 5 | IP0 as u32);
+                    self.a.rrr(0x8B00_0000, IP1, IP1, IP0);
+                    self.a.e(0xD61F_0000 | (IP1 as u32) << 5);
+                } else {
+                    // Patched once the post-text jump table pool is placed (1B/2B/4B entries).
+                    self.a.e(0x1000_0000 | IP1 as u32);
                     self.a.e(0);
-                    self.jt_fix.push((at, start, self.thru(t)));
+                    self.a.e(0);
+                    self.a.e(0xD61F_0000 | (IP1 as u32) << 5);
                 }
+                self.jtpool.push((at, idx, std::sync::Arc::clone(tab)));
             }
             Term::Ret(vals) => {
                 self.c_ret_parts();
@@ -6939,7 +7037,7 @@ pub fn compile_freq(options: &relax_session::Options, f: &Func, env: &Env, freq:
         ovf_flags: None,
         zero_ins: None,
         fnmul_ins: None,
-        jt_fix: Vec::new(),
+        jtpool: Vec::new(),
         last_spill: None,
         win,
         switch_in_range: Vec::new(),
@@ -8833,5 +8931,224 @@ mod tests {
         // Second reloc (folded +8 offset!): movz x17; movk x17; str xs, [base, x17]
         assert_eq!(movz_relocs[1].target, Reloc::Sym(Sym::new(1).plus(8)));
         assert_eq!(ws[movz_relocs[1].at as usize / 4 + 2] & !0x3ff, 0xF820_6800 | (IP1 as u32) << 16);
+    }
+
+    #[test]
+    fn arm64_jump_tables_live_in_post_text_pool_and_use_compact_entries() {
+        let emit = |f: &Func| {
+            let mut o = relax_session::Options::default();
+            o.opt.push("+checkra".into());
+            compile(&o, f, &Env::standalone(true)).unwrap()
+        };
+        let words = |c: &Compiled| -> Vec<u32> {
+            c.code[..c.text_len as usize].chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect()
+        };
+        let u64t = IntTy { bits: 64, signed: false };
+
+        // 1) Small forward switch: table lives at >= text_len and uses 1-byte ldrb + sub lsl #2.
+        let mut small = Func::new("jt_small_fwd".into(), 0);
+        let x = small.vreg(Cls::I);
+        small.params = vec![x];
+        small.rets = vec![Cls::I];
+        let entry = small.block();
+        let mut targets = Vec::new();
+        for k in 0..8i64 {
+            let b = small.block();
+            let r = small.vreg(Cls::I);
+            small.blocks[b as usize].insts.push(Inst::Iconst(r, 100 + k * 7));
+            small.blocks[b as usize].pos.push(0);
+            small.blocks[b as usize].term = Term::Ret(vec![r]);
+            targets.push(b);
+        }
+        let def = small.block();
+        let rd = small.vreg(Cls::I);
+        small.blocks[def as usize].insts.push(Inst::Iconst(rd, 999));
+        small.blocks[def as usize].pos.push(0);
+        small.blocks[def as usize].term = Term::Ret(vec![rd]);
+        small.blocks[entry as usize].term = Term::Switch(x, std::sync::Arc::new(SwitchTable::new(10, targets, def)));
+        small.verify().unwrap();
+        let body = emit(&small);
+        let ws = words(&body);
+        // Post-text pool must contain the 8-byte (2-word) table before the unwind trailer.
+        let split = crate::rir::split_unwind_info(&body.code);
+        assert!(split.code_len >= body.text_len as usize + 8, "table missing from post-text pool: text={} pool_end={}", body.text_len, split.code_len);
+        // adr x17, table points to >= text_len
+        let adr_idx = ws.iter().position(|w| *w & 0x9F00_001F == 0x1000_0011).expect("missing adr x17");
+        let immhi = ((ws[adr_idx] >> 5) & 0x7_FFFF) as i32;
+        let immhi = (immhi << 13) >> 13;
+        let table_byte = (adr_idx as i64 + immhi as i64) * 4;
+        assert!(table_byte >= body.text_len as i64, "adr target {table_byte} inside .text (< {})", body.text_len);
+        // Uses 1-byte ldrb w16, [x17, idx] and sub x17, x17, x16, lsl #2
+        assert_eq!(ws[adr_idx + 1] & !0x001F_0000, 0x3860_6800 | ((IP1 as u32) << 5) | IP0 as u32, "expected ldrb, got {:08x}", ws[adr_idx + 1]);
+        assert_eq!(ws[adr_idx + 2], 0xCB00_0800 | ((IP0 as u32) << 16) | ((IP1 as u32) << 5) | IP1 as u32, "expected sub x17, x17, x16, lsl #2");
+        assert_eq!(ws[adr_idx + 3], 0xD61F_0000 | ((IP1 as u32) << 5), "expected br x17");
+        // Disassembling .text must decode cleanly with no inline table garbage.
+        let dis = crate::asm::dis_arm64::decode(&body.code[..body.text_len as usize], 0);
+        assert_eq!(dis.len(), ws.len());
+        assert!(dis.iter().all(|i| i.mnem != ".word"), "unexpected undecodable word in .text: {:?}", dis);
+        #[cfg(target_arch = "aarch64")]
+        {
+            let code = crate::exec::Code::new(&body.code).unwrap();
+            let run: extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(code.ptr()) };
+            for k in 0..8u64 {
+                assert_eq!(run(10 + k), 100 + k * 7, "small switch k={k}");
+            }
+            assert_eq!(run(9), 999);
+            assert_eq!(run(18), 999);
+        }
+
+        // 2) Loop switch with backward targets (header precedes switch block): executes natively.
+        let mut loopf = Func::new("jt_loop_back".into(), 0);
+        let [n, acc, state, tmp] = std::array::from_fn(|_| loopf.vreg(Cls::I));
+        loopf.params = vec![n];
+        loopf.rets = vec![Cls::I];
+        let b_entry = loopf.block();
+        let b_back = loopf.block(); // backward target before the switch!
+        let b_disp = loopf.block();
+        let b_c1 = loopf.block();
+        let b_c2 = loopf.block();
+        let b_c3 = loopf.block();
+        let b_exit = loopf.block();
+        loopf.blocks[b_entry as usize].insts = vec![Inst::Iconst(acc, 0), Inst::Iconst(state, 1)];
+        loopf.blocks[b_entry as usize].pos = vec![0, 0];
+        loopf.blocks[b_entry as usize].term = Term::Jump(b_disp);
+        // b_back: acc += 11; state = 1; jump b_disp
+        loopf.blocks[b_back as usize].insts = vec![Inst::IBinI(IOp::Add, u64t, acc, acc, 11), Inst::Iconst(state, 1)];
+        loopf.blocks[b_back as usize].pos = vec![0, 0];
+        loopf.blocks[b_back as usize].term = Term::Jump(b_disp);
+        // b_disp: if n == 0 { exit } else { n -= 1; switch state { 0 => b_back, 1 => b_c1, 2 => b_c2, 3 => b_c3 } }
+        let b_sw = loopf.block();
+        let done = loopf.vreg(Cls::I);
+        loopf.blocks[b_disp as usize].insts = vec![Inst::ICmpI(Cond::Eq, false, done, n, 0)];
+        loopf.blocks[b_disp as usize].pos = vec![0];
+        loopf.blocks[b_disp as usize].term = Term::Branch(done, b_exit, b_sw);
+        loopf.blocks[b_sw as usize].insts = vec![Inst::IBinI(IOp::Sub, u64t, n, n, 1)];
+        loopf.blocks[b_sw as usize].pos = vec![0];
+        loopf.blocks[b_sw as usize].term = Term::Switch(state, std::sync::Arc::new(SwitchTable::new(0, vec![b_back, b_c1, b_c2, b_c3], b_exit)));
+        // b_c1: acc += 3; state = 2
+        loopf.blocks[b_c1 as usize].insts = vec![Inst::IBinI(IOp::Add, u64t, acc, acc, 3), Inst::Iconst(state, 2)];
+        loopf.blocks[b_c1 as usize].pos = vec![0, 0];
+        loopf.blocks[b_c1 as usize].term = Term::Jump(b_disp);
+        // b_c2: acc += 5; state = 3
+        loopf.blocks[b_c2 as usize].insts = vec![Inst::IBinI(IOp::Add, u64t, acc, acc, 5), Inst::Iconst(state, 3)];
+        loopf.blocks[b_c2 as usize].pos = vec![0, 0];
+        loopf.blocks[b_c2 as usize].term = Term::Jump(b_disp);
+        // b_c3: acc += 7; state = 0 (jumps backward to b_back on next step)
+        loopf.blocks[b_c3 as usize].insts = vec![Inst::IBinI(IOp::Add, u64t, tmp, acc, 7), Inst::Mov(acc, tmp), Inst::Iconst(state, 0)];
+        loopf.blocks[b_c3 as usize].pos = vec![0, 0, 0];
+        loopf.blocks[b_c3 as usize].term = Term::Jump(b_disp);
+        loopf.blocks[b_exit as usize].term = Term::Ret(vec![acc]);
+        loopf.verify().unwrap();
+        let body = emit(&loopf);
+        #[cfg(target_arch = "aarch64")]
+        {
+            let code = crate::exec::Code::new(&body.code).unwrap();
+            let run: extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(code.ptr()) };
+            // Cycle: 1(+3)->2(+5)->3(+7)->0(+11)->1... (sum of 4 steps = 26)
+            assert_eq!(run(0), 0);
+            assert_eq!(run(1), 3);
+            assert_eq!(run(4), 26);
+            assert_eq!(run(10), 2 * 26 + 3 + 5);
+        }
+
+        // 3) Medium switch (> 1020 bytes of .text): uses 2-byte ldrh + sub lsl #2.
+        let mut med = Func::new("jt_medium_2b".into(), 0);
+        let [mx, my] = [med.vreg(Cls::I), med.vreg(Cls::I)];
+        med.params = vec![mx, my];
+        med.rets = vec![Cls::I];
+        let m_entry = med.block();
+        let mut m_targets = Vec::new();
+        for k in 0..8i64 {
+            let b = med.block();
+            let mut cur = my;
+            // ~45 instructions per arm * 8 arms = ~1500 bytes (> 1020 byte 1B range, < 256 KiB 2B range)
+            for step in 0..45i64 {
+                let next = med.vreg(Cls::I);
+                med.blocks[b as usize].insts.push(Inst::IBinI(IOp::Add, u64t, next, cur, k + step + 1));
+                med.blocks[b as usize].pos.push(0);
+                cur = next;
+            }
+            med.blocks[b as usize].term = Term::Ret(vec![cur]);
+            m_targets.push(b);
+        }
+        let m_def = med.block();
+        med.blocks[m_def as usize].term = Term::Ret(vec![my]);
+        med.blocks[m_entry as usize].term = Term::Switch(mx, std::sync::Arc::new(SwitchTable::new(0, m_targets, m_def)));
+        med.verify().unwrap();
+        let body = emit(&med);
+        let ws = words(&body);
+        assert!(body.text_len > 1020, "expected >1020B text to exercise 2-byte entries, got {}", body.text_len);
+        let adr_idx = ws.iter().position(|w| *w & 0x9F00_001F == 0x1000_0011).expect("missing adr x17");
+        assert_eq!(ws[adr_idx + 1] & !0x001F_0000, 0x7860_7800 | ((IP1 as u32) << 5) | IP0 as u32, "expected ldrh, got {:08x}", ws[adr_idx + 1]);
+        assert_eq!(ws[adr_idx + 2], 0xCB00_0800 | ((IP0 as u32) << 16) | ((IP1 as u32) << 5) | IP1 as u32, "expected sub x17, x17, x16, lsl #2");
+        #[cfg(target_arch = "aarch64")]
+        {
+            let code = crate::exec::Code::new(&body.code).unwrap();
+            let run: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(code.ptr()) };
+            for k in 0..8u64 {
+                let want = 1000 + (0..45u64).map(|s| k + s + 1).sum::<u64>();
+                assert_eq!(run(k, 1000), want, "medium switch k={k}");
+            }
+            assert_eq!(run(99, 1000), 1000);
+        }
+
+        // 4) Large switch (> 256 KiB): falls back to 4-byte ldrsw + add (and > 1 MiB uses self.long adr+add+add).
+        let mut big = Func::new("jt_large_4b".into(), 0);
+        let [bx, by] = [big.vreg(Cls::I), big.vreg(Cls::I)];
+        big.params = vec![bx, by];
+        big.rets = vec![Cls::I];
+        let b_entry = big.block();
+        let mut b_targets = Vec::new();
+        for k in 0..4i64 {
+            let b = big.block();
+            let r = big.vreg(Cls::I);
+            big.blocks[b as usize].insts.push(Inst::IBinI(IOp::Add, u64t, r, by, k + 10));
+            big.blocks[b as usize].pos.push(0);
+            big.blocks[b as usize].term = Term::Ret(vec![r]);
+            b_targets.push(b);
+        }
+        // Pad a reachable default block past 264 KiB using inline nop bytes (68000 * 4 = 272 KB > 262,140 B).
+        let b_def = big.block();
+        let pad_code: Vec<u8> = std::iter::repeat([0x1f, 0x20, 0x03, 0xd5]).take(68_000).flatten().collect();
+        big.blocks[b_def as usize].insts.push(Inst::Call(Callee::Asm(Box::new(AsmBlock { code: pad_code, ..AsmBlock::opaque(vec![]) })), vec![], vec![]));
+        big.blocks[b_def as usize].pos.push(0);
+        big.blocks[b_def as usize].term = Term::Ret(vec![by]);
+        big.blocks[b_entry as usize].term = Term::Switch(bx, std::sync::Arc::new(SwitchTable::new(0, b_targets, b_def)));
+        big.verify().unwrap();
+        let body = emit(&big);
+        let ws = words(&body);
+        assert!(body.text_len > 262_140 && body.text_len < 1_048_576, "expected 256KB..1MB text, got {}", body.text_len);
+        let adr_idx = ws.iter().position(|w| *w & 0x9F00_001F == 0x1000_0011).expect("missing adr x17");
+        assert_eq!(ws[adr_idx + 1] & !0x001F_0000, 0xB8A0_7800 | ((IP1 as u32) << 5) | IP0 as u32, "expected ldrsw, got {:08x}", ws[adr_idx + 1]);
+        assert_eq!(ws[adr_idx + 2], 0x8B00_0000 | ((IP0 as u32) << 16) | ((IP1 as u32) << 5) | IP1 as u32, "expected add x17, x17, x16");
+        #[cfg(target_arch = "aarch64")]
+        {
+            let code = crate::exec::Code::new(&body.code).unwrap();
+            let run: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(code.ptr()) };
+            for k in 0..4u64 {
+                assert_eq!(run(k, 50), 50 + k + 10, "large 4B switch k={k}");
+            }
+            assert_eq!(run(99, 50), 50);
+        }
+
+        // 5) Huge switch (> 1 MiB): exceeds adr ±1 MiB and triggers self.long fallback.
+        let pad_huge: Vec<u8> = std::iter::repeat([0x1f, 0x20, 0x03, 0xd5]).take(270_000).flatten().collect();
+        big.blocks[b_def as usize].insts[0] = Inst::Call(Callee::Asm(Box::new(AsmBlock { code: pad_huge, ..AsmBlock::opaque(vec![]) })), vec![], vec![]);
+        let body = emit(&big);
+        let ws = words(&body);
+        assert!(body.text_len > 1_048_576, "expected >1MB text, got {}", body.text_len);
+        // self.long emits `adr x17, .` (0x1000_0011) followed by two `add x17, x17, #imm`
+        let adr_idx = ws.iter().position(|w| *w == (0x1000_0000 | IP1 as u32)).expect("missing self.long adr x17, .");
+        assert_eq!(ws[adr_idx + 1] & 0xFFC0_03FF, 0x9140_0000 | ((IP1 as u32) << 5) | IP1 as u32);
+        assert_eq!(ws[adr_idx + 2] & 0xFFC0_03FF, 0x9100_0000 | ((IP1 as u32) << 5) | IP1 as u32);
+        #[cfg(target_arch = "aarch64")]
+        {
+            let code = crate::exec::Code::new(&body.code).unwrap();
+            let run: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(code.ptr()) };
+            for k in 0..4u64 {
+                assert_eq!(run(k, 70), 70 + k + 10, "huge self.long switch k={k}");
+            }
+            assert_eq!(run(99, 70), 70);
+        }
     }
 }

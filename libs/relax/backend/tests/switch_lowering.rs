@@ -9,15 +9,13 @@ use relax_backend::{exec::Code, rir::*, switch};
 #[cfg(target_arch = "x86_64")]
 fn compile(options: &relax_session::Options, f: &Func, regs: bool) -> Vec<u8> {
     let env = relax_backend::x64::Env::standalone(regs);
-    let c = relax_backend::x64::compile(options, f, &env).unwrap();
-    c.code[..c.text_len as usize].to_vec()
+    relax_backend::x64::compile(options, f, &env).unwrap().code
 }
 
 #[cfg(target_arch = "aarch64")]
 fn compile(options: &relax_session::Options, f: &Func, regs: bool) -> Vec<u8> {
     let env = relax_backend::arm64::Env::standalone(regs);
-    let c = relax_backend::arm64::compile(options, f, &env).unwrap();
-    c.code[..c.text_len as usize].to_vec()
+    relax_backend::arm64::compile(options, f, &env).unwrap().code
 }
 
 struct Rng(u64);

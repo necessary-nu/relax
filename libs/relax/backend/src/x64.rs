@@ -1144,13 +1144,64 @@ pub fn reg_config(options: &relax_session::Options) -> RegConfig {
         (false, true) => x64_defers_bmi1,
         (true, true) => x64_defers_movbe_bmi1,
     };
+    let two_addr = if options.target != "x86_64-unknown-none" && host_avx(options) {
+        x64_two_addr_avx
+    } else {
+        x64_two_addr_sse
+    };
     RegConfig {
         int_caller, int_callee: CALLEE_SAVED.to_vec(), abi_arg_int: &INT_ARGS, abi_ret_int: &[RAX, RDX],
         abi_arg_flt: &[0, 1, 2, 3, 4, 5, 6, 7], abi_ret_flt: &[0, 1],
         flt_caller: flt, flt_callee: Vec::new(), slot_index_free: true, clobbers: Some(x64_clobbers), sym_class: 0,
-        store_imm: |k| k == k as i32 as i64, fconst_remat: false, remat_cost: |_| 1, float_windows: false, defers,
+        store_imm: |k| k == k as i32 as i64, fconst_remat: false, remat_cost: |_| 1, float_windows: false, defers, two_addr,
     }
 }
+
+/// RegConfig::two_addr: x86-64 ops that overwrite an operand in place unless a `mov` is emitted
+/// first. Skips three-address lowerings (`lea` for U64/U32 add/sub, `imul rd, ra, imm`,
+/// `Conv::IntToInt`, `popcnt`/`tzcnt`/`lzcnt`, and AVX three-operand float ops).
+fn x64_two_addr(i: &Inst, avx: bool) -> bool {
+    match i {
+        Inst::VFma(..) | Inst::Sel(..) | Inst::SelCmp(..) | Inst::INeg(..) | Inst::INot(..) => true,
+        Inst::FMulAdd(..) => avx,
+        Inst::Conv(..) => false,
+        Inst::FUnary(op, ..) => !avx && matches!(op, FUn::Neg | FUn::Abs),
+        Inst::IBit(op, ..) => matches!(op, BitOp::Bswap | BitOp::Rev),
+        Inst::FBin(..) => !avx,
+        Inst::IBin(op, it, ..) => match op {
+            IOp::Add => it.bits < 64 && *it != U32,
+            IOp::Sub | IOp::Mul | IOp::And | IOp::Or | IOp::Xor => true,
+            _ => false,
+        },
+        Inst::IBinI(op, it, _, _, k) => match op {
+            IOp::Add | IOp::Sub => {
+                if *it == U32 {
+                    false
+                } else if it.bits == 64 {
+                    let disp = if *op == IOp::Add { *k } else { k.wrapping_neg() };
+                    disp as i32 as i64 != disp
+                } else {
+                    true
+                }
+            }
+            IOp::Mul => *it != U32 && *k as i32 as i64 != *k,
+            IOp::And => {
+                let mask_bits = match *k {
+                    0xff => 8,
+                    0xffff => 16,
+                    0xffff_ffff => 32,
+                    _ => 0,
+                };
+                !(mask_bits != 0 && (*it != U32 || mask_bits < 32))
+            }
+            IOp::Or | IOp::Xor | IOp::Shl | IOp::Shr | IOp::Rotl => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+fn x64_two_addr_sse(i: &Inst) -> bool { x64_two_addr(i, false) }
+fn x64_two_addr_avx(i: &Inst) -> bool { x64_two_addr(i, true) }
 
 /// Allocatable registers for a body. c_ret stages integer aggregate parts in rax/rdx.
 pub fn reg_config_for_func(options: &relax_session::Options, f: &Func) -> RegConfig {
@@ -1646,8 +1697,8 @@ struct Gen<'a> {
     /// (register, code position right after it): the last instruction emitted was an integer ALU op
     /// (add/sub/and/or/xor, not lea) writing that register; its ZF says whether the result is 0
     last_alu: Option<(u8, usize)>,
-    /// table entries to fill once blocks are placed: (byte position, table start, target)
-    jt_fix: Vec<(usize, usize, u32)>,
+    /// post-text jump tables: (lea disp32 byte position, table)
+    jtpool: Vec<(usize, std::sync::Arc<SwitchTable>)>,
     /// Per vreg: 0 unseen, 1 single non-NaN f32, 2 single non-NaN f64, 3 disqualified.
     non_nan_fconst: Vec<u8>,
     memconst: bool,
@@ -2894,10 +2945,6 @@ impl<'a> Gen<'a> {
                 Err(_) => self.short_miss = true,
             }
         }
-        for (at, start, t) in std::mem::take(&mut self.jt_fix) {
-            let rel = self.block_pos[t as usize] as i64 - start as i64;
-            self.a.b[at..at + 4].copy_from_slice(&(rel as i32).to_le_bytes());
-        }
         self.tls_cold_stubs();
         // asm! branches to symbols: one veneer per distinct symbol, jmp qword ptr [rip + pool]
         // (or direct jmp rel32 on x86_64-unknown-none so .text stays pure instructions)
@@ -2927,7 +2974,7 @@ impl<'a> Gen<'a> {
         }
         self.text_len = self.a.pos() as u32;
         if self.none_kernel {
-            debug_assert!(self.fpool.is_empty() && self.apool.is_empty() && self.vpool.is_empty() && self.jt_fix.is_empty(),
+            debug_assert!(self.fpool.is_empty() && self.apool.is_empty() && self.vpool.is_empty() && self.jtpool.is_empty(),
                 "x86_64-unknown-none emitted non-instruction pool/table data in .text");
         }
         // float constant pool
@@ -3008,6 +3055,21 @@ impl<'a> Gen<'a> {
                 self.vpool = kept;
             }
         }
+        // jump tables (post-text pool, 4-byte aligned, signed 32-bit offsets from table start)
+        if !self.jtpool.is_empty() {
+            while self.a.pos() % 4 != 0 {
+                self.a.byte(0xcc);
+            }
+            for (at, tab) in std::mem::take(&mut self.jtpool) {
+                let start = self.a.pos();
+                self.a.patch(at, start);
+                for &t in &tab.targets {
+                    let target = self.block_pos[self.thru(t) as usize];
+                    let rel = target as i64 - start as i64;
+                    self.a.u32(rel as i32 as u32);
+                }
+            }
+        }
     }
 
     fn compact_branches(&mut self, mut sites: Vec<BranchSite>, fit: &[u32]) {
@@ -3040,7 +3102,7 @@ impl<'a> Gen<'a> {
         self.a.b.extend_from_slice(&raw[copied..]);
 
         for (p, _) in &mut self.fixups { *p = offsets.at(*p); }
-        for (p, start, _) in &mut self.jt_fix { *p = offsets.at(*p); *start = offsets.at(*start); }
+        for (p, _) in &mut self.jtpool { *p = offsets.at(*p); }
         for (p, _, _) in &mut self.pads { *p = offsets.at(*p); }
         for (p, _) in &mut self.staged { *p = offsets.at(*p as usize) as u32; }
         for (_, p) in &mut self.var_calls { *p = offsets.at(*p as usize) as u32; }
@@ -4639,7 +4701,7 @@ impl<'a> Gen<'a> {
                     }
                     return;
                 }
-                // lea r11, [rip + table]
+                // lea r11, [rip + table] (patched when the post-text jump table pool is emitted)
                 self.a.byte(0x4c);
                 self.a.byte(0x8d);
                 self.a.byte(0x1d);
@@ -4649,13 +4711,7 @@ impl<'a> Gen<'a> {
                 for b in [0x4f, 0x63, 0x14, 0x93, 0x4d, 0x01, 0xda, 0x41, 0xff, 0xe2] {
                     self.a.byte(b);
                 }
-                let start = self.a.pos();
-                self.a.patch(at, start);
-                for &t in &tab.targets {
-                    let p = self.a.pos();
-                    self.a.u32(0);
-                    self.jt_fix.push((p, start, t));
-                }
+                self.jtpool.push((at, std::sync::Arc::clone(tab)));
             }
             Term::Ret(vals) => {
                 self.c_ret();
@@ -8669,7 +8725,7 @@ fn compile_freq_with(options: &relax_session::Options, f: &Func, env: &Env, freq
         load_cmp: None,
         fload_cmp: None,
         depth: Vec::new(),
-        jt_fix: Vec::new(),
+        jtpool: Vec::new(),
         last_spill: None,
         r11_base: None,
         win,
@@ -10441,11 +10497,6 @@ mod cross_tests {
         assert_eq!(code.windows(3).filter(|w| w[0] == 0x83 && (w[1] & 0xf8) == 0xd0 && w[2] == 0x00).count(), 1, "expected adc reg, 0 in {code:02x?}");
         assert!(!code.windows(2).any(|w| w == [0x0f, 0x92]), "unexpected setb in {code:02x?}");
     }
-}
-
-#[cfg(test)]
-mod cross_tests {
-    use super::*;
 
     #[test]
     fn x64_copy_16b_uses_simd_and_keeps_rax() {
@@ -10673,6 +10724,59 @@ mod cross_tests {
             let code = &body.code[..body.text_len as usize];
             // Should fold spilled operands directly into memory-operand xor (0x33) / add (0x03).
             assert!(code.contains(&0x33) || code.contains(&0x03), "expected reg-mem xor/add (0x33/0x03) in {code:02x?}");
+        }
+    }
+
+    #[test]
+    fn x64_jump_tables_live_in_post_text_pool() {
+        let mut f = Func::new("x64_jt_pool".into(), 0);
+        let key = f.vreg(Cls::I);
+        f.params = vec![key];
+        f.rets = vec![Cls::I];
+        let entry = f.block();
+        let mut targets = Vec::new();
+        for k in 0..8i64 {
+            let b = f.block();
+            let r = f.vreg(Cls::I);
+            f.blocks[b as usize].insts.push(Inst::Iconst(r, 100 + k * 9));
+            f.blocks[b as usize].pos.push(0);
+            f.blocks[b as usize].term = Term::Ret(vec![r]);
+            targets.push(b);
+        }
+        let def = f.block();
+        let rd = f.vreg(Cls::I);
+        f.blocks[def as usize].insts.push(Inst::Iconst(rd, 777));
+        f.blocks[def as usize].pos.push(0);
+        f.blocks[def as usize].term = Term::Ret(vec![rd]);
+        f.blocks[entry as usize].term = Term::Switch(key, std::sync::Arc::new(SwitchTable::new(5, targets, def)));
+        f.verify().unwrap();
+
+        let mut o = relax_session::Options::default();
+        o.opt.push("+checkra".into());
+        let body = compile(&o, &f, &Env::standalone(true)).unwrap();
+        let text = &body.code[..body.text_len as usize];
+        // Find `lea r11, [rip + disp32]` (4c 8d 1d <disp32>) followed by `movsxd r10, [r11 + r10*4]; add r10, r11; jmp r10`.
+        let lea_pos = text.windows(3).position(|w| w == [0x4c, 0x8d, 0x1d]).expect("missing lea r11, [rip + table]");
+        let disp_at = lea_pos + 3;
+        let disp = i32::from_le_bytes(text[disp_at..disp_at + 4].try_into().unwrap());
+        let table_start = (disp_at as i64 + 4 + disp as i64) as usize;
+        assert!(table_start >= body.text_len as usize, "jump table at {table_start} must live at >= text_len ({})", body.text_len);
+        assert_eq!(table_start % 4, 0, "jump table must be 4-byte aligned");
+        let split = crate::rir::split_unwind_info(&body.code);
+        assert!(table_start + 8 * 4 <= split.code_len, "table overflows post-text pool before unwind trailer");
+        // Every table entry must resolve to a valid instruction offset inside .text (< text_len).
+        for k in 0..8usize {
+            let off = table_start + k * 4;
+            let rel = i32::from_le_bytes(body.code[off..off + 4].try_into().unwrap());
+            let target = (table_start as i64 + rel as i64) as usize;
+            assert!(target < body.text_len as usize, "entry {k} target {target} outside .text ({})", body.text_len);
+        }
+        // On x86_64 hosts, also verify .text decodes cleanly with zero inline jump table bytes.
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let ins = crate::asm::dis_x64::decode(text, 0);
+            assert!(!ins.is_empty());
+            assert!(ins.iter().all(|i| i.mnem != ".byte"), "unexpected undecodable byte in .text: {:?}", ins);
         }
     }
 }

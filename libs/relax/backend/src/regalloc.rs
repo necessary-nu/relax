@@ -51,6 +51,10 @@ pub struct RegConfig {
     /// result is never written. `uses[v]`: v's reads. The emitter asks it before every such
     /// deferral, so it holds for each one (dead_spill_stores keeps the stores those reads need)
     pub defers: fn(&Block, usize, &[u32]) -> bool,
+    /// Whether an instruction lowers in two-address form (overwriting a source register in place,
+    /// so coalescing the destination with a dying operand avoids a `mov`). Real `Inst::Mov` copies
+    /// are always coalesced at higher priority regardless of this predicate.
+    pub two_addr: fn(&Inst) -> bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1467,7 +1471,7 @@ fn place_vregs<'a>(options: &relax_session::Options, f: &'a Func, cfg: &RegConfi
     for p in &f.params {
         start[p.0 as usize] = 0;
     }
-    let aff = affinities(f, &reach, &block_start, &ranges, &wts);
+    let aff = affinities(f, &reach, &block_start, &ranges, &wts, cfg.two_addr);
     let (mut remat, base_only) = pre.remat.unwrap_or_else(|| {
         let depth = depth_cache.get_or_insert_with(|| loop_depths(f, &reach));
         remat_values(options, f, &reach, depth, cfg)
@@ -5321,7 +5325,7 @@ fn dies_at(ranges: &Ranges, v: u32, p: u32) -> bool {
 }
 
 #[inline(never)]
-fn affinities(f: &Func, reach: &[bool], block_start: &[u32], ranges: &Ranges, wts: &[f32]) -> Aff {
+fn affinities(f: &Func, reach: &[bool], block_start: &[u32], ranges: &Ranges, wts: &[f32], two_addr: fn(&Inst) -> bool) -> Aff {
     let nv = f.vregs.len();
     let mut edges: Vec<(u32, u32, f32)> = Vec::new();
     for (bi, b) in f.blocks.iter().enumerate() {
@@ -5333,48 +5337,65 @@ fn affinities(f: &Func, reach: &[bool], block_start: &[u32], ranges: &Ranges, wt
             let p = block_start[bi] + 2 * ii as u32 + 1;
             match i {
                 Inst::Mov(d, s2) => {
+                    // Real copies outrank two-address hints at the same execution frequency.
                     if d != s2 && f.vregs[d.0 as usize] == f.vregs[s2.0 as usize] {
-                        edges.push((d.0, s2.0, w));
-                        edges.push((s2.0, d.0, w));
+                        let mw = 2.0 * w;
+                        edges.push((d.0, s2.0, mw));
+                        edges.push((s2.0, d.0, mw));
                     }
                     continue;
                 }
                 // fused multiply-add accumulates in place on both targets (arm64 fmla/fmls
                 // vd += vn*vm, x64 vfmadd231 d += a*b): the result prefers the addend's register
                 Inst::VFma(_, _, _, _, d, _, _, c) => {
-                    if d != c && dies_at(ranges, c.0, p) {
+                    if two_addr(i) && d != c && dies_at(ranges, c.0, p) {
                         edges.push((d.0, c.0, w));
                         edges.push((c.0, d.0, w));
                     }
                     continue;
                 }
-                // scalar FMA: x64 writes the result in place over c (vfmadd231), a (213) or b (213
-                // with a and b swapped), arm64 fmadd has a separate destination: the operand that
-                // dies here, addend first
+                // scalar FMA: x64 writes the result in place over c (vfmadd231), a (213) or b (132),
+                // while arm64 fmadd has a separate destination (skipped via two_addr).
                 Inst::FMulAdd(_, _, _, d, a, b2, c) => {
-                    if let Some(s2) = [*c, *a, *b2].into_iter().find(|s2| *s2 != *d && dies_at(ranges, s2.0, p)) {
-                        edges.push((d.0, s2.0, w));
-                        edges.push((s2.0, d.0, w));
+                    if two_addr(i) {
+                        let mut seen = [u32::MAX; 3];
+                        let mut n = 0;
+                        for s2 in [*c, *a, *b2] {
+                            if s2 != *d && !seen[..n].contains(&s2.0) && dies_at(ranges, s2.0, p) {
+                                edges.push((d.0, s2.0, w));
+                                edges.push((s2.0, d.0, w));
+                                seen[n] = s2.0;
+                                n += 1;
+                            }
+                        }
                     }
                     continue;
                 }
-                // a select writes its result over either input (x64: cmov over the second, or over the
-                // first on the inverse condition; a float select's first move; arm64 csel has its own
-                // destination): the result prefers the input that dies here, and no copy comes first.
-                // The first input first: x64's SSE min / max (`minsd d, b`) writes in place only over it
+                // a select writes its result over either input on x64 (cmov over the second, or over
+                // the first on the inverse condition; arm64 csel has its own destination): emit both
+                // dying inputs so coalescing can merge whichever partner is free.
                 Inst::Sel(d, _, a, b2) | Inst::SelCmp(d, _, a, b2) => {
-                    if let Some(s2) = [*a, *b2].into_iter().find(|s2| *s2 != *d && f.vregs[s2.0 as usize] == f.vregs[d.0 as usize] && dies_at(ranges, s2.0, p)) {
-                        edges.push((d.0, s2.0, w));
-                        edges.push((s2.0, d.0, w));
+                    if two_addr(i) {
+                        if *a != *d && f.vregs[a.0 as usize] == f.vregs[d.0 as usize] && dies_at(ranges, a.0, p) {
+                            edges.push((d.0, a.0, w));
+                            edges.push((a.0, d.0, w));
+                        }
+                        if *b2 != *a && *b2 != *d && f.vregs[b2.0 as usize] == f.vregs[d.0 as usize] && dies_at(ranges, b2.0, p) {
+                            edges.push((d.0, b2.0, w));
+                            edges.push((b2.0, d.0, w));
+                        }
                     }
                     continue;
                 }
                 _ => {}
             }
+            if !two_addr(i) {
+                continue;
+            }
             let (d, a, b2, comm) = match i {
                 Inst::Conv(_, d, s2) | Inst::FUnary(_, _, d, s2) | Inst::INeg(_, d, s2) | Inst::INot(_, d, s2) | Inst::IBit(_, d, s2) | Inst::IBinI(_, _, d, s2, _) => (*d, *s2, None, false),
                 Inst::IBin(op, _, d, x, y) => (*d, *x, Some(*y), matches!(op, IOp::Add | IOp::Mul | IOp::And | IOp::Or | IOp::Xor)),
-                Inst::FBin(op, _, d, x, y) => (*d, *x, Some(*y), matches!(op, FOp::Add | FOp::Mul | FOp::Min | FOp::Max)),
+                Inst::FBin(op, _, d, x, y) => (*d, *x, Some(*y), matches!(op, FOp::Add | FOp::Mul)),
                 _ => continue,
             };
             if f.vregs[d.0 as usize] != f.vregs[a.0 as usize] {
@@ -5383,8 +5404,9 @@ fn affinities(f: &Func, reach: &[bool], block_start: &[u32], ranges: &Ranges, wt
             if d != a && dies_at(ranges, a.0, p) {
                 edges.push((d.0, a.0, w));
                 edges.push((a.0, d.0, w));
-            } else if let Some(b2) = b2 {
-                if comm && d != b2 && dies_at(ranges, b2.0, p) {
+            }
+            if let Some(b2) = b2 {
+                if comm && b2 != a && d != b2 && dies_at(ranges, b2.0, p) {
                     edges.push((d.0, b2.0, w));
                     edges.push((b2.0, d.0, w));
                 }
@@ -5466,7 +5488,7 @@ fn equal_copies(options: &relax_session::Options, f: &Func, reach: &[bool], tab:
                 continue;
             }
             any_cast |= cast != 0;
-            cand.push((d.0, s2.0, wts[bi], cast));
+            cand.push((d.0, s2.0, 2.0 * wts[bi], cast));
         }
     }
     if cand.is_empty() {
@@ -9782,7 +9804,7 @@ mod e1_tests {
         let mut off = vec![0, pieces.len() as u32];
         off.resize(N + 2, pieces.len() as u32);
         let ranges = Ranges { r: pieces, off };
-        let aff = affinities(&f, &vec![true; N + 1], &starts, &ranges, &weights);
+        let aff = affinities(&f, &vec![true; N + 1], &starts, &ranges, &weights, |_| true);
         let mut expected = (1..=N as u32).map(|d| (d, weights[d as usize])).collect::<Vec<_>>();
         expected.sort_by(|a, b| b.1.total_cmp(&a.1));
         assert_eq!(aff.of(source.0), &expected);
@@ -9790,6 +9812,118 @@ mod e1_tests {
         let keys = add_equal_pairs(&mut pairs, &aff, vec![(2.0, 1, 2), (5.0, 0, 2), (7.0, 1, 2), (4.0, 1, 3)]);
         assert_eq!(keys, vec![(0, 2), (1, 2), (1, 3)]);
         assert_eq!(pairs, vec![(2.0, 1, 2), (4.0, 1, 3)]);
+    }
+
+    #[cfg(any(target_arch = "aarch64", feature = "cross-backends"))]
+    #[test]
+    fn arm64_affinities_skip_three_addr_alu_and_keep_mov_and_vfma() {
+        let mut f = Func::new("arm64_aff".into(), 0);
+        let [a, b, cond] = std::array::from_fn(|_| f.vreg(Cls::I));
+        let [fa, fb, fc] = std::array::from_fn(|_| f.vreg(Cls::F64));
+        let [va, vb, vc] = std::array::from_fn(|_| f.vreg(Cls::V128));
+        f.params = vec![a, b, cond, fa, fb, fc, va, vb, vc];
+        let [d_add, d_addi, d_neg, d_not, d_bit, d_conv, d_sel, d_selc, d_mov] = std::array::from_fn(|_| f.vreg(Cls::I));
+        let [d_fbin, d_fun, d_fma] = std::array::from_fn(|_| f.vreg(Cls::F64));
+        let d_vfma = f.vreg(Cls::V128);
+        let u64t = IntTy { bits: 64, signed: false };
+        let bb = f.block() as usize;
+        f.blocks[bb].insts = vec![
+            Inst::IBin(IOp::Add, u64t, d_add, a, b),
+            Inst::IBinI(IOp::Xor, u64t, d_addi, d_add, 7),
+            Inst::INeg(u64t, d_neg, d_addi),
+            Inst::INot(u64t, d_not, d_neg),
+            Inst::IBit(BitOp::Clz, d_bit, d_not),
+            Inst::Conv(Conv::IntToInt(IntTy { bits: 32, signed: true }), d_conv, d_bit),
+            Inst::Sel(d_sel, cond, d_conv, b),
+            Inst::SelCmp(d_selc, Cmp::K(Cond::Eq, false, cond, 0), d_sel, cond),
+            Inst::Mov(d_mov, d_selc),
+            Inst::FBin(FOp::Add, true, d_fbin, fa, fb),
+            Inst::FUnary(FUn::Neg, true, d_fun, d_fbin),
+            Inst::FMulAdd(false, false, true, d_fma, d_fun, fb, fc),
+            Inst::VFma(false, false, false, false, d_vfma, va, vb, vc),
+        ];
+        f.blocks[bb].pos = vec![0; f.blocks[bb].insts.len()];
+        f.blocks[bb].term = Term::Ret(vec![d_mov]);
+        let reach = vec![true];
+        let tab = OpTab::new(&f, &reach);
+        let starts = vec![0u32];
+        let ends = vec![2 * (f.blocks[0].insts.len() as u32 + 1)];
+        let live_in = live_in_from_tab(&f, &reach, &tab);
+        let ranges = build_ranges(&f, &reach, &tab, &starts, &ends, &live_in);
+        let cfg = crate::arm64::reg_config();
+        let aff = affinities(&f, &reach, &starts, &ranges, &[3.0], cfg.two_addr);
+        // None of the 3-address ARM64 ALU/FP/Select/FMulAdd results have operand affinities.
+        for v in [d_add, d_addi, d_neg, d_not, d_bit, d_conv, d_sel, d_selc, d_fbin, d_fun, d_fma] {
+            if v == d_selc {
+                // d_selc is only connected to d_mov (via Inst::Mov), never to d_sel or cond.
+                assert_eq!(aff.of(v.0), &[(d_mov.0, 6.0)]);
+            } else {
+                assert!(aff.of(v.0).is_empty(), "unexpected arm64 affinity for v{}: {:?}", v.0, aff.of(v.0));
+            }
+        }
+        // Real Mov is weighted 2 * w (6.0), genuine 2-address NEON VFma is weighted w (3.0).
+        assert_eq!(aff.of(d_mov.0), &[(d_selc.0, 6.0)]);
+        assert_eq!(aff.of(d_vfma.0), &[(vc.0, 3.0)]);
+    }
+
+    #[cfg(any(not(target_arch = "aarch64"), feature = "cross-backends"))]
+    #[test]
+    fn x64_affinities_skip_three_addr_and_emit_both_commutative_edges() {
+        let mut f = Func::new("x64_aff".into(), 0);
+        let [a, b, c, d, e, g, cond, x, y, p, q] = std::array::from_fn(|_| f.vreg(Cls::I));
+        let [fa, fb, fc, fd] = std::array::from_fn(|_| f.vreg(Cls::F64));
+        f.params = vec![a, b, c, d, e, g, cond, x, y, p, q, fa, fb, fc, fd];
+        let [d_lea, d_leai, d_imul, d_conv, d_clz, d_mul, d_sel, d_selc, d_mov] = std::array::from_fn(|_| f.vreg(Cls::I));
+        let [d_fadd, d_fneg] = std::array::from_fn(|_| f.vreg(Cls::F64));
+        let u64t = IntTy { bits: 64, signed: false };
+        let bb = f.block() as usize;
+        f.blocks[bb].insts = vec![
+            // 3-address x64 ops (must produce NO affinity edges)
+            Inst::IBin(IOp::Add, u64t, d_lea, a, b),
+            Inst::IBinI(IOp::Add, u64t, d_leai, c, 16),
+            Inst::IBinI(IOp::Mul, u64t, d_imul, d, 7),
+            Inst::Conv(Conv::IntToInt(IntTy { bits: 32, signed: true }), d_conv, e),
+            Inst::IBit(BitOp::Clz, d_clz, g),
+            // Commutative 2-address x64 ops where BOTH inputs die here
+            Inst::IBin(IOp::Mul, u64t, d_mul, x, y),
+            Inst::Sel(d_sel, cond, p, q),
+            Inst::SelCmp(d_selc, Cmp::K(Cond::Eq, false, cond, 0), d_mul, d_sel),
+            Inst::Mov(d_mov, d_selc),
+            // SSE (2-addr) vs AVX (3-addr) float ops where both fa and fb die
+            Inst::FBin(FOp::Add, true, d_fadd, fa, fb),
+            Inst::FUnary(FUn::Neg, true, d_fneg, fc),
+        ];
+        f.blocks[bb].pos = vec![0; f.blocks[bb].insts.len()];
+        f.blocks[bb].term = Term::Ret(vec![d_lea, d_leai, d_imul, d_conv, d_clz, d_mov, d_fadd, d_fneg, fd]);
+        let reach = vec![true];
+        let tab = OpTab::new(&f, &reach);
+        let starts = vec![0u32];
+        let ends = vec![2 * (f.blocks[0].insts.len() as u32 + 1)];
+        let live_in = live_in_from_tab(&f, &reach, &tab);
+        let ranges = build_ranges(&f, &reach, &tab, &starts, &ends, &live_in);
+
+        let mut sse_opts = relax_session::Options::default();
+        sse_opts.cpu.avx = false;
+        let sse_aff = affinities(&f, &reach, &starts, &ranges, &[2.0], crate::x64::reg_config(&sse_opts).two_addr);
+        for v in [d_lea, d_leai, d_imul, d_conv, d_clz] {
+            assert!(sse_aff.of(v.0).is_empty(), "unexpected x64 3-addr affinity for v{}: {:?}", v.0, sse_aff.of(v.0));
+        }
+        // Commutative 2-address ops emit BOTH dying inputs (not just the first).
+        assert_eq!(sse_aff.of(d_mul.0), &[(x.0, 2.0), (y.0, 2.0), (d_selc.0, 2.0)]);
+        assert_eq!(sse_aff.of(d_sel.0), &[(p.0, 2.0), (q.0, 2.0), (d_selc.0, 2.0)]);
+        assert_eq!(sse_aff.of(d_selc.0), &[(d_mov.0, 4.0), (d_mul.0, 2.0), (d_sel.0, 2.0)]);
+        // SSE float Add emits both commutative dying inputs; Neg emits fc.
+        assert_eq!(sse_aff.of(d_fadd.0), &[(fa.0, 2.0), (fb.0, 2.0)]);
+        assert_eq!(sse_aff.of(d_fneg.0), &[(fc.0, 2.0)]);
+
+        // With AVX, FBin and FUnary(Neg) are 3-address VEX/EVEX and produce NO affinities.
+        let mut avx_opts = relax_session::Options::default();
+        avx_opts.cpu.avx = true;
+        let avx_aff = affinities(&f, &reach, &starts, &ranges, &[2.0], crate::x64::reg_config(&avx_opts).two_addr);
+        assert!(avx_aff.of(d_fadd.0).is_empty(), "AVX FBin should not emit affinities: {:?}", avx_aff.of(d_fadd.0));
+        assert!(avx_aff.of(d_fneg.0).is_empty(), "AVX FUnary(Neg) should not emit affinities: {:?}", avx_aff.of(d_fneg.0));
+        // Integer commutative 2-addr ops still emit both edges under AVX.
+        assert_eq!(avx_aff.of(d_sel.0), &[(p.0, 2.0), (q.0, 2.0), (d_selc.0, 2.0)]);
     }
 
     fn test_config(options: &relax_session::Options) -> RegConfig {
