@@ -1235,12 +1235,12 @@ impl<'a> TypeChecker<'a> {
     fn check_const_operand(&mut self, constant: &ConstOperand, location: Location) {
         let ty = self.const_ty(constant);
         let point = self.location_map.point(location);
-        let mut live = vec![];
-        for_each_free_region(self.tcx, ty, &mut |r| live.push(r));
-        for r in live {
-            let vid = self.infcx.to_region_vid(r);
-            self.constraints.liveness_constraints.add_point(vid, point);
-        }
+        let infcx = &*self.infcx;
+        let liveness = &mut self.constraints.liveness_constraints;
+        for_each_free_region(self.tcx, ty, |r| {
+            let vid = infcx.to_region_vid(r);
+            liveness.add_point(vid, point);
+        });
         let locations = to_locations(location);
         if let Some(index) = constant.user_ty {
             if let Err(terr) = self.relate_type_and_user_type(ty, V::Inv, &UserTypeProjection { base: index, projection: vec![] },
@@ -1525,17 +1525,76 @@ fn erase_region_vars(tcx: &Tcx, t: TyId) -> TyId {
     let tys = &tcx.tys;
     tys.map_regions(t, &|r, _| if matches!(tys.region_kind(r), RegionKind::ReVar(_)) { RegionId::ERASED } else { r }, 0)
 }
-/// `tcx.for_each_free_region`: regions not bound inside `t`.
-fn for_each_free_region(tcx: &Tcx, t: TyId, f: &mut dyn FnMut(RegionId)) {
-    let tys = &tcx.tys;
-    // (every region but a bound one is a free or an erased one)
-    if !tys.flags(t).intersects(crate::types::TypeFlags::HAS_FREE_REGIONS | crate::types::TypeFlags::HAS_RE_ERASED) { return; }
-    let found = std::cell::RefCell::new(vec![]);
-    tys.map_regions(t, &|r, _| {
-        if !matches!(tys.region_kind(r), RegionKind::ReBound(..)) { found.borrow_mut().push(r); }
-        r
-    }, 0);
-    for r in found.into_inner() { f(r); }
+/// `tcx.for_each_free_region`: regions not bound inside `t`, streamed in `TypeFolder` order
+/// without temporary allocations or re-interning.
+fn for_each_free_region(tcx: &Tcx, t: TyId, mut f: impl FnMut(RegionId)) {
+    fn visit_region<F: FnMut(RegionId)>(tys: &crate::types::Types, r: RegionId, f: &mut F) {
+        if !matches!(tys.region_kind(r), RegionKind::ReBound(..)) { f(r); }
+    }
+    fn visit_regions<F: FnMut(RegionId)>(tys: &crate::types::Types, rs: crate::types::RegionArgsId, f: &mut F) {
+        if rs != crate::types::RegionArgsId::EMPTY {
+            for &r in tys.region_args(rs) { visit_region(tys, r, f); }
+        }
+    }
+    fn visit_const<F: FnMut(RegionId)>(tys: &crate::types::Types, ct: crate::consts::Const, f: &mut F) {
+        match tys.const_kind(ct) {
+            crate::consts::ConstKind::Alias(_, alias) => {
+                for &arg in tys.list(alias.args) {
+                    match arg {
+                        GenericArg::Type(ty) => visit_ty(tys, ty, f),
+                        GenericArg::Lifetime(r) => visit_region(tys, r, f),
+                        GenericArg::Const(ct) => visit_const(tys, ct, f),
+                    }
+                }
+            }
+            crate::consts::ConstKind::Value(value) => {
+                visit_ty(tys, value.ty, f);
+                if let Some(branches) = value.valtree.try_to_branch() {
+                    for &ct in branches { visit_const(tys, ct, f); }
+                }
+            }
+            _ => {}
+        }
+    }
+    fn visit_ty<F: FnMut(RegionId)>(tys: &crate::types::Types, t: TyId, f: &mut F) {
+        // (every region but a bound one is a free or an erased one)
+        if !tys.flags(t).intersects(crate::types::TypeFlags::HAS_FREE_REGIONS | crate::types::TypeFlags::HAS_RE_ERASED) { return; }
+        crate::stack::ensure_sufficient_stack(|| match tys.kind(t) {
+            TyKind::Tuple(v) => for &t in tys.list(*v) { visit_ty(tys, t, f); },
+            TyKind::Const(ct) => visit_const(tys, *ct, f),
+            TyKind::Array(t, n) => { visit_ty(tys, *t, f); visit_const(tys, *n, f); }
+            TyKind::Slice(t) | TyKind::Ptr(_, t) => visit_ty(tys, *t, f),
+            TyKind::Ref(_, t, r) => { visit_ty(tys, *t, f); visit_region(tys, *r, f); }
+            TyKind::Adt(_, v, rs) | TyKind::FnDef(_, v, rs) => {
+                for &t in tys.list(*v) { visit_ty(tys, t, f); }
+                visit_regions(tys, *rs, f);
+            }
+            TyKind::Alias(_, alias) => {
+                for &t in tys.list(alias.args) { visit_ty(tys, t, f); }
+                visit_regions(tys, alias.regions, f);
+            }
+            TyKind::FnPtr(ps, r, ..) => {
+                for &t in tys.list(*ps) { visit_ty(tys, t, f); }
+                visit_ty(tys, *r, f);
+            }
+            TyKind::Dyn(_, v, bs, rs, r, ..) => {
+                for &t in tys.list(*v) { visit_ty(tys, t, f); }
+                for &(_, t, _) in tys.list(*bs) { visit_ty(tys, t, f); }
+                visit_regions(tys, *rs, f);
+                visit_region(tys, *r, f);
+            }
+            TyKind::Closure(_, _, crate::types::ClosureArgs { parent_args: o, closure_kind_ty, closure_sig_as_fn_ptr_ty: s, tupled_upvars_ty: u }) => {
+                visit_ty(tys, *o, f);
+                visit_ty(tys, *closure_kind_ty, f);
+                visit_ty(tys, *s, f);
+                visit_ty(tys, *u, f);
+            }
+            TyKind::Bool | TyKind::Char | TyKind::Str | TyKind::Int(_) | TyKind::Float(_)
+            | TyKind::Never | TyKind::Param(_) | TyKind::Infer(_) | TyKind::IntVar(_) | TyKind::FloatVar(_)
+            | TyKind::Foreign(_) | TyKind::Error | TyKind::Bound(..) | TyKind::Placeholder(_) => {}
+        });
+    }
+    visit_ty(&tcx.tys, t, &mut f);
 }
 
 /// `TypeChecker::projection_bases`.
@@ -1615,6 +1674,74 @@ mod ground_elision_tests {
         for (mode, errors, bodies) in &runs[1..] {
             assert_eq!(errors, off_errors, "{mode:?}: the same errors as the full check");
             assert_eq!(bodies, off_bodies, "{mode:?}: the same body verdicts as the full check");
+        }
+    }
+
+    #[test]
+    fn for_each_free_region_matches_map_regions_order_and_filtering() {
+        use crate::consts::{AliasConst, AliasConstKind, ConstKind, IsRigid, ScalarInt, ValTree, Value};
+        use crate::types::{AliasTy, AliasTyKind, BoundVar, ClosureArgs, FnHeader, List};
+        let tcx = Tcx::new();
+        let tys = &tcx.tys;
+
+        let r_var0 = tys.intern_region(RegionKind::ReVar(0));
+        let r_var1 = tys.intern_region(RegionKind::ReVar(1));
+        let r_static = tys.intern_region(RegionKind::ReStatic);
+        let r_erased = RegionId::ERASED;
+        let r_err = tys.intern_region(RegionKind::ReError);
+        let r_bound = tys.intern_region(RegionKind::ReBound(0, BoundVar(0)));
+
+        let ref_v0 = tys.intern(TyKind::Ref(false, tys.u32_, r_var0));
+        let ref_bound = tys.intern(TyKind::Ref(false, tys.u32_, r_bound));
+        let nested_ref = tys.intern(TyKind::Ref(true, ref_v0, r_var1));
+        let fn_ptr = tys.intern(TyKind::FnPtr(tys.mk_list(&[ref_bound, nested_ref]), ref_v0, FnHeader::RUST, 1));
+        let adt = tys.intern(TyKind::Adt(DefId(1), tys.mk_list(&[ref_v0]), tys.intern_region_args(&[r_static, r_bound, r_var0])));
+        let fndef = tys.intern(TyKind::FnDef(DefId(2), tys.mk_list(&[nested_ref]), tys.intern_region_args(&[r_erased, r_err])));
+        let alias = tys.intern(TyKind::Alias(IsRigid::No, AliasTy {
+            kind: AliasTyKind::Projection { def_id: DefId(3) },
+            args: tys.mk_list(&[ref_v0]),
+            regions: tys.intern_region_args(&[r_var1, r_bound]),
+        }));
+        let dyn_ty = tys.intern(TyKind::Dyn(
+            DefId(4),
+            tys.mk_list(&[ref_v0]),
+            tys.mk_list(&[(DefId(5), nested_ref, 0)]),
+            tys.intern_region_args(&[r_bound, r_erased]),
+            r_static,
+            1,
+            List::EMPTY,
+        ));
+        let ct_alias = tys.intern_const(ConstKind::Alias(IsRigid::No, AliasConst {
+            kind: AliasConstKind::Anon { def_id: DefId(6) },
+            args: tys.mk_list(&[GenericArg::Type(ref_v0), GenericArg::Lifetime(r_var1), GenericArg::Lifetime(r_bound)]),
+        }));
+        let ct_leaf = tys.intern_const(ConstKind::Value(Value { ty: ref_v0, valtree: ValTree::from_scalar_int(tys, ScalarInt::try_from_uint(1, 1).unwrap()) }));
+        let ct_branch = tys.intern_const(ConstKind::Value(Value { ty: adt, valtree: ValTree::from_branches(tys, &[ct_leaf, ct_alias]) }));
+        let arr_ty = tys.intern(TyKind::Array(ref_v0, ct_branch));
+        let closure_ty = tys.intern(TyKind::Closure(0, 1, ClosureArgs {
+            parent_args: adt,
+            closure_kind_ty: tys.u32_,
+            closure_sig_as_fn_ptr_ty: fn_ptr,
+            tupled_upvars_ty: dyn_ty,
+        }));
+        let bound_only = tys.intern(TyKind::FnPtr(tys.mk_list(&[ref_bound]), ref_bound, FnHeader::RUST, 1));
+        let combo = tys.intern(TyKind::Tuple(tys.mk_list(&[
+            tys.u32_, bound_only, nested_ref, fn_ptr, adt, fndef, alias, dyn_ty, arr_ty, closure_ty,
+        ])));
+
+        let ref_collect = |ty: TyId| {
+            let found = std::cell::RefCell::new(Vec::new());
+            tys.map_regions(ty, &|r, _| {
+                if !matches!(tys.region_kind(r), RegionKind::ReBound(..)) { found.borrow_mut().push(r); }
+                r
+            }, 0);
+            found.into_inner()
+        };
+
+        for ty in [tys.u32_, bound_only, nested_ref, fn_ptr, adt, fndef, alias, dyn_ty, arr_ty, closure_ty, combo] {
+            let mut got = Vec::new();
+            for_each_free_region(&tcx, ty, |r| got.push(r));
+            assert_eq!(got, ref_collect(ty), "mismatch for {ty:?}");
         }
     }
 }

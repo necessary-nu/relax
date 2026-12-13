@@ -32,43 +32,106 @@ impl LocationMap {
         Location { block: crate::mir::BasicBlock(block as u32), statement_index: point - self.offsets[block] }
     }
     pub fn successors(&self, body: &Body, point: usize) -> Vec<usize> {
-        use crate::mir::visit::Visitor;
         let at = self.location(point);
         let block = &body.basic_blocks[at.block.0 as usize];
         if at.statement_index < block.statements.len() { return vec![point + 1]; }
-        struct Targets<'a> { map: &'a LocationMap, points: Vec<usize> }
-        impl Visitor for Targets<'_> {
-            fn visit_target(&mut self, block: &crate::mir::BasicBlock, _: bool, _: Location) {
-                self.points.push(self.map.point(Location { block: *block, statement_index: 0 }));
-            }
-        }
-        let mut targets = Targets { map: self, points: vec![] };
-        targets.visit_terminator(&body.projs, block.terminator.as_ref().unwrap(), at);
-        targets.points
+        let mut points = Vec::new();
+        for_each_terminator_target(&block.terminator.as_ref().unwrap().kind, |target| {
+            points.push(self.point(Location { block: target, statement_index: 0 }));
+        });
+        points
     }
-    /// Each point's predecessors, in point order. Built per block: a statement's successor is the
-    /// next point, only a terminator's targets are walked (a list per point and a block search
-    /// per point cost borrowck an allocation and more for every MIR location).
+    /// Each point's predecessors, in point order. Built per block directly from each block's
+    /// terminator using shifted offsets in `starts` (no per-block `successors()` allocation or
+    /// separate `fill` vector).
     pub fn predecessors(&self, body: &Body) -> Predecessors {
         let n = self.num_points();
-        // (successor, predecessor), in ascending predecessor order
-        let mut edges = Vec::with_capacity(n + body.basic_blocks.len());
-        for b in 0..body.basic_blocks.len() {
-            let (start, end) = (self.offsets[b], self.offsets[b + 1]);
-            for p in start..end - 1 { edges.push((p + 1, p)); }
-            for q in self.successors(body, end - 1) { edges.push((q, end - 1)); }
-        }
         let mut starts = vec![0usize; n + 1];
-        for &(q, _) in &edges { starts[q + 1] += 1; }
-        for i in 0..n { starts[i + 1] += starts[i]; }
-        let mut fill = starts[..n].to_vec();
-        let mut points = vec![0usize; edges.len()];
-        for (q, p) in edges { points[fill[q]] = p; fill[q] += 1; }
+        let mut total_edges = 0usize;
+        // Pass 1: count incoming edges per successor `q` into `starts[q + 2]` (for `q + 2 <= n`).
+        for (b, block) in body.basic_blocks.iter().enumerate() {
+            let (start, end) = (self.offsets[b], self.offsets[b + 1]);
+            total_edges += end - start - 1;
+            let lo = (start + 3).min(n + 1);
+            let hi = (end + 2).min(n + 1);
+            for slot in &mut starts[lo..hi] { *slot += 1; }
+            for_each_terminator_target(&block.terminator.as_ref().unwrap().kind, |target| {
+                let q = self.point(Location { block: target, statement_index: 0 });
+                total_edges += 1;
+                if q + 2 <= n { starts[q + 2] += 1; }
+            });
+        }
+        // Prefix sum: `starts[q + 1]` is now the starting write cursor for successor `q` (`0..n`).
+        for i in 1..n { starts[i + 1] += starts[i]; }
+        let mut points = vec![0usize; total_edges];
+        // Pass 2: fill predecessors in ascending predecessor order. Advancing `starts[q + 1]`
+        // leaves `starts[q + 1]` at the end of `q`'s range (the final CSR offset).
+        for (b, block) in body.basic_blocks.iter().enumerate() {
+            let (start, end) = (self.offsets[b], self.offsets[b + 1]);
+            for p in start..end - 1 {
+                let q = p + 1;
+                let slot = starts[q + 1];
+                starts[q + 1] = slot + 1;
+                points[slot] = p;
+            }
+            let term = end - 1;
+            for_each_terminator_target(&block.terminator.as_ref().unwrap().kind, |target| {
+                let q = self.point(Location { block: target, statement_index: 0 });
+                let slot = starts[q + 1];
+                starts[q + 1] = slot + 1;
+                points[slot] = term;
+            });
+        }
+        debug_assert_eq!(starts[n], total_edges);
         Predecessors { starts, points }
     }
     pub fn matches(&self, body: &Body) -> bool { self.offsets.len() == body.basic_blocks.len() + 1 && self.offsets.windows(2)
         .zip(&body.basic_blocks).all(|(bounds, block)| bounds[1] - bounds[0] == block.statements.len() + 1) }
 }
+/// Visits every control-flow successor target of `kind` in the exact order of `mir::visit::Visitor`
+/// (including duplicate targets and `UnwindAction::Cleanup` edges).
+fn for_each_terminator_target(kind: &crate::mir::TerminatorKind, mut f: impl FnMut(crate::mir::BasicBlock)) {
+    use crate::mir::{TerminatorKind, UnwindAction};
+    match kind {
+        TerminatorKind::Goto { target } => f(*target),
+        TerminatorKind::SwitchInt { targets, .. } => {
+            for &target in &targets.targets { f(target); }
+            f(targets.otherwise);
+        }
+        TerminatorKind::Drop { target, unwind, .. } => {
+            f(*target);
+            if let UnwindAction::Cleanup(target) = unwind { f(*target); }
+        }
+        TerminatorKind::Call { target, unwind, .. } => {
+            if let Some(target) = target { f(*target); }
+            if let UnwindAction::Cleanup(target) = unwind { f(*target); }
+        }
+        TerminatorKind::Assert { target, unwind, .. } => {
+            f(*target);
+            if let UnwindAction::Cleanup(target) = unwind { f(*target); }
+        }
+        TerminatorKind::Yield { resume, drop, .. } => {
+            f(*resume);
+            if let Some(target) = drop { f(*target); }
+        }
+        TerminatorKind::FalseEdge { real_target, imaginary_target } => {
+            f(*real_target);
+            f(*imaginary_target);
+        }
+        TerminatorKind::FalseUnwind { real_target, unwind } => {
+            f(*real_target);
+            if let UnwindAction::Cleanup(target) = unwind { f(*target); }
+        }
+        TerminatorKind::TailCall { .. }
+        | TerminatorKind::Return
+        | TerminatorKind::UnwindResume
+        | TerminatorKind::UnwindTerminate(_)
+        | TerminatorKind::Unreachable
+        | TerminatorKind::CoroutineDrop
+        | TerminatorKind::InlineAsm(_) => {}
+    }
+}
+
 /// The points before each point (`LocationMap::predecessors`): one flat list, a point's own in
 /// point order.
 pub struct Predecessors { starts: Vec<usize>, points: Vec<usize> }
@@ -559,5 +622,180 @@ pub(crate) mod scope_tests {
 
         let dead = defs[candidates[10] as usize];
         assert_eq!((dead.origin, dead.universe, dead.external_name), (NllRegionVariableOrigin::Existential, UniverseIndex::ROOT, None));
+    }
+
+    #[test]
+    fn location_map_predecessors_matches_visitor_reference() {
+        use crate::mir::{
+            visit::Visitor, AllocMap, AnalysisPhase, AssertKind, BasicBlock, BasicBlockData, Body,
+            BodyKind, CallSource, Local, MirPhase, MirSource, Operand, Place, SourceInfo,
+            SourceScopeData, Span, Statement, StatementKind, SwitchTargets, Terminator,
+            TerminatorKind, UnwindAction,
+        };
+        use crate::program::DefId;
+
+        fn mk_body(basic_blocks: Vec<BasicBlockData>) -> Body {
+            Body {
+                phase: MirPhase::Analysis(AnalysisPhase::Initial),
+                source: MirSource { owner: DefId(0), kind: BodyKind::Fn },
+                basic_blocks,
+                local_decls: vec![].into(),
+                source_scopes: vec![SourceScopeData { span: Span::default(), parent_scope: None }],
+                span: Span::default(),
+                user_type_annotations: vec![],
+                upvars: vec![],
+                allocs: AllocMap::default(),
+                var_debug_info: vec![],
+                arg_count: 0,
+                spread_arg: None,
+                promoted: vec![],
+                coroutine: None,
+                projs: crate::mir::place_table::fixture::projs(),
+            }
+        }
+
+        fn ref_predecessors(map: &LocationMap, body: &Body) -> Vec<Vec<usize>> {
+            struct Targets<'a> { map: &'a LocationMap, points: Vec<usize> }
+            impl Visitor for Targets<'_> {
+                fn visit_target(&mut self, block: &BasicBlock, _: bool, _: Location) {
+                    self.points.push(self.map.point(Location { block: *block, statement_index: 0 }));
+                }
+            }
+            let n = map.num_points();
+            let mut expected = vec![Vec::new(); n];
+            for p in 0..n {
+                let at = map.location(p);
+                let block = &body.basic_blocks[at.block.0 as usize];
+                if at.statement_index < block.statements.len() {
+                    expected[p + 1].push(p);
+                } else {
+                    let mut targets = Targets { map, points: Vec::new() };
+                    targets.visit_terminator(&body.projs, block.terminator.as_ref().unwrap(), at);
+                    for q in targets.points {
+                        expected[q].push(p);
+                    }
+                }
+            }
+            expected
+        }
+
+        let mk_stmt = || Statement { source_info: SourceInfo::default(), kind: StatementKind::Nop };
+        let mk_term = |kind| Some(Terminator { source_info: SourceInfo::default(), kind });
+        let place = Place::local(Local(0));
+        let op = Operand::Copy(place);
+
+        // Cover every branching/unwind terminator, duplicate switch targets, self-loops, backedges,
+        // empty/multi-statement blocks, false edges, and diverging/returning blocks.
+        let body = mk_body(vec![
+            // bb0: 2 stmts + SwitchInt with duplicate target (bb1 twice, otherwise bb1) and bb2
+            BasicBlockData {
+                statements: vec![mk_stmt(), mk_stmt()],
+                terminator: mk_term(TerminatorKind::SwitchInt {
+                    discr: op.clone(),
+                    targets: SwitchTargets { values: vec![0, 1, 2], targets: vec![BasicBlock(1), BasicBlock(2), BasicBlock(1)], otherwise: BasicBlock(1) },
+                }),
+                is_cleanup: false,
+            },
+            // bb1: 1 stmt + Call with target bb3 and cleanup unwind bb8
+            BasicBlockData {
+                statements: vec![mk_stmt()],
+                terminator: mk_term(TerminatorKind::Call {
+                    func: op.clone(),
+                    args: vec![],
+                    destination: place,
+                    target: Some(BasicBlock(3)),
+                    unwind: UnwindAction::Cleanup(BasicBlock(8)),
+                    call_source: CallSource::Normal,
+                    fn_span: Default::default(),
+                    arg_spans: vec![],
+                }),
+                is_cleanup: false,
+            },
+            // bb2: 0 stmts + diverging Call (target: None) with cleanup unwind bb8
+            BasicBlockData {
+                statements: vec![],
+                terminator: mk_term(TerminatorKind::Call {
+                    func: op.clone(),
+                    args: vec![],
+                    destination: place,
+                    target: None,
+                    unwind: UnwindAction::Cleanup(BasicBlock(8)),
+                    call_source: CallSource::Normal,
+                    fn_span: Default::default(),
+                    arg_spans: vec![],
+                }),
+                is_cleanup: false,
+            },
+            // bb3: 1 stmt + Drop with target bb4 and cleanup unwind bb8
+            BasicBlockData {
+                statements: vec![mk_stmt()],
+                terminator: mk_term(TerminatorKind::Drop {
+                    place,
+                    target: BasicBlock(4),
+                    unwind: UnwindAction::Cleanup(BasicBlock(8)),
+                    replace: false,
+                }),
+                is_cleanup: false,
+            },
+            // bb4: 0 stmts + Assert with target bb5 and cleanup unwind bb8
+            BasicBlockData {
+                statements: vec![],
+                terminator: mk_term(TerminatorKind::Assert {
+                    cond: op.clone(),
+                    expected: true,
+                    msg: AssertKind::OverflowNeg(op.clone()),
+                    target: BasicBlock(5),
+                    unwind: UnwindAction::Cleanup(BasicBlock(8)),
+                }),
+                is_cleanup: false,
+            },
+            // bb5: 2 stmts + FalseEdge (real bb6, imaginary bb7)
+            BasicBlockData {
+                statements: vec![mk_stmt(), mk_stmt()],
+                terminator: mk_term(TerminatorKind::FalseEdge { real_target: BasicBlock(6), imaginary_target: BasicBlock(7) }),
+                is_cleanup: false,
+            },
+            // bb6: 0 stmts + FalseUnwind (real bb7, cleanup bb8)
+            BasicBlockData {
+                statements: vec![],
+                terminator: mk_term(TerminatorKind::FalseUnwind { real_target: BasicBlock(7), unwind: UnwindAction::Cleanup(BasicBlock(8)) }),
+                is_cleanup: false,
+            },
+            // bb7: 1 stmt + Yield (resume bb0 backedge, drop Some(bb9))
+            BasicBlockData {
+                statements: vec![mk_stmt()],
+                terminator: mk_term(TerminatorKind::Yield { value: op.clone(), resume: BasicBlock(0), resume_arg: place, drop: Some(BasicBlock(9)) }),
+                is_cleanup: false,
+            },
+            // bb8: 0 stmts + UnwindResume
+            BasicBlockData { statements: vec![], terminator: mk_term(TerminatorKind::UnwindResume), is_cleanup: true },
+            // bb9: 0 stmts + Goto bb10
+            BasicBlockData { statements: vec![], terminator: mk_term(TerminatorKind::Goto { target: BasicBlock(10) }), is_cleanup: false },
+            // bb10: 1 stmt + Return
+            BasicBlockData { statements: vec![mk_stmt()], terminator: mk_term(TerminatorKind::Return), is_cleanup: false },
+        ]);
+
+        let map = LocationMap::new(&body);
+        let preds = map.predecessors(&body);
+        let expected = ref_predecessors(&map, &body);
+        for p in 0..map.num_points() {
+            assert_eq!(&preds[p], &expected[p][..], "mismatch at point {p}");
+        }
+
+        // Edge cases: empty body (0 points) and single-point self-loop.
+        let empty = mk_body(vec![]);
+        let empty_map = LocationMap::new(&empty);
+        let empty_preds = empty_map.predecessors(&empty);
+        assert_eq!(empty_preds.starts, vec![0]);
+        assert!(empty_preds.points.is_empty());
+
+        let self_loop = mk_body(vec![BasicBlockData {
+            statements: vec![],
+            terminator: mk_term(TerminatorKind::Goto { target: BasicBlock(0) }),
+            is_cleanup: false,
+        }]);
+        let sl_map = LocationMap::new(&self_loop);
+        let sl_preds = sl_map.predecessors(&self_loop);
+        assert_eq!(&sl_preds[0], &[0]);
     }
 }

@@ -84,10 +84,49 @@ impl BorrowCheckRootCtxt<'_> {
         let n = bodies.len();
         let info: Vec<NestedInfo> = bodies.iter().map(|b| NestedInfo { universals: b.typeck.universals.clone(), closure_slots: b.typeck.closure_slots.clone(), closure_sig_erased_offset: b.typeck.closure_sig_erased_offset }).collect();
         let keys: Vec<ClauseOwner> = bodies.iter().map(|b| b.key).collect();
-        // The nested bodies each body creates, and what they were written as.
-        let created: Vec<Vec<usize>> = bodies.iter().map(|b| b.typeck.summary.deferred_closure_requirements.iter()
-            .filter_map(|u| keys.iter().position(|k| *k == u.def)).collect()).collect();
         let kinds: Vec<Option<crate::mir::CoroutineKind>> = bodies.iter().map(|b| b.body.coroutine.as_ref().map(|c| c.kind)).collect();
+        // Resolve each deferred closure requirement's child index once (hash-indexed for large
+        // multi-closure roots) and reuse it across nested_info, modulo-opaques, and final phases.
+        let owner_key = |k: ClauseOwner| -> (u8, u32, u32) {
+            match k {
+                ClauseOwner::Def(d) => (0, d.0, 0),
+                ClauseOwner::Closure(id) => (1, id.file, id.expr),
+                ClauseOwner::Coroutine(id) => (2, id.file, id.expr),
+            }
+        };
+        let key_map: Option<crate::fxhash::HashMap<(u8, u32, u32), usize>> = (n > 8).then(|| {
+            let mut map = crate::fxhash::HashMap::with_capacity_and_hasher(n, Default::default());
+            for (idx, &k) in keys.iter().enumerate() {
+                map.entry(owner_key(k)).or_insert(idx);
+            }
+            map
+        });
+        let find_key = |def: ClauseOwner| -> Option<usize> {
+            match &key_map {
+                Some(map) => map.get(&owner_key(def)).copied(),
+                None => keys.iter().position(|k| *k == def),
+            }
+        };
+        let mut bodies: Vec<Option<RootBody<'_>>> = bodies.into_iter().map(Some).collect();
+        // The nested bodies each body creates (resolved indices) and their deferred requirements.
+        let mut created: Vec<Vec<usize>> = Vec::with_capacity(n);
+        let mut resolved_reqs: Vec<Vec<(usize, DeferredClosureRequirement)>> = Vec::with_capacity(n);
+        for slot in &mut bodies {
+            let body = slot.as_mut().unwrap();
+            let reqs = std::mem::take(&mut body.typeck.summary.deferred_closure_requirements);
+            let mut children = Vec::with_capacity(reqs.len());
+            let mut resolved = Vec::with_capacity(reqs.len());
+            for use_ in reqs {
+                // An inline constant the driver has not built as a body of its own imposes no requirement here
+                // (rustc checks it as a nested body; the driver does not yet).
+                if let Some(j) = find_key(use_.def) {
+                    children.push(j);
+                    resolved.push((j, use_));
+                }
+            }
+            created.push(children);
+            resolved_reqs.push(resolved);
+        }
         let nested_info = |i: usize, finished: &[Option<CheckedBody>]| {
             let mut used = NestedUsedMut::default();
             let mut coroutine_kinds = vec![];
@@ -98,7 +137,6 @@ impl BorrowCheckRootCtxt<'_> {
             }
             (used, coroutine_kinds)
         };
-        let mut bodies: Vec<Option<RootBody<'_>>> = bodies.into_iter().map(Some).collect();
         let mut finished: Vec<Option<CheckedBody>> = (0..n).map(|_| None).collect();
         let mut modulo_opaques: Vec<Option<Option<ClosureRequirements>>> = vec![None; n];
         let mut deferred_errors: Vec<Vec<DeferredOpaqueTypeError>> = (0..n).map(|_| vec![]).collect();
@@ -111,30 +149,29 @@ impl BorrowCheckRootCtxt<'_> {
             // A body depends on opaque types if it has opaque type uses itself or a nested body which does.
             let mut depends_on_opaques = body.infcx.has_opaque_types_in_storage();
             let mut kept = vec![];
-            for use_ in std::mem::take(&mut body.typeck.summary.deferred_closure_requirements) {
-                // An inline constant the driver has not built as a body of its own imposes no requirement here
-                // (rustc checks it as a nested body; the driver does not yet).
-                let Some(j) = keys.iter().position(|k| *k == use_.def) else { continue };
+            for (j, use_) in std::mem::take(&mut resolved_reqs[i]) {
                 assert!(j < i, "nested MIR bodies must precede their parent");
+                let mut keep = false;
                 let requirements = match &finished[j] {
                     Some(done) => done.requirements.clone(),
                     None => {
                         // Only the requirements modulo opaques exist; the final ones are applied later.
                         depends_on_opaques = true;
-                        kept.push(use_.clone());
+                        keep = true;
                         modulo_opaques[j].clone().expect("a nested body depending on opaques has its requirements modulo opaques")
                     }
                 };
                 self.apply_closure_requirements(&mut body, &info[j], requirements.as_ref(), &use_);
+                if keep { kept.push((j, use_)); }
             }
-            body.typeck.summary.deferred_closure_requirements = kept;
+            resolved_reqs[i] = kept;
             if depends_on_opaques {
                 // A nested body needs its requirements modulo opaques for its parent.
                 if i + 1 != n { modulo_opaques[i] = Some(self.requirements_modulo_opaques(&body)); }
                 bodies[i] = Some(body);
             } else {
                 drop(requirements_timer);
-                assert!(body.typeck.summary.deferred_closure_requirements.is_empty());
+                assert!(resolved_reqs[i].is_empty());
                 let nested = nested_info(i, &finished);
                 finished[i] = Some(self.check_region_constraints::<PHASES>(body, vec![], nested, fv, phases));
             }
@@ -173,8 +210,7 @@ impl BorrowCheckRootCtxt<'_> {
         for i in 0..n {
             let Some(mut body) = bodies[i].take() else { continue };
             let requirements_timer = CpuTimer::phase::<PHASES>(phases, |p| &p.region_solve_ns);
-            for use_ in std::mem::take(&mut body.typeck.summary.deferred_closure_requirements) {
-                let Some(j) = keys.iter().position(|k| *k == use_.def) else { continue };
+            for (j, use_) in std::mem::take(&mut resolved_reqs[i]) {
                 let requirements = finished[j].as_ref().expect("nested bodies are finished before their parent").requirements.clone();
                 self.apply_closure_requirements(&mut body, &info[j], requirements.as_ref(), &use_);
             }

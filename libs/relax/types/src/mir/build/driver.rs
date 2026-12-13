@@ -6,7 +6,7 @@
 //! restricts the owners to those whose path contains the substring, and `RELAX_MIR_BUILD_DUMP=<substr>`
 //! prints the pretty MIR (`mir::pretty`) of each built body whose path contains the substring.
 use super::{build_mir, BuildCx, BuildRoot, UnsupportedReason};
-use crate::ast::{ExprId, ExprKind, ItemKind as ExprKindItem};
+use crate::ast::ExprId;
 use crate::borrowck::body::{self, BodyKind, CheckedBody};
 use crate::program::Program;
 use crate::tcx::{EvalCx, EvalState, RecursionLimit, Tcx, TypingEnv, TypingMode};
@@ -15,27 +15,11 @@ use std::collections::BTreeMap;
 
 /// The closure-like children of a typeck root: closures and async blocks whose expression facts this root owns.
 pub fn closure_children(prog: &Program, tcx: &Tcx, body: &typeck::Body) -> Vec<CheckedBody> {
-    let ast = &prog.files[body.file as usize].ast;
-    let mut out = Vec::new();
-    // An async fn's body is a coroutine of its own, identified by `ASYNC_FN_BODY | body block`.
-    if let ExprKindItem::Fn(sig, _, _) = ast.item(prog.def(body.def).item).kind {
-        if let (true, Some(block)) = (ast.fn_sig(sig).asyncness, body.body) {
-            out.push(CheckedBody { owner: body.def, kind: BodyKind::Closure(ExprId(crate::tcx::ASYNC_FN_BODY | block.0)) });
-        }
-    }
-    for i in 0..body.expr_ty.len() {
-        if body.expr_ty[i] == tcx.tys.error {
-            continue;
-        }
-        let e = ExprId(if i < body.expr_n1 as usize { body.expr_lo + i as u32 } else { body.expr_lo2 + i as u32 - body.expr_n1 });
-        match ast.expr(e).kind() {
-            ExprKind::Closure(_) => out.push(CheckedBody { owner: body.def, kind: BodyKind::Closure(e) }),
-            // Async blocks and an async closure's coroutine are bodies of their own.
-            ExprKind::Async(..) => out.push(CheckedBody { owner: body.def, kind: BodyKind::Closure(e) }),
-            _ => {}
-        }
-    }
-    out
+    body::nested_children(prog, tcx, body)
+        .closures
+        .into_iter()
+        .map(|c| CheckedBody { owner: body.def, kind: BodyKind::Closure(ExprId(c)) })
+        .collect()
 }
 
 fn line_of(prog: &Program, file: u32, pos: u32) -> usize {
@@ -188,9 +172,11 @@ pub fn build_all(prog: &Program, tcx: &Tcx, with_std: bool) -> usize {
                 continue;
             }
         };
-        let mut bodies = vec![owner];
-        bodies.extend(body::const_children(prog, tcx, &typeck_body));
-        bodies.extend(closure_children(prog, tcx, &typeck_body));
+        let nested = body::nested_children(prog, tcx, &typeck_body);
+        let mut bodies = Vec::with_capacity(1 + nested.anon_consts.len() + nested.closures.len());
+        bodies.push(owner);
+        bodies.extend(nested.anon_consts);
+        bodies.extend(nested.closures.into_iter().map(|c| CheckedBody { owner: typeck_body.def, kind: BodyKind::Closure(ExprId(c)) }));
         for b in bodies {
             let kind = super::owner_kind_name(b.kind);
             let slot = by_kind.entry(kind).or_insert((0, 0));

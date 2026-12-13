@@ -350,37 +350,90 @@ pub fn crate_fingerprints(prog: &Program) -> Vec<u128> {
     crate_fingerprints_from(prog, &[])
 }
 
+/// Minimum uncached work to justify spawning `pool::scope` workers for source hashing.
+const PARALLEL_HASH_MIN_FILES: usize = 2;
+const PARALLEL_HASH_MIN_BYTES: usize = 64 * 1024;
+
+type SourceHashMiss<'a> = (usize, &'a str, &'a relax_front::parser::FileSrc, u32, &'a std::sync::OnceLock<(String, u128)>);
+
+#[inline]
+fn cached_source_hash(f: &relax_front::parser::ParsedFile, path: &str) -> Option<u128> {
+    f.source_hash.get().and_then(|(cached_path, hash)| (cached_path == path).then_some(*hash))
+}
+
+fn hash_and_cache_source(
+    path: &str,
+    src: &relax_front::parser::FileSrc,
+    src_len: u32,
+    cache: &std::sync::OnceLock<(String, u128)>,
+) -> u128 {
+    let (cached_path, hash) = cache.get_or_init(|| {
+        (path.to_string(), src.with_authored(src_len as usize, |b| crate::crate_image::file_hash(path, b)))
+    });
+    if cached_path == path {
+        *hash
+    } else {
+        src.with_authored(src_len as usize, |b| crate::crate_image::file_hash(path, b))
+    }
+}
+
+/// Resolves all uncached file hashes into `out`, using `pool::scope` only for substantial misses.
+/// Avoids materializing deferred LZ4/disk `FileSrc` buffers and populates `ParsedFile::source_hash`.
+fn resolve_source_hash_misses(out: &mut [u128], misses: &[SourceHashMiss<'_>], miss_bytes: usize) {
+    if misses.is_empty() {
+        return;
+    }
+    if misses.len() >= PARALLEL_HASH_MIN_FILES && miss_bytes >= PARALLEL_HASH_MIN_BYTES {
+        let threads = std::thread::available_parallelism().map_or(4, |x| x.get()).min(8).min(misses.len()).max(1);
+        let chunk = (misses.len() + threads - 1) / threads;
+        let mut computed = vec![0u128; misses.len()];
+        crate::pool::scope(|s| {
+            for (dst, inp) in computed.chunks_mut(chunk).zip(misses.chunks(chunk)) {
+                s.spawn(move || {
+                    for (o, &(_, path, src, src_len, cache)) in dst.iter_mut().zip(inp) {
+                        *o = hash_and_cache_source(path, src, src_len, cache);
+                    }
+                });
+            }
+        });
+        for (&(slot, ..), h) in misses.iter().zip(computed) {
+            out[slot] = h;
+        }
+    } else {
+        for &(slot, path, src, src_len, cache) in misses {
+            out[slot] = hash_and_cache_source(path, src, src_len, cache);
+        }
+    }
+}
+
 /// `crate_fingerprints` when the first crates' fingerprints are `known` (a partial collected
 /// restore keeps them): only the other crates' files are hashed.
 pub fn crate_fingerprints_from(prog: &Program, known: &[u128]) -> Vec<u128> {
     let n = prog.files.len();
     let mut fh = vec![0u128; n];
-    let threads = std::thread::available_parallelism().map_or(4, |x| x.get()).min(8).max(1);
-    let chunk = (n + threads - 1) / threads.max(1);
-    // Program is not Sync: the workers see only (path, source) pairs
-    // only the file's own source: the expansion text after src_len grows lazily (bodies expand on
+    // Program is not Sync: workers see only (path, FileSrc, src_len, OnceLock) handles.
+    // Only the file's own source: the expansion text after src_len grows lazily (bodies expand on
     // demand), so it depends on timing and on the app. Macro inputs from outside the source
     // (include*!, env!) are the late-input ledger below.
-    let skip = |i: usize| prog.file_crate.get(i).is_some_and(|&c| (c as usize) < known.len());
-    let inputs: Vec<(&str, &[u8])> = (0..n)
-        .map(|i| {
-            if skip(i) { return ("", &[][..]); }
-            let f = &prog.files[i];
-            let len = (f.src_len as usize).min(f.src.len());
-            (prog.file_paths.get(i).map_or("", |p| p.as_str()), &f.src[..len])
-        })
-        .collect();
-    if chunk > 0 {
-        crate::pool::scope(|s| {
-            for (out, inp) in fh.chunks_mut(chunk).zip(inputs.chunks(chunk)) {
-                s.spawn(move || {
-                    for (o, (path, src)) in out.iter_mut().zip(inp) {
-                        if !path.is_empty() { *o = crate::crate_image::file_hash(path, src); }
-                    }
-                });
-            }
-        });
+    let skip = |i: usize| {
+        prog.front_macro_fragments.contains(&i)
+            || prog.file_crate.get(i).is_some_and(|&c| (c as usize) < known.len())
+    };
+    let mut misses: Vec<SourceHashMiss<'_>> = Vec::new();
+    let mut miss_bytes = 0usize;
+    for i in 0..n {
+        if skip(i) { continue; }
+        let path = prog.file_paths.get(i).map_or("", |p| p.as_str());
+        if path.is_empty() { continue; }
+        let f = &prog.files[i];
+        if let Some(h) = cached_source_hash(f, path) {
+            fh[i] = h;
+        } else {
+            miss_bytes += (f.src_len as usize).min(f.src.len());
+            misses.push((i, path, &f.src, f.src_len, &f.source_hash));
+        }
     }
+    resolve_source_hash_misses(&mut fh, &misses, miss_bytes);
     let nc = prog.crates.len();
     let mut per: Vec<Sip128> = (0..nc)
         .map(|c| {
@@ -457,16 +510,28 @@ pub fn loaded_crate_fingerprint(prog: &Program, ci: usize, previous: &[Option<u1
         }).collect::<Option<Vec<_>>>()?,
     };
     let deps = crate::crate_image::canon_deps(deps);
-    let inputs: Vec<_> = prog.file_crate.iter().enumerate().filter(|(i, k)|
-        **k as usize == ci && !prog.front_macro_fragments.contains(i)).map(|(i, _)| {
+    let mut hashes = Vec::new();
+    let mut misses: Vec<SourceHashMiss<'_>> = Vec::new();
+    let mut miss_bytes = 0usize;
+    for (i, &k) in prog.file_crate.iter().enumerate() {
+        if k as usize != ci || prog.front_macro_fragments.contains(&i) { continue; }
+        let path = prog.file_paths[i].as_str();
         let f = &prog.files[i];
-        (prog.file_paths[i].as_str(), &f.src[..(f.src_len as usize).min(f.src.len())])
-    }).collect();
+        if let Some(h) = cached_source_hash(f, path) {
+            hashes.push(h);
+        } else {
+            let slot = hashes.len();
+            hashes.push(0);
+            miss_bytes += (f.src_len as usize).min(f.src.len());
+            misses.push((slot, path, &f.src, f.src_len, &f.source_hash));
+        }
+    }
+    resolve_source_hash_misses(&mut hashes, &misses, miss_bytes);
     let name = prog.syms.str(c.name);
-    Some(crate::pool::scope(|s| s.spawn(move || {
-        crate::crate_image::fingerprint(name, c.root_path(), c.edition, c.proc_macro, &c.cfg.set,
-            inputs.into_iter().map(|(p, b)| crate::crate_image::file_hash(p, b)), &deps, c.context.fingerprint())
-    }).join().expect("front fingerprint worker")))
+    Some(crate::crate_image::fingerprint(
+        name, c.root_path(), c.edition, c.proc_macro, &c.cfg.set,
+        hashes.into_iter(), &deps, c.context.fingerprint(),
+    ))
 }
 
 #[cfg(test)]
@@ -524,6 +589,121 @@ mod tests {
                 assert_eq!(fixed.finish128(), by_bytes.finish128(), "Sip128::u64 after write {k}, {lead} leading bytes");
             }
         }
+    }
+
+    #[test]
+    fn fingerprints_reuse_source_hash_without_materializing_deferred_sources() {
+        let sess = std::sync::Arc::new(crate::Session::default());
+        let mut prog = crate::program::Program::new(&sess);
+        let src_a = format!("pub mod b;\npub mod c;\npub fn a() -> u32 {{ 1 }}\n// {}", "x".repeat(40 * 1024));
+        let src_b = format!("pub fn b() -> u32 {{ 2 }}\n// {}", "y".repeat(40 * 1024));
+        let src_c = "pub fn c() {}";
+        let ext = b"\n// lazy expansion tail";
+        let full_a = [src_a.as_bytes(), ext].concat();
+        let full_b = [src_b.as_bytes(), ext].concat();
+
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "relax-stable-fp-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path_a = dir.join("lib.rs");
+        let path_b = dir.join("b.rs");
+        let path_c = dir.join("c.rs");
+        std::fs::write(&path_a, &src_a).unwrap();
+        std::fs::write(&path_b, &src_b).unwrap();
+        std::fs::write(&path_c, src_c).unwrap();
+        let cfg = crate::cfg::CfgSet::host(&sess, &[]);
+        prog.load_crate("demo", path_a.to_str().unwrap(), 2021, cfg, vec![]).unwrap();
+        let _ = std::fs::remove_file(&path_a);
+        let _ = std::fs::remove_file(&path_b);
+        let _ = std::fs::remove_file(&path_c);
+        let _ = std::fs::remove_dir(&dir);
+
+        assert_eq!(prog.files.len(), 3);
+        let make_deferred = |full: &[u8], authored_len: usize| {
+            let frame: &'static [u8] = Box::leak(relax_front::lz4::compress_framed(full).into_boxed_slice());
+            relax_front::parser::FileSrc::lz4(frame, authored_len, full.len(), None)
+        };
+        {
+            let f0 = std::sync::Arc::get_mut(&mut prog.files[0]).unwrap();
+            f0.src = make_deferred(&full_a, src_a.len());
+            f0.src_len = src_a.len() as u32;
+            f0.source_hash = std::sync::OnceLock::new();
+        }
+        {
+            let f1 = std::sync::Arc::get_mut(&mut prog.files[1]).unwrap();
+            f1.src = make_deferred(&full_b, src_b.len());
+            f1.src_len = src_b.len() as u32;
+            f1.source_hash = std::sync::OnceLock::new();
+        }
+        {
+            let f2 = std::sync::Arc::get_mut(&mut prog.files[2]).unwrap();
+            f2.src = make_deferred(src_c.as_bytes(), src_c.len());
+            f2.src_len = src_c.len() as u32;
+            f2.source_hash = std::sync::OnceLock::new();
+        }
+        let pf_c = prog.files.pop().unwrap();
+        let _ = prog.file_paths.pop().unwrap();
+        let _ = prog.file_crate.pop().unwrap();
+
+        let path_a_str = prog.file_paths[0].clone();
+        let path_b_str = prog.file_paths[1].clone();
+        let hash_a = crate::crate_image::file_hash(&path_a_str, src_a.as_bytes());
+        let hash_b = crate::crate_image::file_hash(&path_b_str, src_b.as_bytes());
+
+        let expected = crate::crate_image::fingerprint(
+            "demo",
+            &path_a_str,
+            2021,
+            false,
+            &prog.crates[0].cfg.set,
+            [hash_a, hash_b].into_iter(),
+            &[],
+            prog.crates[0].context.fingerprint(),
+        );
+
+        // Cold miss (parallel path: 2 files, > 64 KiB total): hashes authored prefix without
+        // materializing deferred FileSrc and populates ParsedFile::source_hash.
+        assert!(!prog.files[0].src.is_materialized());
+        assert!(!prog.files[1].src.is_materialized());
+        let fps_miss = crate_fingerprints(&prog);
+        assert_eq!(fps_miss, vec![expected]);
+        assert!(!prog.files[0].src.is_materialized(), "miss must not materialize deferred source 0");
+        assert!(!prog.files[1].src.is_materialized(), "miss must not materialize deferred source 1");
+        assert_eq!(cached_source_hash(&prog.files[0], &path_a_str), Some(hash_a));
+        assert_eq!(cached_source_hash(&prog.files[1], &path_b_str), Some(hash_b));
+
+        // Warm all-hit path for both crate_fingerprints and loaded_crate_fingerprint.
+        let fps_hit = crate_fingerprints(&prog);
+        assert_eq!(fps_hit, vec![expected]);
+        let loaded = loaded_crate_fingerprint(&prog, 0, &[None]);
+        assert_eq!(loaded, Some(expected));
+        assert!(!prog.files[0].src.is_materialized());
+        assert!(!prog.files[1].src.is_materialized());
+
+        // `known` prefix skip preserves known value without touching deferred sources.
+        let known_fp = 0x1234_5678_9abc_def0_u128;
+        assert_eq!(crate_fingerprints_from(&prog, &[known_fp]), vec![known_fp]);
+
+        // Empty path sentinel hashes as 0u128 in crate_fingerprints_from without touching FileSrc.
+        prog.files.push(pf_c);
+        prog.file_paths.push(String::new());
+        prog.file_crate.push(0);
+        let expected_with_empty = crate::crate_image::fingerprint(
+            "demo",
+            &path_a_str,
+            2021,
+            false,
+            &prog.crates[0].cfg.set,
+            [hash_a, hash_b, 0u128].into_iter(),
+            &[],
+            prog.crates[0].context.fingerprint(),
+        );
+        assert_eq!(crate_fingerprints(&prog), vec![expected_with_empty]);
+        assert!(!prog.files[2].src.is_materialized(), "empty-path sentinel must not touch FileSrc");
     }
 }
 

@@ -24,7 +24,7 @@ use super::universal_regions::{Identity, SignatureRegions};
 use super::{event, Verdict};
 use crate::mir::build::{build_mir, BuildCx, BuildRoot};
 use crate::mir::move_paths::MoveData;
-use crate::mir::build::driver::{closure_children, BuildProvider};
+use crate::mir::build::driver::BuildProvider;
 use crate::mir::transform::{mir_promoted, qualifs::Blocked};
 use crate::mir::{Body, BodyKind, ClosureId, Span};
 // has_loans: rustc passes `borrow_set.len() != 0` under Polonius and nothing under NLL (no Polonius context).
@@ -48,12 +48,9 @@ struct Prepared<'a> {
     typeck: Option<MirTypeck>,
 }
 
-/// The closure-like children of a typeck root (closures, async blocks), inner before outer.
-fn closures_inner_first(prog: &Program, tcx: &Tcx, body: &typeck::Body) -> Vec<u32> {
-    let ast = &prog.files[body.file as usize].ast;
-    let mut closures: Vec<u32> = closure_children(prog, tcx, body).into_iter().filter_map(|c| match c.kind { OwnerKind::Closure(e) => Some(e.0), _ => None }).collect();
+/// Sorts closure-like children of a typeck root (closures, async blocks), inner before outer.
+fn sort_closures_inner_first(ast: &crate::ast::Ast, closures: &mut [u32]) {
     closures.sort_unstable_by_key(|&c| { let (lo, hi) = closure_extent(ast, c); (hi - lo, c) });
-    closures
 }
 
 /// The source extent of a closure-like child: a closure or async block's expression, or the body
@@ -203,10 +200,11 @@ fn run_root(cx: &EvalCx<'_>, prog: &Program, tcx: &Tcx, typeck: &typeck::Body, f
     };
     let eval = EvalCx::new(prog, tcx, env, cx.state);
     let children = std::cell::OnceCell::new();
-    let anon_children = || children.get_or_init(|| body::const_children(prog, tcx, typeck));
+    let nested = || children.get_or_init(|| body::nested_children(prog, tcx, typeck));
     if fast.mode != Mode::Off || stats.is_some() {
         let eligible = fast_path::eligible_gate(prog, tcx, typeck).and_then(|()| {
-            if anon_children().is_empty() && closure_children(prog, tcx, typeck).is_empty() { Ok(()) }
+            let nc = nested();
+            if nc.anon_consts.is_empty() && nc.closures.is_empty() { Ok(()) }
             else { Err(BailReason::NestedChildren) }
         });
         if let Err(reason) = eligible {
@@ -231,12 +229,13 @@ fn run_root(cx: &EvalCx<'_>, prog: &Program, tcx: &Tcx, typeck: &typeck::Body, f
 
     // The item body with its closures (inner first), then each array-length constant as an
     // independent root of its own (rustc: an anon const is its own typeck root and `mir_borrowck`).
-    let mut owners: Vec<CheckedBody> = Vec::new();
-    let closure_order = closures_inner_first(prog, tcx, typeck);
-    for &c in &closure_order {
+    let mut nc = children.into_inner().unwrap_or_else(|| body::nested_children(prog, tcx, typeck));
+    sort_closures_inner_first(&prog.files[typeck.file as usize].ast, &mut nc.closures);
+    let mut owners: Vec<CheckedBody> = Vec::with_capacity(nc.closures.len() + nc.inline_consts.len() + 1);
+    for &c in &nc.closures {
         owners.push(CheckedBody { owner: typeck.def, kind: OwnerKind::Closure(crate::ast::ExprId(c)) });
     }
-    for c in body::inline_const_children(prog, tcx, typeck) {
+    for &c in &nc.inline_consts {
         owners.push(CheckedBody { owner: typeck.def, kind: OwnerKind::InlineConst(crate::ast::ExprId(c)) });
     }
     let Some(item) = CheckedBody::item(prog, typeck.def) else {
@@ -246,11 +245,11 @@ fn run_root(cx: &EvalCx<'_>, prog: &Program, tcx: &Tcx, typeck: &typeck::Body, f
     };
     owners.push(item);
     if let Some(t) = stats {
-        if item.kind == OwnerKind::Function && (owners.len() > 1 || !anon_children().is_empty()) { t.class.set(BodyClass::MultiFn); }
+        if item.kind == OwnerKind::Function && (owners.len() > 1 || !nc.anon_consts.is_empty()) { t.class.set(BodyClass::MultiFn); }
     }
     let g = Group { cx, prog, tcx, typeck, env, root: &root, name: &name, fv_cache, stats };
     check_group(&g, &owners, false, &mut v, fast);
-    for &child in anon_children() {
+    for &child in &nc.anon_consts {
         check_group(&g, &[child], true, &mut v, fast);
     }
     tcx.potentially_region_dependent_goals.remove(&typeck.def);
@@ -383,7 +382,9 @@ pub fn ensure_coroutine_witnesses(prog: &Program, tcx: &Tcx, owner: DefId) {
         let Ok(root) = BuildRoot::new(BuildCx { prog, tcx, env, eval: &eval }, &typeck) else { return };
         let provider = BuildProvider { prog, tcx, memo: Default::default() };
         let mut built: Vec<(CheckedBody, Box<Body>)> = Vec::new();
-        for c in closures_inner_first(prog, tcx, &typeck) {
+        let mut closures = body::nested_children(prog, tcx, &typeck).closures;
+        sort_closures_inner_first(&prog.files[typeck.file as usize].ast, &mut closures);
+        for c in closures {
             if !tcx.coroutines.contains(&(typeck.file, c)) { continue; }
             let owner = CheckedBody { owner: typeck.def, kind: OwnerKind::Closure(crate::ast::ExprId(c)) };
             let Ok(Ok(mir)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::memstat::tagged(crate::memstat::Tag::Mir, || build_mir(&root, owner)))) else { return };
@@ -556,7 +557,6 @@ fn check_group_nll<const PHASES: bool>(g: &Group<'_, '_>, mut built: Vec<(Checke
     }
     let depth = |c: u32| { let (mut d, mut at) = (1usize, c); while let Some(Some(p)) = creator.get(&at) { d += 1; at = *p; if d > creator.len() + 1 { break; } } d };
     built.sort_by_key(|(o, _)| std::cmp::Reverse(match o.kind { OwnerKind::Closure(e) | OwnerKind::InlineConst(e) => depth(e.0), _ => 0 }));
-    let closure_order: Vec<u32> = built.iter().filter_map(|(o, _)| match o.kind { OwnerKind::Closure(e) | OwnerKind::InlineConst(e) => Some(e.0), _ => None }).collect();
     // `mir_coroutine_witnesses` of the coroutines of this root: dropck of their creators, auto traits.
     publish_coroutine_witnesses(prog, tcx, env, typeck, &built);
     let _scratch = tcx.tys.enter_scratch();
@@ -577,16 +577,22 @@ fn check_group_nll<const PHASES: bool>(g: &Group<'_, '_>, mut built: Vec<(Checke
     // Signatures outer-first: a closure's regions are built on its enclosing closure's (nested bodies
     // run inner-first, so this is a pass of its own over the built bodies).
     let mut closure_sigs: crate::fxhash::HashMap<u32, SignatureRegions> = Default::default();
-    for &c in closure_order.iter().rev() {
+    for (owner, mir) in built.iter().rev() {
+        let (c, is_inline_const) = match owner.kind {
+            OwnerKind::InlineConst(e) => (e.0, true),
+            OwnerKind::Closure(e) => (e.0, false),
+            _ => continue,
+        };
         let parent = match creator.get(&c).copied().flatten().and_then(|p| closure_sigs.get(&p)) {
             Some(p) => p,
             None => &item_sig,
         };
-        if let Some(&ty) = typeck.inline_const_types.get(&c).filter(|_| built.iter().any(|(o, _)| matches!(o.kind, OwnerKind::InlineConst(e) if e.0 == c))) {
-            closure_sigs.insert(c, SignatureRegions::inline_const_in(tcx, prog, typeck.def, c, ty, parent));
+        if is_inline_const {
+            if let Some(&ty) = typeck.inline_const_types.get(&c) {
+                closure_sigs.insert(c, SignatureRegions::inline_const_in(tcx, prog, typeck.def, c, ty, parent));
+            }
             continue;
         }
-        let Some((_, mir)) = built.iter().find(|(o, _)| matches!(o.kind, OwnerKind::Closure(e) if e.0 == c)) else { continue };
         // A coroutine (async block, async fn body) has no written signature: rustc's
         // `DefiningTy::Coroutine` has the resume argument as its one input and the return type as
         // output (compute_inputs_and_output), both known to its MIR.

@@ -191,3 +191,48 @@ fn the_creator_learns_what_its_nested_bodies_were_written_as() {
     assert_eq!(result.bodies[1].coroutine_kinds, vec![(CHILD.expr, kind)]);
     assert!(result.bodies[0].coroutine_kinds.is_empty());
 }
+
+#[test]
+fn large_root_index_map_handles_missing_inline_const_and_opaques() {
+    let (prog, tcx, opaque) = super::type_check_tests::opaque_fixture();
+    let mut body = empty_body(&tcx);
+    let moves = crate::mir::place_table::fixture::gather_moves(&mut body, &prog, &tcx, crate::tcx::TypingEnv::fully_monomorphized(&prog), &|_| true);
+    let (stat, a) = (tcx.tys.intern_region(RegionKind::ReStatic), region(&tcx, 0));
+    let key = OpaqueTypeKey { def_id: opaque, args: tcx.tys.mk_list(&[GenericArg::Lifetime(stat), GenericArg::Lifetime(stat)]) };
+
+    // 10 children (> 8 threshold to exercise the FxHashMap lookup path): child 0 has a non-defining
+    // opaque use + outlives constraint, children 1..10 are eager closures, plus an unbuilt inline const.
+    let mut child_tcs = Vec::new();
+    let mut child_fakes = Vec::new();
+    let mut child_ids = Vec::new();
+    for idx in 0..10u32 {
+        let cid = ClosureId { file: 7, expr: 100 + idx };
+        child_ids.push(cid);
+        let c_constraints = if idx == 0 { vec![edge(1, 0, 13, Cat::Assignment)] } else { vec![] };
+        let (tc, mut fake) = typeck(&tcx, &body, &[(stat, Class::Global), (a, Class::External)], c_constraints);
+        if idx == 0 {
+            fake.opaques = vec![(key.clone(), ProvisionalHiddenType::new(tcx.tys.i32_))];
+            fake.non_defining = vec![key.clone()];
+        }
+        child_tcs.push(tc);
+        child_fakes.push(fake);
+    }
+    let (mut parent, mut pf) = typeck(&tcx, &body, &[(stat, Class::Global), (a, Class::External)], vec![]);
+    let mut reqs: Vec<DeferredClosureRequirement> = child_ids.iter().map(|&cid| uses(cid, at(0, 0))).collect();
+    // Unbuilt inline constant must be ignored without panicking.
+    reqs.push(DeferredClosureRequirement { def: ClauseOwner::Def(DefId(999)), args: vec![], locations: Locations::Single(at(0, 0)) });
+    parent.summary.deferred_closure_requirements = reqs;
+    pf.query_ty = Some(tcx.tys.i32_);
+    pf.opaques = vec![(key, ProvisionalHiddenType::new(tcx.tys.i32_))];
+
+    let mut root_bodies: Vec<RootBody<'_>> = child_ids.iter().zip(child_tcs).zip(child_fakes.iter_mut()).map(|((&cid, tc), fake)| {
+        RootBody { key: ClauseOwner::Closure(cid), body: &body, moves: &moves, infcx: fake, typeck: tc, nested: true }
+    }).collect();
+    root_bodies.push(RootBody { key: ClauseOwner::Def(DefId(0)), body: &body, moves: &moves, infcx: &mut pf, typeck: parent, nested: false });
+
+    let result = BorrowCheckRootCtxt { tcx: &tcx, prog: &prog }.do_mir_borrowck(root_bodies);
+    assert_eq!(result.bodies.len(), 11);
+    assert_eq!(result.hidden_types, vec![(opaque, tcx.tys.i32_)]);
+    // Child 0's outlives constraint reaches parent both modulo opaques and in the final phase.
+    assert_eq!(result.bodies[10].regions.regioncx.outlives_constraints().iter().filter(|c| c.from_closure).count(), 2);
+}
