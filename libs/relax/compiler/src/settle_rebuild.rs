@@ -400,7 +400,7 @@ struct Old {
     _spec_cached: crate::conc::MemoMap<u32, ()>,
     _unwind_drop_cache: crate::conc::MemoMap<TyId, bool>,
     _unpin_cache: crate::conc::MemoMap<TyId, bool>,
-    _core_path_cache: crate::conc::MemoMap<String, Option<DefId>>,
+    _core_path_cache: crate::conc::MemoMap<crate::jit::CorePathKey, Option<DefId>>,
     _ctfe_fn_bodies: relax_session::sync::Mutex<crate::fxhash::HashMap<(DefId, Vec<TyId>), (u64, std::sync::Arc<Body>)>>,
     _query_errors: relax_types::infer::diagnostics::DiagCtxt,
     _rir: Vec<std::sync::Arc<relax_backend::rir::Func>>,

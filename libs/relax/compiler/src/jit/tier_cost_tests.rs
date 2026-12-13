@@ -323,11 +323,11 @@ fn decayed_cost_is_a_rate_threshold() {
 fn a_lukewarm_slot_a_hot_loop_ran_under_needs_work_of_its_own() {
     isolated_test!(a_lukewarm_slot_a_hot_loop_ran_under_needs_work_of_its_own);
     let now = 100 * PGO_WORK_NS;
-    let weights: &'static [u32] = Box::leak(vec![8u32; 4].into_boxed_slice());
+    let weights: std::sync::Arc<[u32]> = std::sync::Arc::from(vec![8u32; 4]);
     // its own code over the window since its last look: 4 blocks of 8 instructions, `runs` times
     let window = |id: u32, runs: u64| {
         let counters: &'static [AtomicU64] = Box::leak((0..4).map(|_| AtomicU64::new(runs)).collect());
-        Counting { id, counters, weights, at: now - 10 * PGO_WORK_NS, lukewarm: true, mark: (0, now - 2 * PGO_MS * 1_000_000), mark_body: 0, parked: true, credited: false, last: 0 }
+        Counting { id, counters, weights: weights.clone(), at: now - 10 * PGO_WORK_NS, lukewarm: true, mark: (0, now - 2 * PGO_MS * 1_000_000), mark_body: 0, parked: true, credited: false, last: 0 }
     };
     // a handler: a few calls a second; a loop driver: the bar's work over the window, twice over
     let per_window = (2 * PGO_MIN_WORK * 2 * PGO_MS / 1000).div_ceil(4 * 8);
@@ -354,7 +354,7 @@ fn a_lukewarm_slot_a_hot_loop_ran_under_needs_work_of_its_own() {
     let queued_rate = |id: u32| {
         let g = PROFILED_HEAT.lock().unwrap();
         let e = g.iter().find(|e| e.id == id).unwrap();
-        (body_work(e.counters, e.weights) - e.work) * 1000 / PGO_MS
+        (body_work(e.counters, &e.weights) - e.work) * 1000 / PGO_MS
     };
     assert_eq!(queued_rate(driver), 2 * PGO_MIN_WORK, "the driver's queue rate: its window's body work a second");
     assert_eq!(queued_rate(reparked), 2 * PGO_MIN_WORK, "the reparked slot's queue rate: its window's body work a second");
@@ -391,7 +391,7 @@ fn pgo_idle_parks_at_one_second() {
     let at = 1_000_000_000;
     let counters = Box::leak(Box::new([AtomicU64::new(0)]));
     COUNTING.lock().unwrap().push(Counting {
-        id: 0, counters, weights: &[1], at, lukewarm: false, mark: (0, at),
+        id: 0, counters, weights: std::sync::Arc::from([1u32]), at, lukewarm: false, mark: (0, at),
         mark_body: 0, parked: false, credited: false, last: 0,
     });
     pgo_poll_at(at + 900_000_000);
@@ -411,16 +411,16 @@ fn pgo_overhead_does_not_invert_queue_priority() {
     // a window of one second, closed by its entries (PGO_ENTRIES)
     let window = |id: u32, counts: &[u64], weights: &[u32]| {
         let counters: &'static [AtomicU64] = Box::leak(counts.iter().map(|&c| AtomicU64::new(c)).collect());
-        let weights: &'static [u32] = Box::leak(weights.to_vec().into_boxed_slice());
+        let weights: std::sync::Arc<[u32]> = std::sync::Arc::from(weights);
         Counting { id, counters, weights, at: now - 1_000_000_000, lukewarm: false, mark: (0, now - 1_000_000_000), mark_body: 0, parked: false, credited: false, last: 0 }
     };
     let (helper, kernel) = (u32::MAX - 11, u32::MAX - 12);
     // the helper: 50k calls of 5 instructions; the kernel: 25k entries of 4, its loop block 50k
     // iterations of 8 (500k of its own work)
     let (h, k) = (window(helper, &[50_000], &[5]), window(kernel, &[25_000, 50_000], &[4, 8]));
-    assert!(body_work(h.counters, h.weights) < PGO_MIN_WORK && effective_work(h.counters, h.weights) >= PGO_MIN_WORK, "the helper is over the bar only with its entries' overhead");
-    assert!(effective_work(k.counters, k.weights) >= PGO_MIN_WORK, "the kernel is over the bar");
-    assert!(effective_work(h.counters, h.weights) > effective_work(k.counters, k.weights), "in effective work the helper would rank first");
+    assert!(body_work(h.counters, &h.weights) < PGO_MIN_WORK && effective_work(h.counters, &h.weights) >= PGO_MIN_WORK, "the helper is over the bar only with its entries' overhead");
+    assert!(effective_work(k.counters, &k.weights) >= PGO_MIN_WORK, "the kernel is over the bar");
+    assert!(effective_work(h.counters, &h.weights) > effective_work(k.counters, &k.weights), "in effective work the helper would rank first");
     COUNTING.lock().unwrap().extend([h, k]);
     pgo_poll_at(now);
     let left = |id: u32| COUNTING.lock().unwrap().iter().any(|e| e.id == id);
@@ -428,7 +428,7 @@ fn pgo_overhead_does_not_invert_queue_priority() {
     assert!(!left(kernel), "the kernel is queued for O3");
     // the rate it was pushed at (tier_push): its record keeps its work less a window's worth at
     // that rate (a worker may already have taken the entry off the queue)
-    let heat = |id: u32| PROFILED_HEAT.lock().unwrap().iter().find(|e| e.id == id).map(|e| (body_work(e.counters, e.weights), e.work, e.queued.0)).unwrap();
+    let heat = |id: u32| PROFILED_HEAT.lock().unwrap().iter().find(|e| e.id == id).map(|e| (body_work(e.counters, &e.weights), e.work, e.queued.0)).unwrap();
     let rate = |id: u32| { let (total, work, _) = heat(id); (total - work) * 1000 / PGO_MS };
     assert_eq!(rate(helper), 50_000 * 5, "the helper's queue rate: its blocks' own work a second");
     assert_eq!(rate(kernel), 25_000 * 4 + 50_000 * 8, "the kernel's queue rate: its blocks' own work a second");
@@ -450,7 +450,7 @@ fn a_hot_loop_charges_the_two_callers_right_under_it() {
         r[3].store(if [2, 4, 7].contains(&c) { T_QUEUED } else { T_COUNTING }, Ordering::Relaxed);
         r[5].store(0, Ordering::Relaxed);
     }
-    let window = |id: u32| Counting { id, counters: &[], weights: &[], at: 0, lukewarm: true, mark: (0, 0), mark_body: 0, parked: true, credited: false, last: 0 };
+    let window = |id: u32| Counting { id, counters: &[], weights: std::sync::Arc::from([]), at: 0, lukewarm: true, mark: (0, 0), mark_body: 0, parked: true, credited: false, last: 0 };
     COUNTING.lock().unwrap().extend([window(2), window(4)]);
     let mut seen = Vec::new();
     unsafe { loop_walk(0, threshold, [0, 1, 2, 3, 4, 5, 7, 6].into_iter(), |c| recs[c as usize].as_ptr(), |c, at| seen.push((c, at))) };
@@ -719,7 +719,7 @@ fn profiled_pick_cold_persists_parked_verdict_over_queued() {
     });
     TIER_UNIT.store(&mut *u, Ordering::Release);
     PROFILED_HEAT.lock().unwrap().push(ProfiledHeat {
-        id, counters: Box::leak(Box::new([AtomicU64::new(0)])), weights: Box::leak(Box::new([1])),
+        id, counters: Box::leak(Box::new([AtomicU64::new(0)])), weights: std::sync::Arc::from([1u32]),
         work: 0, queued: (0, at),
     });
     // The production pick reads wall_ns itself. Let just the remainder of its idle window elapse.
@@ -972,13 +972,13 @@ fn pgo_burst_early_graduates_lukewarm_without_250ms_wait() {
     // an entry block of 10 instructions and a loop block of 10: `entries` and `loops` runs
     let window = |id: u32, entries: u64, loops: u64, ago: u64| {
         let counters: &'static [AtomicU64] = Box::leak(vec![AtomicU64::new(entries), AtomicU64::new(loops)].into_boxed_slice());
-        let weights: &'static [u32] = Box::leak(vec![10u32, 10].into_boxed_slice());
+        let weights: std::sync::Arc<[u32]> = std::sync::Arc::from([10u32, 10]);
         Counting { id, counters, weights, at: since(ago), lukewarm: true, mark: (0, since(ago)), mark_body: 0, parked: false, credited: false, last: 0 }
     };
     let ms15 = 15_000_000;
     let (burst, short, open, parked, credited, first_park, first_look) = (u32::MAX - 21, u32::MAX - 22, u32::MAX - 23, u32::MAX - 24, u32::MAX - 25, u32::MAX - 26, u32::MAX - 27);
     let b = window(burst, PGO_ENTRIES, 25_000, ms15);
-    assert!(effective_work(b.counters, b.weights) >= PGO_BURST_WORK, "the burst window shows the burst's work");
+    assert!(effective_work(b.counters, &b.weights) >= PGO_BURST_WORK, "the burst window shows the burst's work");
     COUNTING.lock().unwrap().extend([
         b,
         window(short, PGO_ENTRIES, 12_000, ms15),
@@ -1067,10 +1067,10 @@ fn o2_superseded_skips_profiled_and_fresh_o3_but_allows_parked_and_starved() {
     let (mut u, ids) = crate::jit::tests::unit_of("o2_superseded", "#![no_std] pub fn counting() {} pub fn profiled() {} pub fn parked() {} pub fn fresh() {} pub fn starved() {}", &["counting", "profiled", "parked", "fresh", "starved"], false);
     let up: *mut Unit = &mut *u;
     let counters: &'static [AtomicU64] = Box::leak(vec![AtomicU64::new(0)].into_boxed_slice());
-    let weights: &'static [u32] = Box::leak(vec![1u32].into_boxed_slice());
+    let weights: std::sync::Arc<[u32]> = std::sync::Arc::from([1u32]);
     // (windows begun now: a background poll ends none of them during the test)
     let t = wall_ns();
-    let counting = |id: u32, parked: bool| Counting { id, counters, weights, at: t, lukewarm: parked, mark: (0, t), mark_body: 0, parked, credited: false, last: 0 };
+    let counting = |id: u32, parked: bool| Counting { id, counters, weights: weights.clone(), at: t, lukewarm: parked, mark: (0, t), mark_body: 0, parked, credited: false, last: 0 };
     COUNTING.lock().unwrap().extend([counting(ids[0], false), counting(ids[2], true)]);
     PROFILED_HEAT.lock().unwrap().push(ProfiledHeat { id: ids[1], counters, weights, work: 0, queued: (0, 0) });
     // O3 entries of the tiering unit, held in the queue (O3 stopped: no worker takes them)

@@ -663,14 +663,19 @@ pub unsafe fn compile_fn(up: *mut Unit, id: u32) -> Result<(Vec<u8>, Vec<(u32, u
         env_full = x64::Env { slots: e.slots, tls_key: e.tls_key, tls_slow: e.tls_slow, resume: e.resume, opt_regs: true, syms: e.syms, sym_class: e.sym_class, near: e.near };
         &env_full
     };
-    compile_watch(Some((&format!("codegen {}", func.name), relax_codegen::opt::inst_count(func))));
+    let watched = compile_watch_active();
+    if watched {
+        compile_watch(Some((&format!("codegen {}", func.name), relax_codegen::opt::inst_count(func))));
+    }
     let mps = crate::memstat::peak_start();
     let c = crate::memstat::tagged(crate::memstat::Tag::Codegen, || {
         let _arena = crate::zone_alloc::job("codegen", runtime.burst_arena);
         relax_codegen::native::compile(options, func, env).map(copied_out)
     });
     crate::memstat::note_big("codegen", &func.name, mps, || cg_shape(func));
-    compile_watch(None);
+    if watched {
+        compile_watch(None);
+    }
     let c = c?;
     note_frame(id, c.frame_size, slot_bytes(func), false);
     code_sig(id, func, &c.code, c.alloc_sig, false);

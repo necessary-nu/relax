@@ -1768,8 +1768,6 @@ fn check_jobs() -> usize {
 
 /// Bodies a wave of the body pass checks before its checkpoint (it ends at a crate's last body).
 const CHECK_WAVE_BODIES: usize = 3_072;
-/// Bodies between two returns of the allocator's free pages mid-wave.
-const CHECK_TRIM_EVERY: usize = 8_192;
 
 /// The solver cache a check keeps across waves, approximately: a sixteenth of the RAM, between
 /// 256 and 512 MB (`Tcx::check_wave_checkpoint`).
@@ -3423,9 +3421,9 @@ pub(crate) fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: V
     // body verdicts (check_bodies.rs): a fresh crate's body whose stored verdict stands is
     // replayed, not checked (Verify mode compares them instead): `replay`, opened above
     // (the owners replayed as the body round starts: a second round may check some after all)
-    let mut replayed_set: std::collections::HashSet<crate::program::DefId> = bodies.as_ref().map_or_else(Default::default, |b| b.replayed().clone());
+    let mut replayed_set: crate::fxhash::HashSet<crate::program::DefId> = bodies.as_ref().map_or_else(Default::default, |b| b.replayed().clone());
     // (the replayed owners whose parse can do more than build their body's tree: parsed)
-    let mut expand_set: std::collections::HashSet<crate::program::DefId> = bodies.as_ref().map_or_else(Default::default, |b| b.needs_expand().clone());
+    let mut expand_set: crate::fxhash::HashSet<crate::program::DefId> = bodies.as_ref().map_or_else(Default::default, |b| b.needs_expand().clone());
     let mut resident_keys = HashMap::new();
     // (a resident check that changed bodies alone: the stored owners of the files it did not
     // change stand as they are, replayed together from their crate's `BodyAgg` -- none is opened,
@@ -3611,9 +3609,8 @@ pub(crate) fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: V
                             let uu = unsafe { &*(upn as *const Unit) };
                             release.body_checked(&uu.prog, &uu.tcx, owner.owner);
                         }
-                        // return the allocator's free pages as the check goes (a large app held 4.6 GB);
-                        // pack::release_resident() runs at quiescent barriers (and every 20,000 bodies on a single-wave run)
-                        if k % CHECK_TRIM_EVERY == CHECK_TRIM_EVERY - 1 { crate::memstat::trim(); }
+                        // pack::release_resident() runs at quiescent barriers (and every 20,000 bodies on a single-wave run);
+                        // memstat::trim() runs at the quiescent wave barrier below instead of mid-wave while siblings allocate
                         if large_pass && single_wave && k % 20_000 == 19_999 { crate::pack::release_resident(); }
                     }
                     results.lock().unwrap().extend(local);
@@ -3721,6 +3718,7 @@ pub(crate) fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: V
     // as `body_constants_in` finds them)
     let signature_anons: HashSet<DefId> = anons.iter().copied().collect();
     let body_anons = |of: &dyn Fn(crate::program::DefId) -> bool, files: Option<&HashMap<u32, Vec<u32>>>, errors: &mut Vec<(Stage, String)>, unclean: &mut std::collections::HashSet<crate::program::DefId>| {
+        let mut todo = Vec::new();
         for &k in &fresh_crates {
             let uu = unsafe { &*up };
             let listed = match files.and_then(|f| f.get(&k)) {
@@ -3735,17 +3733,53 @@ pub(crate) fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: V
                 None => crate::borrowck::body::body_anon_consts(&uu.prog, &uu.tcx, k),
             };
             for (anon, owner, e) in listed {
-                if !of(owner) { continue; }
-                let errs = settled_def(up, anon, "the constant", || relax_types::body_facts::with_owner(&uu.prog, owner, || {
-                    let outer = uu.tcx.typeck(&uu.prog, owner);
-                    let owner_typed = outer.has_expr(e) && outer.expr_typed.get(outer.expr_ix(e));
-                    let body = uu.tcx.typeck(&uu.prog, anon);
-                    if !owner_typed && body.errors.is_empty() && outer.errors.is_empty() {
-                        relax_types::lint::check_literals(&uu.prog, &uu.tcx, &body);
-                        relax_types::lint_dead::collect_body(&uu.prog, &uu.tcx, &body);
-                    }
-                    body.errors.to_vec()
-                })).unwrap_or_else(|failed| vec![failed]);
+                if of(owner) { todo.push((anon, owner, e)); }
+            }
+        }
+        let check_anon = |uu: &Unit, anon: crate::program::DefId, owner: crate::program::DefId, e: crate::ast::ExprId| {
+            relax_types::body_facts::with_owner(&uu.prog, owner, || {
+                let outer = uu.tcx.typeck(&uu.prog, owner);
+                let owner_typed = outer.has_expr(e) && outer.expr_typed.get(outer.expr_ix(e));
+                let body = uu.tcx.typeck(&uu.prog, anon);
+                if !owner_typed && body.errors.is_empty() && outer.errors.is_empty() {
+                    relax_types::lint::check_literals(&uu.prog, &uu.tcx, &body);
+                    relax_types::lint_dead::collect_body(&uu.prog, &uu.tcx, &body);
+                }
+                body.errors.to_vec()
+            })
+        };
+        if todo.len() >= 8 && jobs > 1 {
+            let mut work: Vec<DefWork<Vec<String>>> = par_map(&todo, jobs, |&(anon, owner, e)| {
+                let uu = unsafe { &*(upn as *const Unit) };
+                def_work(|said| def_ice(&uu.prog, anon, "the constant", said), || check_anon(uu, anon, owner, e))
+            });
+            loop {
+                let left: Vec<usize> = (0..work.len()).filter(|&i| matches!(work[i], DefWork::NeedsLoad)).collect();
+                if left.is_empty() || unsafe { (&*up).prog.skipped_files.is_empty() } { break; }
+                unsafe { jit::load_all_skipped(up) };
+                let retried = par_map(&left, jobs, |&idx| {
+                    let (anon, owner, e) = todo[idx];
+                    let uu = unsafe { &*(upn as *const Unit) };
+                    def_work(|said| def_ice(&uu.prog, anon, "the constant", said), || check_anon(uu, anon, owner, e))
+                });
+                for (idx, w) in left.into_iter().zip(retried) { work[idx] = w; }
+            }
+            let uu = unsafe { &*up };
+            for ((anon, owner, _), w) in todo.into_iter().zip(work) {
+                let errs = match w {
+                    DefWork::Done(v) => v,
+                    DefWork::Failed(failed) => vec![failed],
+                    DefWork::NeedsLoad => vec![def_ice(&uu.prog, anon, "the constant", "it needs a file to be loaded and none is left")],
+                };
+                if !errs.is_empty() { unclean.insert(owner); }
+                // (a body-local constant by its owner: the same sort group, check_order::typeck_root,
+                // and a definition the stored verdicts' crate lookup can name)
+                errors.extend(staged(Stage::of(Phase::Typeck, 0, if anon.is_body_local() { owner } else { anon }), errs));
+            }
+        } else {
+            let uu = unsafe { &*up };
+            for (anon, owner, e) in todo {
+                let errs = settled_def(up, anon, "the constant", || check_anon(uu, anon, owner, e)).unwrap_or_else(|failed| vec![failed]);
                 if !errs.is_empty() { unclean.insert(owner); }
                 // (a body-local constant by its owner: the same sort group, check_order::typeck_root,
                 // and a definition the stored verdicts' crate lookup can name)
@@ -4622,39 +4656,95 @@ fn eval_items(up: *mut Unit, own: &[bool], tainted: &std::collections::HashSet<c
     let times = std::env::var_os("RELAX_CHECK_TIMES").is_some();
     let (mut t_tyck, mut t_queue, mut t_static, mut t_const, mut n_static, mut n_const) = (0u128, 0u128, 0u128, 0u128, 0usize, 0usize);
     let n_items = items.len();
+    let mut to_eval = Vec::with_capacity(items.len());
     for (d, is_static) in items {
         let t0 = std::time::Instant::now();
         let skip = tainted.contains(&d) || !u.tcx.typeck(&u.prog, d).errors.is_empty();
         t_tyck += t0.elapsed().as_nanos();
-        if skip { continue; }
-        let before = unsafe { (&*up).errors.len() };
+        if !skip { to_eval.push((d, is_static)); }
+    }
+    enum BatchStop { Done, NeedsLoad, Yield }
+    const EVAL_BATCH: usize = 64;
+    let mut pos = 0;
+    while pos < to_eval.len() {
+        let end = (pos + EVAL_BATCH).min(to_eval.len());
         let t1 = std::time::Instant::now();
         let inner = std::sync::atomic::AtomicU64::new(0);
-        // (work cancelled on its way is asked again: const_addr's stack pops as it unwinds, and a
-        // static's initializer that unwound runs again into its storage (PendingInit). A panic
-        // is the check's internal error, never a clean item)
-        let evaluated = settled_def(up, d, if is_static { "the static" } else { "the constant" }, || {
-            #[cfg(test)]
-            forced_eval(unsafe { &(*up).prog }, d);
+        // Batch multiple const/static evaluations into one owner::call to avoid a cross-thread
+        // round-trip per item while preserving per-item diagnostics, unwind retries, and load checks.
+        let batch = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             crate::owner::call(crate::owner::Class::Program, || unsafe {
-                let t2 = std::time::Instant::now();
+                let tb = std::time::Instant::now();
                 let u = &mut *up;
-                if is_static {
-                    if !u.static_is_shared(d) { u.static_addr(d); }
-                } else { u.const_addr(d, Vec::new()); }
-                inner.store(t2.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                let mut cur = pos;
+                let mut stop = BatchStop::Done;
+                while cur < end {
+                    let (d, is_static) = to_eval[cur];
+                    let before = u.errors.len();
+                    let t2 = std::time::Instant::now();
+                    let one = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        #[cfg(test)]
+                        forced_eval(&u.prog, d);
+                        if is_static {
+                            if !u.static_is_shared(d) { u.static_addr(d); }
+                        } else {
+                            u.const_addr(d, Vec::new());
+                        }
+                    }));
+                    let item_ns = t2.elapsed().as_nanos();
+                    let failed = match one {
+                        Ok(()) => None,
+                        Err(p) if p.is::<crate::preempt::NeedsLoad>() => {
+                            if u.prog.skipped_files.is_empty() {
+                                Some(def_ice(&u.prog, d, if is_static { "the static" } else { "the constant" }, "it needs a file to be loaded and none is left"))
+                            } else {
+                                stop = BatchStop::NeedsLoad;
+                                break;
+                            }
+                        }
+                        Err(p) if crate::preempt::is_preempted(&*p) || p.is::<crate::preempt::OwnerBusy>() => {
+                            stop = BatchStop::Yield;
+                            break;
+                        }
+                        Err(p) => {
+                            if let Some(fatal) = p.downcast_ref::<relax_types::infer::diagnostics::FatalError>() {
+                                Some(fatal.0.clone())
+                            } else {
+                                let said = p.downcast_ref::<String>().map(String::as_str).or_else(|| p.downcast_ref::<&str>().copied());
+                                Some(def_ice(&u.prog, d, if is_static { "the static" } else { "the constant" }, said.unwrap_or("a panic with no text")))
+                            }
+                        }
+                    };
+                    if is_static { t_static += item_ns; n_static += 1; } else { t_const += item_ns; n_const += 1; }
+                    // a foreign static the check does not link is not the program's error
+                    let mut i = before;
+                    while i < u.errors.len() {
+                        if u.errors[i].starts_with("compile error in ") && u.errors[i].contains("not found in the loaded libraries") { u.errors.remove(i); } else { i += 1; }
+                    }
+                    if let Some(failed) = failed { u.errors.push(failed); }
+                    cur += 1;
+                }
+                inner.store(tb.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                (cur, stop)
             })
-        });
+        }));
         let inner = inner.load(std::sync::atomic::Ordering::Relaxed) as u128;
         t_queue += t1.elapsed().as_nanos().saturating_sub(inner);
-        if is_static { t_static += inner; n_static += 1; } else { t_const += inner; n_const += 1; }
-        // a foreign static the check does not link is not the program's error
-        let u = unsafe { &mut *up };
-        let mut i = before;
-        while i < u.errors.len() {
-            if u.errors[i].starts_with("compile error in ") && u.errors[i].contains("not found in the loaded libraries") { u.errors.remove(i); } else { i += 1; }
+        match batch {
+            Ok((cur, BatchStop::Done)) => pos = cur,
+            Ok((cur, BatchStop::NeedsLoad)) => {
+                pos = cur;
+                unsafe { jit::load_all_skipped(up) };
+            }
+            Ok((cur, BatchStop::Yield)) => {
+                pos = cur;
+                std::thread::yield_now();
+            }
+            Err(p) if crate::preempt::is_preempted(&*p) || p.is::<crate::preempt::OwnerBusy>() => {
+                std::thread::yield_now();
+            }
+            Err(p) => std::panic::resume_unwind(p),
         }
-        if let Err(failed) = evaluated { u.errors.push(failed); }
     }
     // (a verdict no evaluation took is not kept for a later check)
     unsafe { (*up).interp_ahead.clear(); }

@@ -307,15 +307,19 @@ unsafe fn checked_result(p: *mut u8, _size: usize, _align: usize) -> *mut u8 {
 
 /// library/std/src/alloc.rs `__rdl_*`: the default allocator (System) of a program without a
 /// `#[global_allocator]`.
+#[inline(always)]
 pub(crate) unsafe fn __rdl_alloc(size: usize, align: usize) -> *mut u8 {
     sys::relax_alloc(size, align)
 }
+#[inline(always)]
 pub(crate) unsafe fn __rdl_alloc_zeroed(size: usize, align: usize) -> *mut u8 {
     sys::relax_alloc_zeroed(size, align)
 }
+#[inline(always)]
 pub(crate) unsafe fn __rdl_dealloc(ptr: *mut u8, size: usize, align: usize) {
     sys::relax_dealloc(ptr, size, align)
 }
+#[inline(always)]
 pub(crate) unsafe fn __rdl_realloc(ptr: *mut u8, old_size: usize, align: usize, new_size: usize) -> *mut u8 {
     sys::relax_realloc(ptr, old_size, align, new_size)
 }

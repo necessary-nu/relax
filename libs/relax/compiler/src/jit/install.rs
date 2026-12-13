@@ -357,6 +357,7 @@ impl Unit {
         }
         self.mark_interpreted(id, at);
         unsafe { realtime_installed(self, id, refs.as_ref(), std::panic::Location::caller()) };
+        let extra_meta = take_install_meta(id);
         if redirect.is_none() {
             let kind = code_as_now().unwrap_or_else(|| self.default_code_kind(id));
             // every non-O3 build uses the slot's RIR; linked code's RIR may be another build's
@@ -366,15 +367,29 @@ impl Unit {
             inlined.sort_unstable();
             inlined.dedup();
             inlined.retain(|&s| s != id);
-            let digest = rir.map(|r| (crate::gate::keeping().then(|| crate::gate::of_func(r)), crate::gate::DigestOrigin::Built));
+            let mut digest = rir.map(|r| (crate::gate::keeping().then(|| crate::gate::of_func(r)), crate::gate::DigestOrigin::Built));
+            let extra_inlined = extra_meta.as_ref().and_then(|m| m.inlined.as_deref());
+            if let Some(m_digest) = extra_meta.as_ref().and_then(|m| m.digest.clone()) {
+                digest = Some(m_digest);
+            }
+            let use_inlined = extra_inlined.or_else(|| (!inlined.is_empty()).then_some(inlined.as_slice()));
             {
                 let mut tables = self.code.write().unwrap_or_else(|e| e.into_inner());
                 tables.install_body(at, code.len() as u32, id, unwind.host, unwind.part, kind, twin,
-                    (!inlined.is_empty()).then_some(inlined.as_slice()), digest, Some(refs));
+                    use_inlined, digest, Some(refs));
             }
             self.notify_code_indexed(id, code.len() as u32, kind);
         } else {
-            self.code.write().unwrap_or_else(|e| e.into_inner()).note_refs(at, refs);
+            let mut tables = self.code.write().unwrap_or_else(|e| e.into_inner());
+            tables.note_refs(at, refs);
+            if let Some(m) = extra_meta {
+                if let Some(inl) = m.inlined.as_deref() {
+                    tables.note_inlined(at, inl);
+                }
+                if let Some((d, origin)) = m.digest {
+                    tables.note_digest(at, d, origin);
+                }
+            }
         }
         lap!(2);
         if redirect.is_none() {
@@ -1081,8 +1096,11 @@ pub(super) unsafe fn cached_tier1_with_copy(
         if !pending.is_empty() {
             let failed = pending.iter().any(|&c| matches!(u.verdict_state(c), Verdict::Failed(_)));
             {
+                let had = u.fns[id as usize].has_unverified_in.swap(true, Ordering::Relaxed);
                 let mut a = UNVERIFIED_IN.lock().unwrap_or_else(|e| e.into_inner());
-                a.retain(|&(k, _, r)| k != up as usize || r != id);
+                if had {
+                    a.retain(|&(k, _, r)| k != up as usize || r != id);
+                }
                 crate::zone_alloc::kept_with(|| for &c in &pending { a.push((up as usize, c, id)); });
             }
             if failed {
@@ -1207,33 +1225,28 @@ pub(super) unsafe fn ready_code_locked(up: *mut Unit, id: u32) -> Option<u64> {
         let t1 = (&mut *up).cache.as_mut().and_then(|c| c.last_tier1.take());
         let kept = (&mut *up).cache.as_mut().map(|c| std::mem::take(&mut c.last_kept)).unwrap_or_default();
         let seeding = INSTALLING_MANIFEST.with(|f| f.get());
+        let has_t1 = t1.is_some();
         if let Some(inl) = &t1 {
             cached_tier1_with_copy(up, id, inl, &kept, seeding, note_inlined_copy);
         }
-        twin_stored(up, id, t1.is_some());
+        twin_stored(up, id, has_t1);
         if (&mut *up).cache.as_mut().is_some_and(|c| std::mem::take(&mut c.last_o2)) {
             o2_cached(up, id);
         }
         let digest = (&mut *up).cache.as_mut().and_then(|c| c.last_digest.take());
-        let a = install_compiled(up, id, &code, map, &crelocs, false, None);
-        {
-            let u = &*up;
-            let at = u.fns[id as usize].code;
-            let mut c = u.code.write().unwrap_or_else(|e| e.into_inner());
-            if let Some(inl) = &t1 {
-                c.note_inlined(at, inl);
-            }
-            c.note_digest(at, digest, crate::gate::DigestOrigin::CacheLink);
-        }
+        let a = {
+            let _meta = install_meta(id, t1, Some((digest, crate::gate::DigestOrigin::CacheLink)));
+            install_compiled(up, id, &code, map, &crelocs, false, None)
+        };
         // Tier 4: verified superoptimised code replaces O3 code linked from the disk cache too
-        if t1.is_some() {
+        if has_t1 {
             crate::superopt::jit_link::on_o3_installed(up, id);
         }
         // an entry an earlier run made from an unverified lowering (it calls SPEC-V twins): its
         // verified O1 rebuild becomes the entry (o1v_begin checks the verdict)
         if !seeding {
             let u = &*up;
-            if t1.is_none() && callees.iter().any(|&c| (c as usize) < u.fns.len() && matches!(u.fns[c as usize].key, FnKey::Plain(_))) {
+            if !has_t1 && callees.iter().any(|&c| (c as usize) < u.fns.len() && matches!(u.fns[c as usize].key, FnKey::Plain(_))) {
                 o1v_enqueue(up, id, false);
             }
         }

@@ -740,8 +740,9 @@ pub(super) const PGO_POLL: std::time::Duration = std::time::Duration::from_milli
 pub(super) struct Counting {
     pub(super) id: u32,
     pub(super) counters: &'static [AtomicU64],
-    /// instructions per block (the work a block's count stands for)
-    pub(super) weights: &'static [u32],
+    /// instructions per block (the work a block's count stands for); owned via Arc so it is
+    /// reclaimed when counting ends instead of leaked via Box::leak
+    pub(super) weights: std::sync::Arc<[u32]>,
     /// installed at wall_ns
     pub(super) at: u64,
     /// its calls came at a rate that says nothing about its CPU (rt_hot: not within CALL_FAST_NS,
@@ -863,7 +864,7 @@ pub(crate) fn tier_parked(now: u64) -> Vec<(u32, u64, u64, u64)> {
     g.iter()
         .filter(|e| e.parked)
         .map(|e| {
-            let work = effective_work(e.counters, e.weights);
+            let work = effective_work(e.counters, &e.weights);
             let win = now.saturating_sub(e.mark.1);
             let so_far = ((work - e.mark.0.min(work)) as u128 * 1_000_000_000 / win.max(1) as u128).min(u64::MAX as u128) as u64;
             (e.id, e.last, so_far, win)
@@ -887,7 +888,7 @@ pub(super) fn pgo_poll() {
 
 pub(super) fn pgo_poll_at(now: u64) {
     profiled_heat();
-    let mut ready: Vec<(u32, u64, &'static [AtomicU64], &'static [u32])> = Vec::new();
+    let mut ready: Vec<(u32, u64, &'static [AtomicU64], std::sync::Arc<[u32]>)> = Vec::new();
     let mut parked_now: Vec<u32> = Vec::new();
     {
         let mut g = COUNTING.lock().unwrap_or_else(|e| e.into_inner());
@@ -904,8 +905,8 @@ pub(super) fn pgo_poll_at(now: u64) {
             // millions of instructions waited behind thousands of small fns: an app's slicer ran
             // counted code for 3-5 s of a cold slice)
             // (in its blocks' own work, body_work: the entries' overhead only moves the bar)
-            let body_rate = || (body_work(ctr, e.weights) as u128 * 1_000_000_000 / el.max(1) as u128).min(u64::MAX as u128) as u64;
-            let effective_rate = || (effective_work(ctr, e.weights) as u128 * 1_000_000_000 / el.max(1) as u128).min(u64::MAX as u128) as u64;
+            let body_rate = || (body_work(ctr, &e.weights) as u128 * 1_000_000_000 / el.max(1) as u128).min(u64::MAX as u128) as u64;
+            let effective_rate = || (effective_work(ctr, &e.weights) as u128 * 1_000_000_000 / el.max(1) as u128).min(u64::MAX as u128) as u64;
             if e.lukewarm {
                 // (a parked slot is looked at once per PGO_WORK_NS window, one a hot loop ran under
                 // at once: its own work decides, not the loop's)
@@ -915,14 +916,14 @@ pub(super) fn pgo_poll_at(now: u64) {
                     // PGO_BURST_WORK of its own work and a closed count (PGO_ENTRIES or PGO_BLOCKS)
                     // is over the bar whatever the rest of PGO_MS brings: it goes now
                     let burst = (!e.parked || e.credited)
-                        && work_pair(ctr, e.weights).1.saturating_sub(e.mark.0) >= PGO_BURST_WORK
+                        && work_pair(ctr, &e.weights).1.saturating_sub(e.mark.0) >= PGO_BURST_WORK
                         && (entries >= PGO_ENTRIES || block_sum(ctr) >= PGO_BLOCKS);
                     if !burst {
                         return true;
                     }
                 }
                 e.credited = false;
-                let (body, eff) = work_pair(ctr, e.weights);
+                let (body, eff) = work_pair(ctr, &e.weights);
                 let per_s = (eff.saturating_sub(e.mark.0) as u128 * 1_000_000_000 / win.max(1) as u128).min(u64::MAX as u128) as u64;
                 e.last = per_s;
                 if per_s >= PGO_MIN_WORK {
@@ -931,7 +932,7 @@ pub(super) fn pgo_poll_at(now: u64) {
                     let body_per_s = (body.saturating_sub(e.mark_body) as u128 * 1_000_000_000 / win.max(1) as u128).min(u64::MAX as u128) as u64;
                     crate::inspect::tierlog::note(e.id, crate::inspect::tierlog::ev::WINDOW_END, crate::inspect::tierlog::WIN_WORK, rate, 0);
                     settle_counts(e.counters);
-                    ready.push((e.id, body_per_s, e.counters, e.weights));
+                    ready.push((e.id, body_per_s, e.counters, e.weights.clone()));
                     return false;
                 }
                 if win >= if e.parked { PGO_WORK_NS } else { PGO_FIRST_PARK_NS } {
@@ -954,7 +955,7 @@ pub(super) fn pgo_poll_at(now: u64) {
             // at again every PGO_WORK_NS: real work later still gets its O3 build)
             let per_s = if done { effective_rate() } else { u64::MAX };
             if per_s < PGO_MIN_WORK {
-                let (body, eff) = work_pair(ctr, e.weights);
+                let (body, eff) = work_pair(ctr, &e.weights);
                 e.lukewarm = true;
                 e.mark = (eff, now);
                 e.mark_body = body;
@@ -969,7 +970,7 @@ pub(super) fn pgo_poll_at(now: u64) {
             if done {
                 crate::inspect::tierlog::note(e.id, crate::inspect::tierlog::ev::WINDOW_END, if entries >= PGO_ENTRIES || sum >= PGO_BLOCKS || sum > 0 { crate::inspect::tierlog::WIN_DONE } else { crate::inspect::tierlog::WIN_IDLE }, rate, 0);
                 settle_counts(e.counters);
-                ready.push((e.id, body_rate(), e.counters, e.weights));
+                ready.push((e.id, body_rate(), e.counters, e.weights.clone()));
             }
             !done
         });
@@ -1003,7 +1004,7 @@ pub(super) fn pgo_poll_at(now: u64) {
         // record, the queue's heat (its order among the builds), a window's worth at the window's
         // rate now and the rest as it comes (profiled_heat). Its pick reads its counts, not the
         // record (profiled_pick_cold)
-        let total = body_work(counters, weights);
+        let total = body_work(counters, &weights);
         let window = rate.saturating_mul(PGO_MS) / 1000;
         let mut work = total.saturating_sub(window);
         if let Some((u, _)) = heat_unit() {
@@ -1018,7 +1019,8 @@ pub(super) fn pgo_poll_at(now: u64) {
                 }
             }
         }
-        crate::zone_alloc::kept_with(|| PROFILED_HEAT.lock().unwrap_or_else(|e| e.into_inner()).push(ProfiledHeat { id, counters, weights, work, queued: (effective_work(counters, weights), now) }));
+        let eff_queued = effective_work(counters, &weights);
+        crate::zone_alloc::kept_with(|| PROFILED_HEAT.lock().unwrap_or_else(|e| e.into_inner()).push(ProfiledHeat { id, counters, weights, work, queued: (eff_queued, now) }));
         tier_push(id, Q_PROFILED, rate);
     }
 }
@@ -1028,7 +1030,7 @@ pub(super) fn pgo_poll_at(now: u64) {
 pub(super) struct ProfiledHeat {
     pub(super) id: u32,
     pub(super) counters: &'static [AtomicU64],
-    pub(super) weights: &'static [u32],
+    pub(super) weights: std::sync::Arc<[u32]>,
     pub(super) work: u64,
     /// its counts' effective_work and wall_ns when its window queued it: its pick reads what it
     /// did since against PGO_MIN_WORK (profiled_pick_cold)
@@ -1055,7 +1057,7 @@ pub(super) fn profiled_pick_cold(id: u32, now: u64) -> Option<u64> {
     if waited < PGO_WORK_NS {
         return None;
     }
-    let work = effective_work(e.counters, e.weights);
+    let work = effective_work(e.counters, &e.weights);
     let per_s = (work.saturating_sub(e.queued.0) as u128 * 1_000_000_000 / waited as u128).min(u64::MAX as u128) as u64;
     (per_s < PGO_MIN_WORK).then_some(per_s)
 }
@@ -1084,7 +1086,7 @@ pub(super) fn pgo_park_profiled(id: u32) -> bool {
         let Some(i) = g.iter().position(|e| e.id == id) else { return false };
         g.swap_remove(i)
     };
-    let (body, eff) = work_pair(e.counters, e.weights);
+    let (body, eff) = work_pair(e.counters, &e.weights);
     let now = wall_ns();
     crate::zone_alloc::kept_with(|| {
         COUNTING.lock().unwrap_or_else(|e| e.into_inner()).push(Counting { id, counters: e.counters, weights: e.weights, at: now, lukewarm: true, mark: (eff, now), mark_body: body, parked: true, credited: false, last: 0 });
@@ -1334,7 +1336,7 @@ pub(crate) unsafe fn counted_build(up: *mut Unit, id: u32, lukewarm: bool) -> bo
                 }
                 crate::zone_alloc::kept_with(|| {
                     u.frequency_profiles.insert(id, profile);
-                    let weights: &'static [u32] = Box::leak(rir.blocks.iter().map(|b| b.insts.len() as u32 + 1).collect::<Vec<_>>().into_boxed_slice());
+                    let weights: std::sync::Arc<[u32]> = rir.blocks.iter().map(|b| b.insts.len() as u32 + 1).collect();
                     let at = wall_ns();
                     COUNTING.lock().unwrap_or_else(|e| e.into_inner()).push(Counting { id, counters, weights, at, lukewarm, mark: (0, at), mark_body: 0, parked: false, credited: false, last: 0 });
                 });
@@ -2103,12 +2105,15 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
         // WALK_ITEMS stop, a bail's unwind, the snapshot) ends it -- the boot bar showed the last
         // take's name as the longest item for the rest of the run (T1STUCK: "tier1 locked:
         // ...ScaledFont::descent" over an idle compiler, read as compiling forever)
-        struct TakeWatch;
+        struct TakeWatch(bool);
         impl Drop for TakeWatch {
-            fn drop(&mut self) { compile_watch(None); }
+            fn drop(&mut self) { if self.0 { compile_watch(None); } }
         }
-        compile_watch(Some((&format!("tier1 locked: {}", (&*up).fns[id as usize].name), 0)));
-        let _take_watch = TakeWatch;
+        let watched = compile_watch_active();
+        if watched {
+            compile_watch(Some((&format!("tier1 locked: {}", (&*up).fns[id as usize].name), 0)));
+        }
+        let _take_watch = TakeWatch(watched);
         // a round's walk resumed where the last publish of the round stopped (WALK_ITEMS)
         let resumed = walk.borrow_mut().take();
         let (epoch, rir, version, sandboxed, mut callees, mut seen, src_toks, inline_all, mut frontier, mut level, mut idx) = if let Some(w) = resumed { w } else {
@@ -2271,7 +2276,10 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
             }
             owner_fallback(c, false, splittable(up, c, false));
             let t = wall_ns();
-            compile_watch(Some((&format!("O3 snapshot: build_rir {}", u.fns[c as usize].name), 0)));
+            let watched = compile_watch_active();
+            if watched {
+                compile_watch(Some((&format!("O3 snapshot: build_rir {}", u.fns[c as usize].name), 0)));
+            }
             let _renote = Renote(owner::take_needs());
             if build_rir_or_skip(up, c, mode).is_none() {
                 let c_needs = owner::take_needs();
@@ -2284,7 +2292,9 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
                     *left_out.borrow_mut().entry(c).or_insert(0) += 1;
                 }
             }
-            compile_watch(None);
+            if watched {
+                compile_watch(None);
+            }
             TIER1_SNAP_BUILT[0].fetch_add(1, Ordering::Relaxed);
             TIER1_SNAP_BUILT[1].fetch_add(wall_ns() - t, Ordering::Relaxed);
         }
@@ -3065,18 +3075,36 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
                     }
                 }
                 if !notes.is_empty() || incomplete {
-                    let mut agg: Vec<(&'static str, u32, String)> = Vec::new();
-                    for &(c, w) in &notes {
-                        match agg.iter_mut().find(|a| a.0 == w) {
-                            Some(a) => a.1 += 1,
-                            None => agg.push((w, 1, short_name(&u.fns[c as usize].name).to_string())),
+                    const O3_BUILD_NOTES_CAP: usize = 4096;
+                    let key = (up as usize, id);
+                    let should_store = {
+                        let m = O3_BUILD_NOTES.lock().unwrap_or_else(|e| e.into_inner());
+                        m.len() < O3_BUILD_NOTES_CAP || m.contains_key(&key)
+                    };
+                    if should_store {
+                        use std::fmt::Write as _;
+                        let mut agg: Vec<(&'static str, u32, u32)> = Vec::new();
+                        for &(c, w) in &notes {
+                            match agg.iter_mut().find(|a| a.0 == w) {
+                                Some(a) => a.1 += 1,
+                                None => agg.push((w, 1, c)),
+                            }
                         }
+                        let mut txt = String::with_capacity(128);
+                        let _ = write!(txt, "at {:.2} s: {}; root {}; ", wall_ns() as f64 / 1e9,
+                            if incomplete { "incomplete (built again once a kept callee turns hot)" } else { "complete" },
+                            if root_unverified { "unverified" } else { "verified" });
+                        if agg.is_empty() {
+                            txt.push_str("no kept callee notes");
+                        } else {
+                            for (idx, &(w, n, c)) in agg.iter().enumerate() {
+                                if idx > 0 { txt.push_str("; "); }
+                                let _ = write!(txt, "{} x{} (e.g. {})", w, n, short_name(&u.fns[c as usize].name));
+                            }
+                        }
+                        let mut m = O3_BUILD_NOTES.lock().unwrap_or_else(|e| e.into_inner());
+                        crate::zone_alloc::kept_with(|| { m.insert(key, txt); });
                     }
-                    let txt = format!("at {:.2} s: {}; root {}; {}", wall_ns() as f64 / 1e9, if incomplete { "incomplete (built again once a kept callee turns hot)" } else { "complete" },
-                        if root_unverified { "unverified" } else { "verified" },
-                        if agg.is_empty() { "no kept callee notes".to_string() } else { agg.iter().map(|(w, n, e)| format!("{} x{} (e.g. {})", w, n, e)).collect::<Vec<_>>().join("; ") });
-                    let mut m = O3_BUILD_NOTES.lock().unwrap_or_else(|e| e.into_inner());
-                    crate::zone_alloc::kept_with(|| { m.insert((up as usize, id), txt); });
                 }
                 if tier1_trace() && incomplete {
                     // per callee: rir now / building / left out (n rounds) / fronted / build error / unverified / never ran
@@ -3176,10 +3204,15 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
                 // SPEC-V: the unverified callees this code holds: a failed verdict of one makes it
                 // built again (sweep_verdicts); the root's earlier builds' entries go
                 {
-                    let mut a = UNVERIFIED_IN.lock().unwrap_or_else(|e| e.into_inner());
-                    a.retain(|&(k, _, r)| k != up as usize || r != id);
-                    // (a twin by its base: the base's verdict decides)
-                    crate::zone_alloc::kept_with(|| for &c in &unverified_inl { a.push((up as usize, match u.fns[c as usize].key { FnKey::Plain(b) => b, _ => c }, id)); });
+                    let had = u.fns[id as usize].has_unverified_in.swap(!unverified_inl.is_empty(), Ordering::Relaxed);
+                    if had || !unverified_inl.is_empty() {
+                        let mut a = UNVERIFIED_IN.lock().unwrap_or_else(|e| e.into_inner());
+                        if had {
+                            a.retain(|&(k, _, r)| k != up as usize || r != id);
+                        }
+                        // (a twin by its base: the base's verdict decides)
+                        crate::zone_alloc::kept_with(|| for &c in &unverified_inl { a.push((up as usize, match u.fns[c as usize].key { FnKey::Plain(b) => b, _ => c }, id)); });
+                    }
                 }
                 // the slots its hot sites call through their body words (Reloc::Body, past their
                 // entry marks) are reached with it, as its inlined ones are
@@ -3208,15 +3241,9 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
                     note_body_deps(u, id, inlined.iter().copied());
                     let a = {
                         let _as = code_as(CodeKind::new(tier::O3, origin::FRESH));
+                        let _meta = install_meta(id, Some(inlined), Some((Some(o3_digest), crate::gate::DigestOrigin::O3First)));
                         install_compiled(up, id, &code, map, &relocs, false, None)
                     };
-                    {
-                        let u = &*up;
-                        let at = u.fns[id as usize].code;
-                        let mut c = u.code.write().unwrap_or_else(|e| e.into_inner());
-                        c.note_inlined(at, &inlined);
-                        c.note_digest(at, Some(o3_digest.clone()), crate::gate::DigestOrigin::O3First);
-                    }
                     O3_FIRST_AT.with(|c| c.set(a));
                     first_at.set(a);
                     if reach {
@@ -3229,7 +3256,7 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
                 // an interpreted function's O3 build is its relocatable form (interp/blob.rs)
                 let blob = relax_codegen::interp::blob::is_blob(&code);
                 let unwind = if blob { SplitUnwindInfo::no_trailer(code.len()) } else { relax_backend::rir::split_unwind_info(&code) };
-                let code = code[..unwind.code_len].to_vec();
+                let code = &code[..unwind.code_len];
                 let u = &mut *up;
                 let te = cpu_ns();
                 let o3_group = if blob { None } else { crate::invalid::group_of(u, id, 0, &inlined) };

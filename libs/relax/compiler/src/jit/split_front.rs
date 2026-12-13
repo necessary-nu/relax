@@ -642,14 +642,19 @@ impl BackWork {
             let cg = with_loop_counters(cg, lc);
             let mut env = env;
             env.opt_regs &= !rir.baseline;
-            compile_watch(Some((&format!("codegen {}", cg.name), relax_codegen::opt::inst_count(&cg))));
+            let watched = compile_watch_active();
+            if watched {
+                compile_watch(Some((&format!("codegen {}", cg.name), relax_codegen::opt::inst_count(&cg))));
+            }
             let mps = crate::memstat::peak_start();
             let c = crate::memstat::tagged(crate::memstat::Tag::Codegen, || {
                 let _arena = crate::zone_alloc::job("back-end job", runtime.burst_arena);
                 relax_codegen::native::compile(options, &cg, &env).map(copied_out)
             });
             crate::memstat::note_big("codegen", &cg.name, mps, || cg_shape(&cg));
-            compile_watch(None);
+            if watched {
+                compile_watch(None);
+            }
             let c = c?;
             let a = now();
             let frame = (c.frame_size, slot_bytes(&cg));

@@ -25,6 +25,39 @@ pub(super) fn code_as_now() -> Option<CodeKind> {
     CODE_AS.try_with(|c| c.get()).ok().flatten()
 }
 
+/// Extra `CodeTables` metadata carried into `install_code_refs` so callers like cached-install
+/// and `o3_first` don't acquire `u.code.write()` a second time immediately after install.
+pub(super) struct InstallMeta {
+    pub(super) id: u32,
+    pub(super) inlined: Option<Vec<u32>>,
+    pub(super) digest: Option<(Option<std::sync::Arc<crate::gate::CodeDigest>>, crate::gate::DigestOrigin)>,
+}
+
+pub(super) struct InstallMetaGuard(Option<InstallMeta>);
+
+pub(super) fn install_meta(
+    id: u32,
+    inlined: Option<Vec<u32>>,
+    digest: Option<(Option<std::sync::Arc<crate::gate::CodeDigest>>, crate::gate::DigestOrigin)>,
+) -> InstallMetaGuard {
+    let prev = INSTALL_META.try_with(|c| c.borrow_mut().replace(InstallMeta { id, inlined, digest })).ok().flatten();
+    InstallMetaGuard(prev)
+}
+
+impl Drop for InstallMetaGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        let _ = INSTALL_META.try_with(|c| *c.borrow_mut() = prev);
+    }
+}
+
+pub(super) fn take_install_meta(id: u32) -> Option<InstallMeta> {
+    INSTALL_META.try_with(|c| {
+        let mut g = c.borrow_mut();
+        if g.as_ref().is_some_and(|m| m.id == id) { g.take() } else { None }
+    }).ok().flatten()
+}
+
 /// What one code body references, read off the relocations that linked those exact bytes: the
 /// slots it calls or names (a call, a callable address, a table word), of those the ones whose
 /// callable address it takes (a fn pointer it makes), the data objects it names (their `syms`
@@ -768,12 +801,54 @@ pub(super) unsafe fn write_bytes(addr: u64, b: &[u8]) {
 
 impl Unit {
     /// Whether `code` would link anywhere in the code area (O3 checks before installing).
+    /// Checks relocation bounds and reachability read-only without copying or double-linking `code`.
     pub fn link_check(&self, code: &[u8], relocs: &[relax_backend::rir::RelocAt]) -> bool {
-        let mut c = code.to_vec();
+        use relax_backend::rir::RelocKind;
         let lo = self.code_next.load(Ordering::Relaxed);
-        // a branch out of reach gets a veneer next to the code when it is placed
-        let near = |_: relax_backend::rir::RelocKind, _: u64, pc: u64| Some(pc);
-        relax_backend::rir::link_with(&mut c, lo, relocs, &|r| self.env.reloc_value(r), &near).is_ok() && relax_backend::rir::link_with(&mut c, self.exec_base + self.exec_size - 16, relocs, &|r| self.env.reloc_value(r), &near).is_ok()
+        let hi = self.exec_base + self.exec_size - 16;
+        let len = code.len();
+        for r in relocs {
+            if r.kind == RelocKind::Note {
+                continue;
+            }
+            let at = r.at as usize;
+            let v = self.env.reloc_value(r.target);
+            let ok = match r.kind {
+                RelocKind::Note => true,
+                RelocKind::A64CoverageBit { bit, words } => {
+                    bit < 64
+                        && words != 0
+                        && words < (1 << 25)
+                        && at % 4 == 0
+                        && at + words as usize * 4 <= len
+                        && code.get(at..at + 4).is_some_and(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) == 0xD503_201F)
+                }
+                RelocKind::Pool64 => at + 8 <= len,
+                // Out-of-reach branches get a nearby veneer when placed, so only the 4-byte slot needs to fit.
+                RelocKind::X64Branch32 | RelocKind::A64Branch26 | RelocKind::A64AddLo12 => at + 4 <= len,
+                RelocKind::X64Rel32 => {
+                    at + 4 <= len && [lo, hi].into_iter().all(|base| {
+                        let d = v.wrapping_sub(base + at as u64 + 4) as i64;
+                        d >= i32::MIN as i64 && d <= i32::MAX as i64
+                    })
+                }
+                RelocKind::A64Adrp => {
+                    at + 4 <= len && [lo, hi].into_iter().all(|base| {
+                        let pc = base + at as u64;
+                        let d = ((v & !0xfff) as i64).wrapping_sub((pc & !0xfff) as i64) >> 12;
+                        d >= -(1 << 20) && d < (1 << 20)
+                    })
+                }
+                RelocKind::A64LdrLo12X => at + 4 <= len && (v & 7) == 0,
+                RelocKind::A64LdrUImm12X => at + 4 <= len && (v & 7) == 0 && v < 4096 * 8,
+                RelocKind::Imm32 => at + 4 <= len && v <= u32::MAX as u64,
+                RelocKind::A64MovzMovk => at + 8 <= len && v <= u32::MAX as u64,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
     }
 
     /// Links `code` to run at `at`, branches out of reach through veneers (`veneer`).
@@ -785,13 +860,22 @@ impl Unit {
     /// entry, a thunk past an arm64 `bl`'s 128 MB): the last veneer placed for `target` while it is
     /// in reach, else a new one from the code area, which is next to the code being linked.
     pub(crate) fn veneer(&self, kind: relax_backend::rir::RelocKind, target: u64, pc: u64) -> Option<u64> {
-        let mut m = self.veneers.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&v) = m.get(&target) {
-            if relax_backend::rir::branch_reaches(kind, pc, v) {
-                return Some(v);
+        {
+            let m = self.veneers.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&v) = m.get(&target) {
+                if relax_backend::rir::branch_reaches(kind, pc, v) {
+                    return Some(v);
+                }
             }
         }
+        // Emit veneer and flush icache outside `self.veneers` so concurrent linkers do not stall on it.
         let v = self.emit_code(&x64::veneer(target), "relax::veneer");
+        let mut m = self.veneers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&existing) = m.get(&target) {
+            if relax_backend::rir::branch_reaches(kind, pc, existing) {
+                return Some(existing);
+            }
+        }
         crate::zone_alloc::kept_with(|| m.insert(target, v));
         Some(v)
     }
@@ -851,12 +935,24 @@ impl Unit {
         }
     }
 
+    /// Copies `code` directly into the writable code alias at `at` and links relocations in place
+    /// before flushing the instruction cache (avoids allocating an intermediate `code.to_vec()`).
+    fn write_linked_at(&self, at: u64, code: &[u8], relocs: &[relax_backend::rir::RelocAt]) -> Result<(), String> {
+        let mut res = Ok(());
+        unsafe {
+            os::mem::fill_code(at, code.len(), |dst| {
+                dst.copy_from_slice(code);
+                res = self.link_code(dst, at, relocs);
+            });
+        }
+        res?;
+        crate::coverage::installed(self, at, relocs);
+        Ok(())
+    }
+
     pub(crate) fn emit_linked(&self, code: &[u8], relocs: &[relax_backend::rir::RelocAt]) -> Result<u64, String> {
         let at = self.code_bump(WIN_CODE, code.len() as u64, code_start_align());
-        let mut c = code.to_vec();
-        self.link_code(&mut c, at, relocs)?;
-        unsafe { os::mem::write_code(at, &c) };
-        crate::coverage::installed(self, at, relocs);
+        self.write_linked_at(at, code, relocs)?;
         Ok(at)
     }
 
@@ -883,10 +979,7 @@ impl Unit {
             h.0 = at + need;
             at
         };
-        let mut c = code.to_vec();
-        self.link_code(&mut c, at, relocs)?;
-        unsafe { os::mem::write_code(at, &c) };
-        crate::coverage::installed(self, at, relocs);
+        self.write_linked_at(at, code, relocs)?;
         Ok(at)
     }
 
@@ -895,10 +988,7 @@ impl Unit {
         let Some(g) = g else { return self.emit_linked(code, relocs) };
         // a chunk is page-aligned and page-sized: no other code shares its pages
         let at = crate::invalid::alloc(self, g, code.len() as u64, code_start_align(), |size, page| self.code_bump(WIN_GROUPS, size, page))?;
-        let mut c = code.to_vec();
-        self.link_code(&mut c, at, relocs)?;
-        unsafe { os::mem::write_code(at, &c) };
-        crate::coverage::installed(self, at, relocs);
+        self.write_linked_at(at, code, relocs)?;
         Ok(at)
     }
 
@@ -1362,15 +1452,14 @@ impl Unit {
     /// aligned enough gave one constant two symbols in one build order and one in another).
     pub fn data_dedup(&self, b: &[u8], align: u64) -> u64 {
         let align = align.max(1);
+        let probe = RoSliceKey { ptr: b.as_ptr(), len: b.len(), align };
         let mut m = self.lit_data.lock().unwrap_or_else(|e| e.into_inner());
-        let key = (b.to_vec(), align);
-        if let Some(&a) = m.get(&key) {
-            return a;
+        if let Some(existing) = m.get(&probe) {
+            return existing.ptr as u64;
         }
         let _k = crate::zone_alloc::kept();
-        let key = key.clone();
         let a = self.data(b, align, crate::syms::DataKind::Bytes);
-        m.insert(key, a);
+        m.insert(RoSliceKey { ptr: a as *const u8, len: b.len(), align });
         a
     }
 

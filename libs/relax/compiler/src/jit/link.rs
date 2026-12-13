@@ -789,7 +789,10 @@ impl Unit {
             let entry = self.entry(id);
             self.exec_note(id, crate::exec_profile::CALL);
             self.exec_event(id, "call");
-            compile_watch(Some((&format!("running initializer {}", self.prog.def_path(d)), 0)));
+            let watched = compile_watch_active();
+            if watched {
+                compile_watch(Some((&format!("running initializer {}", self.prog.def_path(d)), 0)));
+            }
             r = {
                 let _scope = ConstEvalScope::enter(&self.prog, d, limited);
                 let r = unsafe { call_jit_initializer(self as *mut Unit, entry, buf) };
@@ -797,7 +800,9 @@ impl Unit {
                 note_native_steps(&self.prog, d);
                 r
             };
-            compile_watch(None);
+            if watched {
+                compile_watch(None);
+            }
             // a compile the code reached was cancelled (a nested request blocked by an earlier
             // one): no value and no error -- the request is cancelled here, in Rust frames
             if BUSY_PENDING.with(|b| b.replace(false)) {

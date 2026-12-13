@@ -63,6 +63,10 @@ pub fn track_for_verbose() {
 /// The native run window uses the existing atomically published item slots.
 pub fn track_for_host() { TRACK.store(true, Ordering::Relaxed); }
 
+/// Whether TUI item tracking is active.
+#[inline]
+pub fn tracking() -> bool { TRACK.load(Ordering::Relaxed) }
+
 pub fn current_item() -> Option<String> {
     let loading = LOADING.lock().unwrap_or_else(|e| e.into_inner()).0.clone();
     if !loading.is_empty() { Some(loading) } else { longest_item().map(|(name, _)| name) }

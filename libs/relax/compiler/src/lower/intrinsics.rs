@@ -552,46 +552,77 @@ impl<'a> Lcx<'a> {
             "forget" => self.unit(),
             "copy_nonoverlapping" => {
                 // byte copy loop: n * size bytes
-                let src = leaf(self, 0);
-                let dst = leaf(self, 1);
-                let n = leaf(self, 2);
                 let (sz, al) = elem(self);
                 let stride = crate::layout::round_up(sz, al) as i64;
-                let bytes = self.f.vreg(Cls::I);
-                self.emit(Inst::IBinI(IOp::Mul, U64, bytes, n[0], stride));
-                let rt = self.u.rs.memcpy;
-                self.emit(Inst::Call(Callee::Host(rt), vec![dst[0], src[0], bytes], Vec::new()));
+                if stride != 0 {
+                    let src = leaf(self, 0);
+                    let dst = leaf(self, 1);
+                    let n = leaf(self, 2);
+                    let bytes = self.f.vreg(Cls::I);
+                    self.emit(Inst::IBinI(IOp::Mul, U64, bytes, n[0], stride));
+                    let rt = self.u.rs.memcpy;
+                    self.emit(Inst::Call(Callee::Host(rt), vec![dst[0], src[0], bytes], Vec::new()));
+                }
                 self.unit()
             }
             "copy" | "write_bytes" => {
                 // memmove(dst, src, n * size) / memset(dst, b, n * size)
                 let (sz, al) = elem(self);
                 let stride = crate::layout::round_up(sz, al) as i64;
-                let n = leaf(self, 2);
-                let bytes = self.f.vreg(Cls::I);
-                self.emit(Inst::IBinI(IOp::Mul, U64, bytes, n[0], stride));
-                if name == "copy" {
-                    let src = leaf(self, 0);
-                    let dst = leaf(self, 1);
-                    let rt = self.u.rs.memmove;
-                    self.emit(Inst::Call(Callee::Host(rt), vec![dst[0], src[0], bytes], Vec::new()));
-                } else {
-                    let dst = leaf(self, 0);
-                    let b = leaf(self, 1);
-                    let rt = self.u.rs.memset;
-                    self.emit(Inst::Call(Callee::Host(rt), vec![dst[0], b[0], bytes], Vec::new()));
+                if stride != 0 {
+                    let n = leaf(self, 2);
+                    let bytes = self.f.vreg(Cls::I);
+                    self.emit(Inst::IBinI(IOp::Mul, U64, bytes, n[0], stride));
+                    if name == "copy" {
+                        let src = leaf(self, 0);
+                        let dst = leaf(self, 1);
+                        let rt = self.u.rs.memmove;
+                        self.emit(Inst::Call(Callee::Host(rt), vec![dst[0], src[0], bytes], Vec::new()));
+                    } else {
+                        let dst = leaf(self, 0);
+                        let b = leaf(self, 1);
+                        let rt = self.u.rs.memset;
+                        self.emit(Inst::Call(Callee::Host(rt), vec![dst[0], b[0], bytes], Vec::new()));
+                    }
                 }
                 self.unit()
             }
             "zeroed" => {
                 let g = g0?;
                 let l = self.layout(g);
-                let slot = self.new_slot_for(g);
-                let z = self.iconst(0);
-                let n = self.iconst(l.size as i64);
-                let rt = self.u.rs.memset;
-                self.emit(Inst::Call(Callee::Host(rt), vec![slot, z, n], Vec::new()));
-                self.load_val(slot, 0, g)
+                if let Some(leaves) = &l.leaves {
+                    let mut v = SmallVRegs::default();
+                    for lf in leaves {
+                        let d = self.f.vreg(lf.cls);
+                        match lf.cls {
+                            Cls::I => self.emit(Inst::Iconst(d, 0)),
+                            c => self.emit(Inst::Fconst(d, 0, c == Cls::F64)),
+                        }
+                        v.push(d);
+                    }
+                    Val::L(v)
+                } else {
+                    let slot = self.new_slot_for(g);
+                    if l.size == 0 {
+                        // ZST: nothing to zero
+                    } else if l.size <= 64 {
+                        let z = self.iconst(0);
+                        let mut off = 0u32;
+                        for width in [8u8, 4, 2, 1] {
+                            let w = u32::from(width);
+                            while off + w <= l.size {
+                                self.emit(Inst::Store(Mem::Int(width, false), slot, off as i32, z));
+                                off += w;
+                            }
+                        }
+                    } else {
+                        let z = self.iconst(0);
+                        let n = self.iconst(l.size as i64);
+                        let rt = self.u.rs.memset;
+                        self.emit(Inst::Call(Callee::Host(rt), vec![slot, z, n], Vec::new()));
+                    }
+                    Val::M(slot, 0)
+                }
             }
             // rustc_codegen_llvm (intrinsic black_box): the value goes to the result's place and
             // an empty asm block takes its address with a memory clobber (a ZST: the clobber

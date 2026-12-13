@@ -52,13 +52,13 @@ use crate::program::ImportUses;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use relax_types::lint::par_each;
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 #[cfg(test)]
 use std::cell::Cell;
 
 /// A definition's stable identity, with name and kind narrowing the expensive key comparisons.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct DefEntry {
     /// The defining crate's identity, independent of the order crates were loaded.
     krate: u128,
@@ -131,7 +131,7 @@ impl<'a> DefIndex<'a> {
                 for (i, def) in self.prog.defs.iter().enumerate() { by_crate[def.krate as usize].push(DefId(i as u32)); }
                 by_crate
             });
-            let mut names: HashMap<(Sym, u32), Bucket> = HashMap::new();
+            let mut names: HashMap<(Sym, u32), Bucket> = HashMap::default();
             for &d in &by_crate[krate as usize] {
                 let def = self.prog.def(d);
                 names.entry((def.name, def_kind_code(&def.kind))).or_default().defs.push(d);
@@ -142,7 +142,7 @@ impl<'a> DefIndex<'a> {
         // (the initialiser asks the index nothing, so no cell waits on itself)
         let keys = bucket.keys.get_or_init(|| {
             let of: Vec<u128> = bucket.defs.iter().map(|&d| def_key_in(self.prog, self.tcx, self.idents, &mut memo.keys, &mut memo.files, d)).collect();
-            let mut only = HashMap::with_capacity(of.len());
+            let mut only = HashMap::with_capacity_and_hasher(of.len(), Default::default());
             for (&key, &d) in of.iter().zip(&bucket.defs) { only.entry(key).and_modify(|x| *x = None).or_insert(Some(d)); }
             Keys { of, only }
         });
@@ -228,7 +228,7 @@ pub(crate) struct FactTable<'i, 'a> {
     sym_indices: HashMap<String, u32>,
     /// A stored table's definitions by identity (`extend`), used again where they resolve to the
     /// definition named.
-    def_at: HashMap<(u128, String, u32, u128), u32>,
+    def_at: HashMap<DefEntry, u32>,
     /// A stored table's modules by their definition's index (`extend`).
     module_at: HashMap<u32, u32>,
 }
@@ -239,9 +239,9 @@ impl<'i, 'a> FactTable<'i, 'a> {
     pub(crate) fn new(index: &'i DefIndex<'a>) -> FactTable<'i, 'a> {
         FactTable {
             index, table: Table::default(), memo: Memo::default(),
-            def_indices: HashMap::new(), module_indices: HashMap::new(),
-            crate_indices: HashMap::new(), sym_indices: HashMap::new(),
-            def_at: HashMap::new(), module_at: HashMap::new(),
+            def_indices: HashMap::default(), module_indices: HashMap::default(),
+            crate_indices: HashMap::default(), sym_indices: HashMap::default(),
+            def_at: HashMap::default(), module_at: HashMap::default(),
         }
     }
 
@@ -251,7 +251,7 @@ impl<'i, 'a> FactTable<'i, 'a> {
     pub(crate) fn extend(stored: &FactResolver<'i, 'a>) -> FactTable<'i, 'a> {
         let table = Table::clone(&stored.table);
         let mut t = FactTable::new(stored.index);
-        t.def_at = table.defs.iter().enumerate().rev().map(|(i, e)| ((e.krate, e.name.clone(), e.kind, e.key), i as u32)).collect();
+        t.def_at = table.defs.iter().enumerate().rev().map(|(i, e)| (e.clone(), i as u32)).collect();
         t.module_at = table.modules.iter().enumerate().rev().map(|(i, &d)| (d, i as u32)).collect();
         t.crate_indices = table.crates.iter().enumerate().rev().map(|(i, &k)| (k, i as u32)).collect();
         t.sym_indices = table.syms.iter().enumerate().rev().map(|(i, s)| (s.clone(), i as u32)).collect();
@@ -281,7 +281,7 @@ impl FactCodec for FactTable<'_, '_> {
         let got = (|| {
             let e = self.index.entry(d, &mut self.memo)?;
             if self.index.resolve(&e, &mut self.memo) != Some(d) { return None; }
-            if let Some(&i) = self.def_at.get(&(e.krate, e.name.clone(), e.kind, e.key)) { return Some(i); }
+            if let Some(&i) = self.def_at.get(&e) { return Some(i); }
             let i = u32::try_from(self.table.defs.len()).ok()?;
             self.table.defs.push(e);
             Some(i)
@@ -383,12 +383,12 @@ impl<'i, 'a> FactResolver<'i, 'a> {
         for _ in 0..r.u32()? { table.crates.push(r.u128()?); }
         for _ in 0..r.u32()? { table.syms.push(r.str()?); }
         *bytes = r.0;
-        Some(FactResolver { index, table: Arc::new(table), memo: Memo::default(), resolved_defs: HashMap::new(), resolved_syms: HashMap::new() })
+        Some(FactResolver { index, table: Arc::new(table), memo: Memo::default(), resolved_defs: HashMap::default(), resolved_syms: HashMap::default() })
     }
 
     /// A resolver of the same table for another worker.
     fn fork(&self) -> FactResolver<'i, 'a> {
-        FactResolver { index: self.index, table: self.table.clone(), memo: Memo::default(), resolved_defs: HashMap::new(), resolved_syms: HashMap::new() }
+        FactResolver { index: self.index, table: self.table.clone(), memo: Memo::default(), resolved_defs: HashMap::default(), resolved_syms: HashMap::default() }
     }
 }
 
@@ -494,7 +494,7 @@ struct Encoded<'i, 'a> {
 fn encode_blobs<'i, 'a>(index: &'i DefIndex<'a>, blobs: &[Encode<'_, 'i, 'a>]) -> Vec<Encoded<'i, 'a>> {
     let warm: Vec<Vec<&BodyFacts>> = blobs.iter().flat_map(|b| slices(b.facts).map(|s| s.iter().map(|x| x.1).collect()).chain(b.items.map(|f| vec![f]))).collect();
     par_each(&warm, |facts| {
-        let mut keys = WarmKeys { index, memo: Memo::default(), seen: HashSet::new() };
+        let mut keys = WarmKeys { index, memo: Memo::default(), seen: HashSet::default() };
         let mut scratch = Vec::new();
         for f in facts.iter() {
             scratch.clear();
@@ -549,7 +549,7 @@ pub(crate) struct Stood {
 
 impl Stood {
     /// `bodies`: the owners whose body verdicts are replayed.
-    pub(crate) fn holds(&self, prog: &Program, d: DefId, bodies: &HashSet<DefId>) -> bool {
+    pub(crate) fn holds<S: std::hash::BuildHasher>(&self, prog: &Program, d: DefId, bodies: &std::collections::HashSet<DefId, S>) -> bool {
         !d.is_body_local() && (d.0 as usize) < self.known && self.replay[prog.def(d).krate as usize] && holding_fn(prog, d).is_none_or(|f| bodies.contains(&f))
     }
 }
@@ -572,7 +572,7 @@ impl ItemPhase {
         relax_types::body_facts::replayed_items(Vec::new());
         ItemPhase {
             replay: vec![false; prog.crates.len()], record: vec![false; prog.crates.len()],
-            dirty: prog.crates.iter().map(|_| AtomicBool::new(false)).collect(), uses: Mutex::new(Vec::new()), live: HashSet::new(), known: prog.defs.len(),
+            dirty: prog.crates.iter().map(|_| AtomicBool::new(false)).collect(), uses: Mutex::new(Vec::new()), live: HashSet::default(), known: prog.defs.len(),
         }
     }
 
@@ -605,7 +605,7 @@ impl ItemPhase {
         }
         // the definitions every check checks: closures, anonymous constants and opaque types,
         // what holds an anonymous constant, and what a hole body's text defines
-        let mut holders = HashSet::new();
+        let mut holders = HashSet::default();
         let judged = |k: u32| p.replay[k as usize] || p.record[k as usize];
         for (i, def) in prog.defs.iter().enumerate() {
             if !judged(def.krate) { continue; }
@@ -821,18 +821,18 @@ impl Bodies {
     pub(crate) fn load(reuse: &mut crate::check_reuse::Reuse, prog: &Program, tcx: &Tcx, fresh: &[u32]) -> Bodies {
         let t0 = std::time::Instant::now();
         let mut b = Bodies {
-            verify: reuse.verifying(), write: reuse.writes(), blobs: Vec::new(), owners: HashMap::new(),
-            replayed: HashSet::new(), expand: HashSet::new(), iface: HashSet::new(), expected: HashMap::new(), fresh: Vec::new(), checked: vec![false; prog.crates.len()],
+            verify: reuse.verifying(), write: reuse.writes(), blobs: Vec::new(), owners: HashMap::default(),
+            replayed: HashSet::default(), expand: HashSet::default(), iface: HashSet::default(), expected: HashMap::default(), fresh: Vec::new(), checked: vec![false; prog.crates.len()],
             items_stored: Vec::new(), items_found: Vec::new(), slot: vec![None; prog.crates.len()], stats: Stats::default(),
         };
         for &c in reuse.checked() { b.checked[c as usize] = true; }
         for &c in fresh {
             let Some(key) = reuse.body_base(prog, c) else { continue };
             b.slot[c as usize] = Some(b.blobs.len());
-            b.blobs.push(Blob { krate: c, key, raw: Vec::new(), table: (0, 0), entries: HashMap::new() });
+            b.blobs.push(Blob { krate: c, key, raw: Vec::new(), table: (0, 0), entries: HashMap::default() });
         }
         // the blobs whose late inputs stand
-        let mut late_memo: HashMap<(String, u8, String), u128> = HashMap::new();
+        let mut late_memo: HashMap<(String, u8, String), u128> = HashMap::default();
         let keys: Vec<u128> = b.blobs.iter().map(|x| x.key).collect();
         for (blob, raw) in b.blobs.iter_mut().zip(reuse.body_blobs(&keys)) {
             let Some(raw) = raw else { continue };
@@ -875,7 +875,7 @@ impl Bodies {
         // length, a const argument), through the closures that hold it: its value can be the line
         // it is on with no byte of the body changed, so such a body's key takes its place when
         // its text can read one. (An item a body defines has the body's offset in its text hash.)
-        let mut has_anon_const: HashSet<DefId> = HashSet::new();
+        let mut has_anon_const: HashSet<DefId> = HashSet::default();
         for def in prog.defs.iter() {
             if def.kind != DefKind::AnonConst || slot.get(def.krate as usize).copied().flatten().is_none() { continue; }
             let mut at = def.parent;
@@ -911,7 +911,7 @@ impl Bodies {
             }).collect::<Vec<_>>()
         }).into_iter().flatten().collect();
         // two owners of one stable identity: neither is stored (a verdict names no other's facts)
-        let mut seen: HashMap<(usize, u128), usize> = HashMap::new();
+        let mut seen: HashMap<(usize, u128), usize> = HashMap::default();
         for k in &keyed { *seen.entry((k.1, k.2)).or_default() += 1; }
         let keyed: Vec<_> = keyed.into_iter().filter(|k| seen[&(k.1, k.2)] == 1).collect();
         b.expand = keyed.iter().filter(|k| k.4).map(|k| k.0).collect();
@@ -962,10 +962,10 @@ impl Bodies {
     /// replayed: each one's stored verdict against its check, the differences described (a
     /// verdict that lacked a use is how a report would have been false), and its facts stored
     /// anew, as a checked owner's.
-    pub(crate) fn rechecked(&mut self, prog: &Program, tcx: &Tcx, idents: &[u128], facts: &[(DefId, BodyFacts)], unclean: &HashSet<DefId>, again: &[DefId]) -> Vec<String> {
+    pub(crate) fn rechecked<S: std::hash::BuildHasher>(&mut self, prog: &Program, tcx: &Tcx, idents: &[u128], facts: &[(DefId, BodyFacts)], unclean: &std::collections::HashSet<DefId, S>, again: &[DefId]) -> Vec<String> {
         let mut out = Vec::new();
         let none = BodyFacts::default();
-        let mut by_blob: HashMap<usize, Vec<DefId>> = HashMap::new();
+        let mut by_blob: HashMap<usize, Vec<DefId>> = HashMap::default();
         let index = DefIndex::new(prog, tcx, idents);
         for &d in again {
             if self.replayed.remove(&d) { by_blob.entry(self.owners[&d].0).or_default().push(d); }
@@ -1018,7 +1018,7 @@ impl Bodies {
     /// facts of each fresh owner whose check was clean (`unclean`: the others) and that hold no
     /// position, to store. Verify mode: each against its stored verdict; the differences, as the
     /// check's internal errors.
-    pub(crate) fn collect(&mut self, prog: &Program, facts: &[(DefId, BodyFacts)], unclean: &HashSet<DefId>) -> Vec<String> {
+    pub(crate) fn collect<S: std::hash::BuildHasher + Sync>(&mut self, prog: &Program, facts: &[(DefId, BodyFacts)], unclean: &std::collections::HashSet<DefId, S>) -> Vec<String> {
         let mut out = Vec::new();
         let mut owners: Vec<DefId> = self.owners.keys().copied().filter(|d| !self.replayed.contains(d)).collect();
         owners.sort_unstable();
@@ -1169,7 +1169,7 @@ fn parse_blob(p: &[u8]) -> Option<Parsed> {
     let lo = at(&r);
     r.take(n)?;
     let table = (lo, lo + n);
-    let mut entries = HashMap::new();
+    let mut entries = HashMap::default();
     for _ in 0..r.u32()? {
         let key = r.u128()?;
         let n = r.u32()? as usize;

@@ -75,7 +75,7 @@ use crate::cache::CheckNode;
 use crate::check_order::{Entry, GroupAt, Out, Phase, Stage};
 use crate::program::{Program, NO_DEF};
 use crate::sip::Sip128;
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 const VERSION: u32 = 9;
@@ -613,10 +613,10 @@ impl Digests {
         if missing.is_empty() { return; }
         let want: Vec<_> = missing.iter().flat_map(|&c| self.crates[c].files.iter().copied()).collect();
         // (file, store key) of the files a crate's digests are stored by; their hits
-        let keyed: HashMap<usize, u128> = if ds.store.is_none() && !ds.write { HashMap::new() } else {
+        let keyed: HashMap<usize, u128> = if ds.store.is_none() && !ds.write { HashMap::default() } else {
             want.iter().filter_map(|&f| Some((f, (*self.keys.get(f)?)?))).collect()
         };
-        let mut stored: HashMap<usize, (std::sync::Arc<crate::cache::FileDigest>, u128)> = HashMap::new();
+        let mut stored: HashMap<usize, (std::sync::Arc<crate::cache::FileDigest>, u128)> = HashMap::default();
         for (&f, &key) in &keyed {
             if let Some((d, extra)) = ds.summaries.read(ds.store, Some(key), KIND_FILE_DIGEST, ds.keep, crate::cache::FileDigest::decode) {
                 stored.insert(f, (std::sync::Arc::new(d), extra));
@@ -628,7 +628,7 @@ impl Digests {
         if std::env::var_os("RELAX_CHECK_TIMES").is_some() && !keyed.is_empty() {
             eprintln!("relax check: file digests by file: {} from the store, {} computed", stored.len(), compute.iter().filter(|f| keyed.contains_key(f)).count());
         }
-        let mut computed: HashMap<usize, (std::sync::Arc<crate::cache::FileDigest>, u128)> = HashMap::new();
+        let mut computed: HashMap<usize, (std::sync::Arc<crate::cache::FileDigest>, u128)> = HashMap::default();
         for (f, extra) in compute.into_iter().zip(extras) {
             let Some(d) = digests[f].take() else { continue };
             if let Some(&key) = keyed.get(&f).filter(|_| ds.write) {
@@ -1015,7 +1015,7 @@ impl Reuse {
                 summaries.new.push(crate::pack::NewEntry { key, kind: KIND_IFACE, payload: ifaces[c].to_le_bytes().to_vec() });
             }
         }
-        let mut deep: HashMap<u32, u128> = HashMap::new();
+        let mut deep: HashMap<u32, u128> = HashMap::default();
         let keys: Vec<u128> = checked.iter().zip(&closures).map(|(&c, closure)| {
             let ci = &prog.crates[c as usize];
             let mut h = Sip128::new();
@@ -1089,7 +1089,7 @@ impl Reuse {
                 if r.iface_of[c] { r.table_stored[c] = store.has_entry(table_key(r.idents[c], r.ifaces[c]), KIND_TABLE); }
             }
             let by_ident: HashMap<u128, u32> = r.idents.iter().enumerate().map(|(c, &i)| (i, c as u32)).collect();
-            let mut late_memo: HashMap<(String, u8, String), u128> = HashMap::new();
+            let mut late_memo: HashMap<(String, u8, String), u128> = HashMap::default();
             // verdicts checked against interfaces that changed since: (j, verdict, the changed
             // (crate, interface it saw))
             let mut changed: Vec<(usize, Verdict, Vec<(u32, u128)>)> = Vec::new();
@@ -1266,7 +1266,7 @@ impl Reuse {
             if verbose { eprintln!("relax check: verdicts not stored: sites accepted only in relaxed Rust"); }
             return;
         }
-        let mut by_path: HashMap<&str, u32> = HashMap::new();
+        let mut by_path: HashMap<&str, u32> = HashMap::default();
         for (f, p) in prog.file_paths.iter().enumerate() {
             if let Some(&c) = prog.file_crate.get(f) { by_path.entry(p.as_str()).or_insert(c); }
         }
@@ -1378,7 +1378,7 @@ impl Reuse {
     fn late_of<'a>(&self, prog: &Program, j: usize, late: &'a [(String, u8, String, u128)]) -> Vec<&'a (String, u8, String, u128)> {
         let name_of = |d: u32| prog.syms.str(prog.crates[d as usize].name);
         let mut full: HashSet<&str> = std::iter::once(name_of(self.checked[j])).collect();
-        let (mut unchecked, mut other) = (HashSet::new(), HashSet::new());
+        let (mut unchecked, mut other) = (HashSet::default(), HashSet::default());
         for &d in &self.closures[j] {
             if prog.crates[d as usize].proc_macro {
                 full.insert(name_of(d));
@@ -1588,7 +1588,7 @@ impl Reuse {
     pub(crate) fn record_std_clean(&mut self, key: u128, prog: &Program, std: &[u32]) {
         if !self.write || self.verify || crate::check::audit_dir().is_some() || !self.std_inputs_covered(prog, std)
             || relax_types::borrowck::relaxed_pending() || crate::relaxed::pending() { return; }
-        let mut names = HashSet::new();
+        let mut names = HashSet::default();
         for &k in std {
             for d in std::iter::once(k).chain(crate::check::dependency_closure(prog, k)) {
                 names.insert(prog.syms.str(prog.crates[d as usize].name));
@@ -1657,7 +1657,7 @@ impl Dirty {
     /// that applies to types its self type does not name (a blanket impl, one for a primitive, a
     /// reference or an alias) its trait's name, its items' names, its trait's arguments' names
     /// and (`traits`: the trait definitions of those trait names are dirty) the trait's items'.
-    fn mark(&mut self, keys: &[u64], wide: &[u64], named_head: bool, aliases: &HashSet<u64>, traits: &mut crate::fxhash::HashSet<u64>) -> bool {
+    fn mark(&mut self, keys: &[u64], wide: &[u64], named_head: bool, aliases: &std::collections::HashSet<u64>, traits: &mut crate::fxhash::HashSet<u64>) -> bool {
         let mut grew = false;
         for &m in keys { grew |= self.names.insert(m); }
         if !wide.is_empty() && (!named_head || keys.iter().any(|k| aliases.contains(k))) {
@@ -1672,7 +1672,7 @@ impl Dirty {
     fn of(prog: &Program, r: &mut Reuse, store: &crate::store::Store, changed: &[(usize, Verdict, Vec<(u32, u128)>)], trace: bool) -> Dirty {
         let t0 = std::time::Instant::now();
         let n = prog.crates.len();
-        let mut d = Dirty { unknown: HashSet::new(), coarse: vec![false; n], names: Default::default() };
+        let mut d = Dirty { unknown: HashSet::default(), coarse: vec![false; n], names: Default::default() };
         let user = crate::cache::user_names(prog);
         let mut pairs: Vec<(u32, u128)> = changed.iter().flat_map(|x| x.2.iter().copied()).filter(|p| p.0 != u32::MAX).collect();
         pairs.sort_unstable();
@@ -1713,7 +1713,7 @@ impl Dirty {
                 now[c as usize] = Some(v);
             }
             let mut done: Vec<Vec<bool>> = now.iter().map(|v| vec![false; v.as_ref().map_or(0, Vec::len)]).collect();
-            let mut closures: HashMap<usize, Vec<u32>> = HashMap::new();
+            let mut closures: HashMap<usize, Vec<u32>> = HashMap::default();
             loop {
                 passes += 1;
                 let mut grew = false;
@@ -1804,9 +1804,8 @@ pub(crate) struct Early {
     path: PathBuf,
     key: u128,
     write: bool,
-    /// the certificate's inputs: a record is stored only when the check's files are these
-    inputs: HashMap<String, u128>,
-    n_probes: usize,
+    /// the certificate retained by handle; its path lookup map is built lazily only on `record()`
+    cert: std::sync::Arc<crate::cache::StoredFrontGraph>,
     /// this checkout's anchors (a record's places are read under them)
     anchors: crate::dirs::Anchors,
 }
@@ -1847,7 +1846,7 @@ impl Early {
         for (p, e) in &cert.probes { anchors.hash_anchored(&mut h, p); h.u8(*e as u8); }
         let path = crate::dirs::relax_dir().join("cache").join(format!("check-early-{:016x}.rcs", cert.identity as u64));
         Some(Early {
-            path, key: h.finish128(), write: mode == crate::cache::Mode::On, inputs: cert.inputs.iter().cloned().collect(), n_probes: cert.probes.len(),
+            path, key: h.finish128(), write: mode == crate::cache::Mode::On, cert,
             anchors,
         })
     }
@@ -1862,7 +1861,7 @@ impl Early {
         });
         let current = found.filter(|r| r.late.iter().all(|(c, k, name, h)| late_current(c, *k, name, *h)));
         if times {
-            eprintln!("relax check: early record ({} inputs, {} probes): {}", self.inputs.len(), self.n_probes, if current.is_some() { "current" } else { "none" });
+            eprintln!("relax check: early record ({} inputs, {} probes): {}", self.cert.inputs.len(), self.cert.probes.len(), if current.is_some() { "current" } else { "none" });
         }
         let r = current?;
         if self.write { crate::store::stamp_used_throttled(&r.stores, &early_stamp_path(&self.path), EARLY_STAMP_INTERVAL); }
@@ -1874,7 +1873,9 @@ impl Early {
     /// again could have changed since).
     pub(crate) fn record(&self, reuse: &Reuse, texts: &[String], verbose: bool) {
         if !self.write { return; }
-        if let Some((p, _)) = reuse.files.iter().find(|(p, x)| self.inputs.get(p) != Some(x)) {
+        let mut inputs: HashMap<&str, u128> = HashMap::with_capacity_and_hasher(self.cert.inputs.len(), Default::default());
+        for (p, x) in &self.cert.inputs { inputs.insert(p.as_str(), *x); }
+        if let Some((p, _)) = reuse.files.iter().find(|(p, x)| inputs.get(p.as_str()) != Some(x)) {
             if verbose { eprintln!("relax check: early record not stored: {} is not the certificate's", p); }
             return;
         }

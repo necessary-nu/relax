@@ -550,7 +550,7 @@ pub(super) unsafe fn tail_nocapture_facts(up: *mut Unit, id: u32, func: &mut rel
     if targets.is_empty() {
         return;
     }
-    let (mut memo, mut reads) = (Vec::new(), Vec::new());
+    let (mut memo, mut reads) = (crate::fxhash::HashMap::default(), Vec::new());
     // a call that returns the address it got makes its result one: ask again with what is known
     for _ in 0..4 {
         let d = relax_backend::tail::frame_derived(f, &reach);
@@ -595,12 +595,12 @@ pub(super) fn host_nocapture(u: &Unit, s: relax_backend::rir::Sym) -> bool {
 /// it, and the bytes it touches through it -- `Extent`), from its RIR (`rir`; None: not known, it
 /// may), calls it passes the pointer to asked in turn `depth` deep. The bodies read go to `reads`
 /// (dependencies of the asking body).
-pub(super) unsafe fn known_nocapture(up: *mut Unit, c: u32, k: usize, depth: u32, rir: &dyn Fn(u32) -> Option<std::sync::Arc<relax_backend::rir::Func>>, memo: &mut Vec<(u32, usize, Option<(bool, relax_backend::rir::Extent)>)>, reads: &mut Vec<u32>) -> Option<(bool, relax_backend::rir::Extent)> {
-    if let Some(&(_, _, v)) = memo.iter().find(|x| x.0 == c && x.1 == k) {
+pub(super) unsafe fn known_nocapture(up: *mut Unit, c: u32, k: usize, depth: u32, rir: &dyn Fn(u32) -> Option<std::sync::Arc<relax_backend::rir::Func>>, memo: &mut crate::fxhash::HashMap<(u32, usize), Option<(bool, relax_backend::rir::Extent)>>, reads: &mut Vec<u32>) -> Option<(bool, relax_backend::rir::Extent)> {
+    if let Some(&v) = memo.get(&(c, k)) {
         return v;
     }
     // asked while its own answer is open (recursion): it may keep it
-    memo.push((c, k, None));
+    memo.insert((c, k), None);
     let v = match rir(c) {
         Some(r) => {
             reads.push(c);
@@ -617,9 +617,7 @@ pub(super) unsafe fn known_nocapture(up: *mut Unit, c: u32, k: usize, depth: u32
         }
         None => None,
     };
-    if let Some(e) = memo.iter_mut().find(|x| x.0 == c && x.1 == k) {
-        e.2 = v;
-    }
+    memo.insert((c, k), v);
     v
 }
 
@@ -809,7 +807,15 @@ impl Flat<'_> {
         }).collect();
         reads.extend_from_slice(&read);
         crate::zone_alloc::kept_with(|| {
-            FLAT_NOCAP.lock().unwrap_or_else(|e| e.into_inner()).insert((c, k), FlatAnswer { epoch, reads: stamped.clone(), answer });
+            const FLAT_NOCAP_CAP: usize = 65_536;
+            let mut m = FLAT_NOCAP.lock().unwrap_or_else(|e| e.into_inner());
+            if m.len() >= FLAT_NOCAP_CAP && !m.contains_key(&(c, k)) {
+                m.retain(|_, v| v.epoch == epoch);
+                if m.len() >= FLAT_NOCAP_CAP {
+                    m.clear();
+                }
+            }
+            m.insert((c, k), FlatAnswer { epoch, reads: stamped.clone(), answer });
         });
         answer
     }
@@ -1204,18 +1210,41 @@ pub(super) unsafe fn collect_ip_summaries(up: *mut Unit, asks: &[u32]) -> (Vec<(
         // built again with run-time checks the body read here lacks: its summary is not kept,
         // nor one that stood on it
         let unverified = |c: u32| u.fns[c as usize].unverified.load(Ordering::Relaxed);
-        let mut stale: Vec<u32> = solved.iter().map(|x| x.0).filter(|&c| unverified(c)).collect();
-        if !stale.is_empty() {
-            while let Some(c) = solved.iter().map(|x| x.0).find(|c| !stale.contains(c) && solved.iter().any(|x| x.0 == *c && x.2.iter().any(|d| stale.contains(d)))) {
-                stale.push(c);
+        let mut stale: crate::fxhash::HashSet<u32> = Default::default();
+        let mut work: Vec<u32> = Vec::new();
+        for (c, _, _) in &solved {
+            if unverified(*c) && stale.insert(*c) {
+                work.push(*c);
             }
         }
+        if !work.is_empty() {
+            let mut rev: crate::fxhash::HashMap<u32, Vec<u32>> = Default::default();
+            for (c, _, inputs) in &solved {
+                if !stale.contains(c) {
+                    for &d in inputs {
+                        rev.entry(d).or_default().push(*c);
+                    }
+                }
+            }
+            while let Some(d) = work.pop() {
+                if let Some(users) = rev.get(&d) {
+                    for &c in users {
+                        if stale.insert(c) {
+                            work.push(c);
+                        }
+                    }
+                }
+            }
+        }
+        let mut solved_map: crate::fxhash::HashMap<u32, relax_backend::rir::IpSummary> =
+            crate::fxhash::HashMap::with_capacity_and_hasher(solved.len(), Default::default());
         for (c, s, inputs) in &solved {
             if stale.contains(c) {
                 continue;
             }
             // (a slot whose RIR was replaced meanwhile keeps its summary: the same source, read
             // from the body it had)
+            solved_map.insert(*c, *s);
             u.ip_summaries.set(*c, *s);
             u.ip_summaries.note_inputs(*c, inputs);
         }
@@ -1224,7 +1253,7 @@ pub(super) unsafe fn collect_ip_summaries(up: *mut Unit, asks: &[u32]) -> (Vec<(
             if stale.contains(&c) || unverified(c) {
                 continue;
             }
-            let s = solved.iter().find(|x| x.0 == c).map(|x| x.1).or_else(|| take.known.get(&c).copied());
+            let s = solved_map.get(&c).copied().or_else(|| take.known.get(&c).copied());
             if let Some(s) = s.filter(|s| s.has_facts()) {
                 sums.push((c, s));
             }
@@ -1258,7 +1287,7 @@ pub(super) unsafe fn o3_nocapture_facts(up: *mut Unit, id: u32, asks: &[(u32, u3
             }
         }
     };
-    let (mut memo, mut reads) = (Vec::new(), Vec::new());
+    let (mut memo, mut reads) = (crate::fxhash::HashMap::default(), Vec::new());
     let mut facts = Vec::new();
     for &(c, k) in asks {
         if let Some((returns, ext)) = known_nocapture(up, c, k as usize, 3, &have, &mut memo, &mut reads) {
@@ -1716,11 +1745,16 @@ pub(super) fn tier0_codegen_rir<'a>(options: &crate::options::Options, rir: &'a 
 
 pub(super) fn opt_pipeline(options: &crate::options::Options, func: &mut relax_backend::rir::Func, ro: Option<relax_backend::passes::RoReader>, cfg: &relax_codegen::opt::OptCfg, relayout: bool, full: bool, nounwind: &dyn Fn(u32) -> bool) {
     let _mem = crate::memstat::tag(crate::memstat::Tag::Opt);
-    compile_watch(Some((&func.name, relax_codegen::opt::inst_count(func))));
+    let watched = compile_watch_active();
+    if watched {
+        compile_watch(Some((&func.name, relax_codegen::opt::inst_count(func))));
+    }
     let mps = crate::memstat::peak_start();
     opt_pipeline_inner(options, func, ro, cfg, relayout, full, nounwind);
     crate::memstat::note_big("opt", &func.name, mps, || cg_shape(func));
-    compile_watch(None);
+    if watched {
+        compile_watch(None);
+    }
 }
 
 pub(super) fn opt_pipeline_inner(options: &crate::options::Options, func: &mut relax_backend::rir::Func, ro: Option<relax_backend::passes::RoReader>, cfg: &relax_codegen::opt::OptCfg, relayout: bool, full: bool, nounwind: &dyn Fn(u32) -> bool) {

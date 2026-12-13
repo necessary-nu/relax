@@ -108,6 +108,9 @@ pub struct FnEntry {
     /// `noalias` dropped, no promotion and no inlining into verified code until the verdict is clean
     /// (`Unit::refresh_verified`).
     pub unverified: AtomicBool,
+    /// SPEC-V: `UNVERIFIED_IN` holds entries for this root slot (avoids locking/scanning `UNVERIFIED_IN`
+    /// on ordinary verified O3 installs).
+    pub has_unverified_in: AtomicBool,
     /// Relaxed Rust D3: the slot's RIR was lowered with its verdict's run-time disjoint-index checks.
     pub d3_lowered: AtomicBool,
     /// a startup-image slot (or a callee its image code inlined): it ran in an earlier session, so
@@ -509,6 +512,95 @@ pub(crate) mod settle_rebuild;
 /// forwards, kept_old/kept_at, tier-1 state, stats, errors and the scalars/addresses. COMPILER arena: prog, tcx, lay, bodies,
 /// old_bodies, coro_*, spec_cached, the unwind/unpin/cycle/core-path memos, const_failed, cache,
 /// front, ctfe_fn_bodies, query_errors, reload_*, closure_owners.
+/// Stack-allocated key for `Unit::core_path_cache` so `core_path` hits never allocate a `String`.
+#[derive(Clone, Debug)]
+pub enum CorePathKey {
+    Inline([u8; 96], u8),
+    Heap(Box<str>),
+}
+
+impl CorePathKey {
+    pub fn from_parts(path: &[&str]) -> Self {
+        let len: usize = path.iter().map(|s| s.len()).sum::<usize>() + path.len().saturating_sub(1) * 2;
+        if len <= 96 {
+            let mut buf = [0u8; 96];
+            let mut pos = 0;
+            for (i, p) in path.iter().enumerate() {
+                if i > 0 {
+                    buf[pos] = b':';
+                    buf[pos + 1] = b':';
+                    pos += 2;
+                }
+                buf[pos..pos + p.len()].copy_from_slice(p.as_bytes());
+                pos += p.len();
+            }
+            CorePathKey::Inline(buf, len as u8)
+        } else {
+            CorePathKey::Heap(path.join("::").into_boxed_str())
+        }
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            CorePathKey::Inline(buf, len) => &buf[..*len as usize],
+            CorePathKey::Heap(s) => s.as_bytes(),
+        }
+    }
+}
+
+impl PartialEq for CorePathKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl Eq for CorePathKey {}
+
+impl std::hash::Hash for CorePathKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_bytes().hash(state);
+    }
+}
+
+/// Key indexing immutable read-only bytes in `Unit`'s `ro` bump region (zero heap copies).
+pub(crate) struct RoSliceKey {
+    pub(crate) ptr: *const u8,
+    pub(crate) len: usize,
+    pub(crate) align: u64,
+}
+
+// SAFETY: stored keys point strictly to immutable bytes in `Unit`'s `ro` region (live for the
+// lifetime of `Unit`); probe keys live only for the duration of a single `get` under the mutex.
+unsafe impl Send for RoSliceKey {}
+unsafe impl Sync for RoSliceKey {}
+
+impl RoSliceKey {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        if self.len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(self.ptr, self.len) } }
+    }
+}
+
+impl PartialEq for RoSliceKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.align == other.align && self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for RoSliceKey {}
+
+impl std::hash::Hash for RoSliceKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+        self.align.hash(state);
+    }
+}
+
 pub struct Unit {
     /// the run's session: never replaced (a settle rebuild replaces `prog`), so any thread reads it
     /// without a front read (`unit_session`)
@@ -685,7 +777,7 @@ pub struct Unit {
     /// `makepad check` (eval_items): the check-mode interpreter's verdicts on the checked crates'
     /// constants and statics, computed ahead on the pool; check_initializer takes each
     pub interp_ahead: std::collections::HashMap<DefId, relax_types::const_eval::interp::Checked>,
-    pub core_path_cache: crate::conc::MemoMap<String, Option<DefId>>,
+    pub core_path_cache: crate::conc::MemoMap<CorePathKey, Option<DefId>>,
     /// `T: Unpin` answers (noalias on `&mut T` params needs it)
     unpin_cache: crate::conc::MemoMap<TyId, bool>,
     pub errors: Vec<String>,
@@ -743,7 +835,7 @@ pub struct Unit {
     /// the report the lean point printed (`code_lean`)
     lean_report: std::sync::OnceLock<String>,
     /// branch veneers in the code area by target (`Unit::veneer`): the last one placed for each
-    pub(crate) veneers: relax_session::sync::Mutex<HashMap<u64, u64>>,
+    pub(crate) veneers: relax_session::sync::Mutex<crate::fxhash::HashMap<u64, u64>>,
     /// the slots' entry thunks between their table word and their body word (init_slot_target:
     /// the live harness's entry marks, an aux unit's plain thunks), in address order: (start,
     /// len, slot, marked). A profile, backtrace or fault report names them (`entry_thunk_at`)
@@ -754,8 +846,8 @@ pub struct Unit {
     hot_code: relax_session::sync::Mutex<(u64, u64)>,
     data_next: AtomicU64,
     /// (bytes, align) of str / byte-string / C-string literals and promoted constants -> their
-    /// one read-only copy
-    lit_data: relax_session::sync::Mutex<crate::fxhash::HashMap<(Vec<u8>, u64), u64>>,
+    /// one read-only copy (keys point directly into the immutable `ro` region)
+    lit_data: relax_session::sync::Mutex<crate::fxhash::HashSet<RoSliceKey>>,
     data_end: u64,
     /// immutable data range (consts, literals): loads from it fold at compile time
     pub ro_base: u64,
@@ -849,6 +941,9 @@ thread_local! {
     /// The kind of the code this thread installs next (set by the install path that knows it:
     /// `code_as`); index_code records it with the body.
     static CODE_AS: std::cell::Cell<Option<CodeKind>> = const { std::cell::Cell::new(None) };
+    /// Optional extra `CodeTables` metadata (inlined slots + digest) for the next install of slot `id`
+    /// so `install_code_refs` records it in the same `u.code.write()` acquisition.
+    static INSTALL_META: std::cell::RefCell<Option<InstallMeta>> = const { std::cell::RefCell::new(None) };
 }
 
 // ------------------------------------------------------------ OS memory
@@ -2039,7 +2134,7 @@ static DEVIRT_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// answer, and the CPU ns spent
 static FLAT_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-static FLAT_NOCAP: std::sync::LazyLock<relax_session::sync::Mutex<HashMap<(u32, u32), FlatAnswer>>> = std::sync::LazyLock::new(|| relax_session::sync::Mutex::new(HashMap::new()));
+static FLAT_NOCAP: std::sync::LazyLock<relax_session::sync::Mutex<crate::fxhash::HashMap<(u32, u32), FlatAnswer>>> = std::sync::LazyLock::new(|| relax_session::sync::Mutex::new(Default::default()));
 
 /// Inlining + the passes after it, from a preparation alone (no unit access: callable
 /// without the lock). Returns the optimised RIR and the inlined call sites (callee, rule).
@@ -2058,22 +2153,37 @@ fn optimize_rir_inner(options: &crate::options::Options, id: u32, prep: Prep) ->
     let _census_opt = relax_codegen::exec_census::phase(4);
     let Prep { func, cfg, callees, ro, relayout, name, deferred, facts } = prep;
     debug_assert!(deferred.is_empty());
+    let callee_idx: Option<crate::fxhash::HashMap<u32, usize>> = (callees.len() > 8).then(|| callees.iter().enumerate().map(|(i, x)| (x.0, i)).collect());
+    let lookup_callee = |c: u32| -> Option<(*const relax_backend::rir::Func, u8)> {
+        let i = match &callee_idx {
+            Some(m) => *m.get(&c)?,
+            None => callees.iter().position(|x| x.0 == c)?,
+        };
+        let x = &callees[i];
+        Some((&*x.1 as *const relax_backend::rir::Func, x.2))
+    };
+    let facts_true: Option<crate::fxhash::HashSet<u32>> = (facts.len() > 8).then(|| facts.iter().filter(|x| x.1).map(|x| x.0).collect());
+    let fact_is_true = |c: u32| -> bool {
+        match &facts_true {
+            Some(s) => s.contains(&c),
+            None => facts.iter().any(|x| x.0 == c && x.1),
+        }
+    };
     if func.baseline {
         let mut func = func;
         if !facts.is_empty() {
-            relax_codegen::opt::demote_invokes(&mut func, &|c| facts.iter().any(|x| x.0 == c && x.1));
+            relax_codegen::opt::demote_invokes(&mut func, &fact_is_true);
             func.nounwind_inputs = facts;
         }
         let mut inlined = Vec::new();
         if cfg.inline && !callees.is_empty() {
-            let get = |c: u32| -> Option<(*const relax_backend::rir::Func, u8)> { callees.iter().find(|x| x.0 == c).map(|x| (&*x.1 as *const relax_backend::rir::Func, x.2)) };
             let ti = relax_backend::stats::pass_clock();
             // Candidates can be baseline bodies too: conservatively keep their unwind edges.
             use relax_codegen::opt::{inline_calls, inline_calls_hop1, InlineLimits};
             inlined = if baseline_leaf_only(options) {
-                inline_calls_hop1(options, &mut func, id, &get, &|_| false, &InlineLimits::baseline_leaf())
+                inline_calls_hop1(options, &mut func, id, &lookup_callee, &|_| false, &InlineLimits::baseline_leaf())
             } else {
-                inline_calls(options, &mut func, id, &get, &|_| false, &InlineLimits::baseline())
+                inline_calls(options, &mut func, id, &lookup_callee, &|_| false, &InlineLimits::baseline())
             };
             relax_backend::stats::pass_time(5, ti);
             note_provisional_candidates(&mut func, &callees);
@@ -2090,13 +2200,12 @@ fn optimize_rir_inner(options: &crate::options::Options, id: u32, prep: Prep) ->
     let mut capture = None;
     let result = queries.optimize(id, func, &mut |func, nounwind| {
         // the candidates' answers, and the tail-shaped invokes' (tail_nounwind_facts)
-        let known = |c: u32| nounwind(c) || facts.iter().any(|x| x.0 == c && x.1);
+        let known = |c: u32| nounwind(c) || fact_is_true(c);
         let nounwind: &dyn Fn(u32) -> bool = &known;
         let mut inlined = Vec::new();
         if cfg.inline {
-            let get = |c: u32| -> Option<(*const relax_backend::rir::Func, u8)> { callees.iter().find(|x| x.0 == c).map(|x| (&*x.1 as *const relax_backend::rir::Func, x.2)) };
             let ti = relax_backend::stats::pass_clock();
-            inlined = relax_codegen::opt::inline_calls(options, func, id, &get, nounwind, &o1_inline_limits(options, &func.name));
+            inlined = relax_codegen::opt::inline_calls(options, func, id, &lookup_callee, nounwind, &o1_inline_limits(options, &func.name));
             relax_backend::stats::pass_time(5, ti);
         }
         static HIST_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2154,13 +2263,9 @@ pub static INLINE_STATE: [AtomicU64; 30] = [const { AtomicU64::new(0) }; 30];
 /// RELAX_COMPILE_WATCH=<seconds>: a watcher thread prints every optimisation that has been
 /// running longer than that (function, instructions, thread) -- finds a compile that does not
 /// finish without a debugger.
-pub fn compile_watch(what: Option<(&str, usize)>) {
-    match &what {
-        Some((n, _)) => crate::tui::item_begin(n),
-        None => crate::tui::item_end(),
-    }
+fn compile_watch_secs() -> u64 {
     static ON: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let secs = *ON.get_or_init(|| {
+    *ON.get_or_init(|| {
         let s = std::env::var("RELAX_COMPILE_WATCH").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
         if s > 0 {
             { let _k = crate::zone_alloc::kept();
@@ -2190,7 +2295,20 @@ pub fn compile_watch(what: Option<(&str, usize)>) {
             }
         }
         s
-    });
+    })
+}
+
+#[inline]
+pub fn compile_watch_active() -> bool {
+    crate::tui::tracking() || compile_watch_secs() > 0
+}
+
+pub fn compile_watch(what: Option<(&str, usize)>) {
+    match &what {
+        Some((n, _)) => crate::tui::item_begin(n),
+        None => crate::tui::item_end(),
+    }
+    let secs = compile_watch_secs();
     if secs > 0 {
         WATCH_LAST.store(os::thread::current(), Ordering::Relaxed);
         // the OS thread id: std::thread::current() panics during TLS teardown (key_dtor compiles)
@@ -2716,7 +2834,7 @@ static TWIN_USERS: std::sync::LazyLock<relax_session::sync::Mutex<HashMap<(usize
 
 /// inspect why-tier: (unit, slot) -> how its last installed O3 build ended (its kept callees by
 /// state and what builds it again), written at the install
-static O3_BUILD_NOTES: std::sync::LazyLock<relax_session::sync::Mutex<HashMap<(usize, u32), String>>> = std::sync::LazyLock::new(Default::default);
+static O3_BUILD_NOTES: std::sync::LazyLock<relax_session::sync::Mutex<crate::fxhash::HashMap<(usize, u32), String>>> = std::sync::LazyLock::new(Default::default);
 
 /// SPEC-V: (unit, callee, root): O3 builds of `root` left `callee` out of the snapshot while it was
 /// unverified (never inlined before its verdict): `root` is built again once it is verified
@@ -2939,7 +3057,7 @@ fn profiled_heat() {
         if (*rec.add(3)).load(Ordering::Acquire) != T_QUEUED {
             return false;
         }
-        let work = e.counters.iter().zip(e.weights).map(|(c, w)| c.load(Ordering::Relaxed).saturating_mul(*w as u64)).fold(0, u64::saturating_add);
+        let work = e.counters.iter().zip(e.weights.iter()).map(|(c, w)| c.load(Ordering::Relaxed).saturating_mul(*w as u64)).fold(0, u64::saturating_add);
         tier_charge(rec, work.saturating_sub(e.work) / WORK_PER_UNIT);
         e.work = work;
         true
@@ -4075,7 +4193,7 @@ pub(crate) unsafe fn reset_statics() {
     reset(&OWNER_LOWERS, [const { [const { AtomicU64::new(0) }; 2] }; 5]);
     reset(&PREP_SHARED, PrepSharedCache::new());
     reset(&BODY_STAMPS, BodyStampsCache::new());
-    reset(&FLAT_NOCAP, std::sync::LazyLock::new(|| relax_session::sync::Mutex::new(HashMap::new())));
+    reset(&FLAT_NOCAP, std::sync::LazyLock::new(|| relax_session::sync::Mutex::new(Default::default())));
     reset(&FLAT_STATS, [const { AtomicU64::new(0) }; 4]);
     reset(&DEVIRT_STATS, [const { AtomicU64::new(0) }; 5]);
     reset(&AHEAD_O3_ON, AtomicBool::new(false));
