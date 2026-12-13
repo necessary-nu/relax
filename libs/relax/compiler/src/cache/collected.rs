@@ -830,7 +830,7 @@ impl FrontImages {
             phase("Tcx prefix retained");
             if session.options.verbose { eprintln!("relax collected: retained {} crates; rebuilding {} changed/dependent crates", prefix, pre.len() - prefix); }
             // the crates loaded after them find these as their dependencies (full_deps)
-            *self.retained.lock().unwrap() = graph.crates[..prefix].iter().map(|((name, _, _), fp)| (name.clone(), *fp)).collect();
+            *self.retained.lock().unwrap() = RetainedDeps::from_entries(graph.crates[..prefix].iter().map(|((name, _, _), fp)| (name.clone(), *fp)).collect());
             *self.retained_proc.lock().unwrap() = graph.crates[..prefix].iter().enumerate().filter(|(k, _)| prog.crates.get(*k).is_some_and(|c| c.proc_macro))
                 .map(|(_, ((name, _, _), fp))| (name.clone(), *fp)).collect();
         }

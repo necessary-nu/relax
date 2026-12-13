@@ -64,9 +64,112 @@ pub fn anchored(path: &str) -> std::borrow::Cow<'_, str> {
     anchor_in(path, anchors()).map_or(std::borrow::Cow::Borrowed(path), std::borrow::Cow::Owned)
 }
 
+/// Hashes the same length and bytes as `h.str(&anchored(path))`, directly from slices.
+pub fn hash_anchored(h: &mut crate::sip::Sip128, path: &str) {
+    hash_anchored_in(anchors(), h, path);
+}
+
 /// The absolute anchor locations as one key input (the worktree).
 pub fn anchors_key() -> u128 {
-    key_of(anchors())
+    static KEY: OnceLock<u128> = OnceLock::new();
+    *KEY.get_or_init(|| key_of(anchors()))
+}
+
+fn hash_anchored_in(dirs: &[(&'static str, String)], h: &mut crate::sip::Sip128, path: &str) {
+    // Most inputs are already normalized absolute paths. Their relative tail is one slice.
+    if path.starts_with('/') && !path.contains('\\')
+        && path[1..].split('/').all(|c| !matches!(c, "" | "." | "..")) {
+        if let Some((tag, dir)) = dirs.iter().map(|(tag, dir)| (*tag, dir.as_str()))
+            .filter(|(_, dir)| crate::vfs::is_under_normalized(path, dir))
+            .max_by_key(|(_, dir)| dir.len()) {
+            let rel = path[dir.len()..].trim_start_matches('/');
+            h.u64((tag.len() + 2 + rel.len()) as u64);
+            h.u8(0); h.write(tag.as_bytes()); h.u8(0); h.write(rel.as_bytes());
+        } else { h.str(path); }
+        return;
+    }
+
+    // Match the root spelling of vfs::normalize_path, including verbatim Windows paths.
+    fn split_root(mut p: &str) -> (&str, &str) {
+        let sep = |b| matches!(b, b'/' | b'\\');
+        let drive = |s: &str| s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && s.as_bytes().get(1) == Some(&b':');
+        let b = p.as_bytes();
+        if b.len() >= 4 && sep(b[0]) && sep(b[1]) && b[2] == b'?' && sep(b[3]) {
+            let v = &p[4..];
+            if v.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("UNC")) && v.as_bytes().get(3).copied().is_some_and(sep) {
+                return ("//", &v[4..]);
+            }
+            if drive(v) { p = v; }
+        }
+        let b = p.as_bytes();
+        if drive(p) {
+            let end = if b.get(2).copied().is_some_and(sep) { 3 } else { 2 };
+            return p.split_at(end);
+        }
+        if b.first().copied().is_some_and(sep) {
+            if b.get(1).copied().is_some_and(sep) { return ("//", &p[2..]); }
+            return ("/", &p[1..]);
+        }
+        ("", p)
+    }
+    let (root, rest) = split_root(path);
+    let mut root_bytes = [0; 3];
+    for (out, b) in root_bytes.iter_mut().zip(root.bytes()) {
+        *out = if b == b'\\' { b'/' } else { b.to_ascii_lowercase() };
+    }
+    let root = &root_bytes[..root.len()];
+    let rooted = root.ends_with(b"/");
+    let floor = if root == b"//" { 2 } else { 0 };
+    // With parent components, look ahead from a component to see whether a later '..'
+    // cancels it. Only the exceptional prefix before the last '..' needs that scan.
+    let parent_end = rest.rmatch_indices("..").next().map_or(0, |(i, _)| i + 2);
+    let mut components = rest.split(['/', '\\']);
+    let mut depth = 0usize;
+    let mut consumed = 0;
+    let parts = std::iter::from_fn(move || {
+        while let Some(p) = components.next() {
+            consumed += p.len() + 1;
+            match p {
+                "" | "." => continue,
+                ".." => {
+                    if depth > floor { depth -= 1; }
+                    else if !rooted { return Some(p); }
+                    continue;
+                }
+                _ => depth += 1,
+            }
+            if depth > floor && consumed < parent_end {
+                let mut nested = 0;
+                let popped = components.clone().any(|q| match q {
+                    ".." if nested == 0 => true,
+                    ".." => { nested -= 1; false }
+                    "." | "" => false,
+                    _ => { nested += 1; false }
+                });
+                if popped { continue; }
+            }
+            return Some(p);
+        }
+        None
+    });
+    let found = dirs.iter().map(|(tag, dir)| (*tag, dir.as_str())).filter_map(|(tag, dir)| {
+        let (prefix, tail) = split_root(dir);
+        if prefix.as_bytes() != root { return None; }
+        let mut relative = parts.clone();
+        for c in tail.split('/').filter(|c| !c.is_empty()) {
+            if relative.next() != Some(c) { return None; }
+        }
+        Some((dir.len(), tag, relative))
+    }).max_by_key(|(len, _, _)| *len);
+    let Some((_, tag, relative)) = found else { h.str(path); return };
+    let len = relative.clone().map(|p| p.len() + 1).sum::<usize>().saturating_sub(1);
+    h.u64((tag.len() + 2 + len) as u64);
+    h.u8(0); h.write(tag.as_bytes()); h.u8(0);
+    for (i, p) in relative.enumerate() {
+        if i != 0 { h.u8(b'/'); }
+        h.write(p.as_bytes());
+    }
 }
 
 fn key_of(anchors: &[(&'static str, String)]) -> u128 {
@@ -170,99 +273,7 @@ impl Anchors {
 
     /// Hashes the same length and bytes as `str(anchored(path))`, directly from slices.
     pub fn hash_anchored(&self, h: &mut crate::sip::Sip128, path: &str) {
-        // Most inputs are already normalized absolute paths. Their relative tail is one slice.
-        if path.starts_with('/') && !path.contains('\\')
-            && path[1..].split('/').all(|c| !matches!(c, "" | "." | "..")) {
-            if let Some((tag, dir)) = self.dirs().filter(|(_, dir)| crate::vfs::is_under_normalized(path, dir))
-                .max_by_key(|(_, dir)| dir.len()) {
-                let rel = path[dir.len()..].trim_start_matches('/');
-                h.u64((tag.len() + 2 + rel.len()) as u64);
-                h.u8(0); h.write(tag.as_bytes()); h.u8(0); h.write(rel.as_bytes());
-            } else { h.str(path); }
-            return;
-        }
-
-        // Match the root spelling of vfs::normalize_path, including verbatim Windows paths.
-        fn split_root(mut p: &str) -> (&str, &str) {
-            let sep = |b| matches!(b, b'/' | b'\\');
-            let drive = |s: &str| s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-                && s.as_bytes().get(1) == Some(&b':');
-            let b = p.as_bytes();
-            if b.len() >= 4 && sep(b[0]) && sep(b[1]) && b[2] == b'?' && sep(b[3]) {
-                let v = &p[4..];
-                if v.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("UNC")) && v.as_bytes().get(3).copied().is_some_and(sep) {
-                    return ("//", &v[4..]);
-                }
-                if drive(v) { p = v; }
-            }
-            let b = p.as_bytes();
-            if drive(p) {
-                let end = if b.get(2).copied().is_some_and(sep) { 3 } else { 2 };
-                return p.split_at(end);
-            }
-            if b.first().copied().is_some_and(sep) {
-                if b.get(1).copied().is_some_and(sep) { return ("//", &p[2..]); }
-                return ("/", &p[1..]);
-            }
-            ("", p)
-        }
-        let (root, rest) = split_root(path);
-        let mut root_bytes = [0; 3];
-        for (out, b) in root_bytes.iter_mut().zip(root.bytes()) {
-            *out = if b == b'\\' { b'/' } else { b.to_ascii_lowercase() };
-        }
-        let root = &root_bytes[..root.len()];
-        let rooted = root.ends_with(b"/");
-        let floor = if root == b"//" { 2 } else { 0 };
-        // With parent components, look ahead from a component to see whether a later '..'
-        // cancels it. Only the exceptional prefix before the last '..' needs that scan.
-        let parent_end = rest.rmatch_indices("..").next().map_or(0, |(i, _)| i + 2);
-        let mut components = rest.split(['/', '\\']);
-        let mut depth = 0usize;
-        let mut consumed = 0;
-        let parts = std::iter::from_fn(move || {
-            while let Some(p) = components.next() {
-                consumed += p.len() + 1;
-                match p {
-                    "" | "." => continue,
-                    ".." => {
-                        if depth > floor { depth -= 1; }
-                        else if !rooted { return Some(p); }
-                        continue;
-                    }
-                    _ => depth += 1,
-                }
-                if depth > floor && consumed < parent_end {
-                    let mut nested = 0;
-                    let popped = components.clone().any(|q| match q {
-                        ".." if nested == 0 => true,
-                        ".." => { nested -= 1; false }
-                        "." | "" => false,
-                        _ => { nested += 1; false }
-                    });
-                    if popped { continue; }
-                }
-                return Some(p);
-            }
-            None
-        });
-        let found = self.dirs().filter_map(|(tag, dir)| {
-            let (prefix, tail) = split_root(dir);
-            if prefix.as_bytes() != root { return None; }
-            let mut relative = parts.clone();
-            for c in tail.split('/').filter(|c| !c.is_empty()) {
-                if relative.next() != Some(c) { return None; }
-            }
-            Some((dir.len(), tag, relative))
-        }).max_by_key(|(len, _, _)| *len);
-        let Some((_, tag, relative)) = found else { h.str(path); return };
-        let len = relative.clone().map(|p| p.len() + 1).sum::<usize>().saturating_sub(1);
-        h.u64((tag.len() + 2 + len) as u64);
-        h.u8(0); h.write(tag.as_bytes()); h.u8(0);
-        for (i, p) in relative.enumerate() {
-            if i != 0 { h.u8(b'/'); }
-            h.write(p.as_bytes());
-        }
+        hash_anchored_in(&self.dirs, h, path);
     }
 
     /// The path an anchored spelling names under these anchors: its anchor's folder, then the

@@ -2640,7 +2640,7 @@ impl Cache {
         h.u128(crate::dirs::anchors_key());
         h.u32(crate::image::VERSION);
         h.u128(crate::codegen_id::front_id());
-        h.str(&crate::dirs::anchored(path));
+        crate::dirs::hash_anchored(&mut h, path);
         h.u128(source_hash);
         h.finish128()
     }
@@ -2653,7 +2653,7 @@ impl Cache {
         h.u128(crate::dirs::anchors_key());
         h.u32(crate::image::VERSION);
         h.u128(crate::codegen_id::front_id());
-        h.str(&crate::dirs::anchored(path));
+        crate::dirs::hash_anchored(&mut h, path);
         h.u128(source_hash);
         h.finish128()
     }
@@ -10442,6 +10442,181 @@ pub struct BootFrontReport {
     pub failure_reason: Option<String>,
 }
 
+/// Batched builder for `Cache::front_key` and `Cache::front_part_key` that seeds the domain and
+/// process anchor/version/front-id prefix once and hashes anchored paths directly from slices.
+struct FrontKeyer {
+    main: Sip128,
+    part: Sip128,
+}
+
+impl FrontKeyer {
+    fn new() -> Self {
+        let anchors_key = crate::dirs::anchors_key();
+        let front_id = crate::codegen_id::front_id();
+        let seed = |domain: &str| {
+            let mut h = Sip128::new();
+            h.str(domain);
+            // the worktree: payloads still hold its absolute paths (Target B removes this per payload)
+            h.u128(anchors_key);
+            h.u32(crate::image::VERSION);
+            h.u128(front_id);
+            h
+        };
+        Self { main: seed("front"), part: seed("front-part") }
+    }
+
+    #[inline]
+    fn front_key(&self, path: &str, source_hash: u128) -> u128 {
+        let mut h = self.main.clone();
+        crate::dirs::hash_anchored(&mut h, path);
+        h.u128(source_hash);
+        h.finish128()
+    }
+
+    #[inline]
+    fn front_part_key(&self, path: &str, source_hash: u128) -> u128 {
+        let mut h = self.part.clone();
+        crate::dirs::hash_anchored(&mut h, path);
+        h.u128(source_hash);
+        h.finish128()
+    }
+
+    #[inline]
+    fn both(&self, path: &str, source_hash: u128) -> (u128, u128) {
+        (self.front_key(path, source_hash), self.front_part_key(path, source_hash))
+    }
+}
+
+const RETAINED_INDEX_THRESHOLD: usize = 16;
+
+/// Retained dependency fingerprints from a partial collected restore. Uses linear search for small
+/// sets and an `FxHashMap` index (`Some(fp)` = unique, `None` = ambiguous) above the threshold.
+#[derive(Default)]
+pub(super) struct RetainedDeps {
+    entries: Vec<(String, u128)>,
+    index: Option<FxHashMap<String, Option<u128>>>,
+}
+
+enum RetainedLookup {
+    Missing,
+    Unique(u128),
+    Ambiguous,
+}
+
+impl RetainedDeps {
+    pub(super) fn from_entries(entries: Vec<(String, u128)>) -> Self {
+        let index = (entries.len() > RETAINED_INDEX_THRESHOLD).then(|| {
+            let mut map: FxHashMap<String, Option<u128>> = FxHashMap::with_capacity_and_hasher(entries.len(), Default::default());
+            for (name, fp) in &entries {
+                map.entry(name.clone())
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(*fp));
+            }
+            map
+        });
+        Self { entries, index }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn lookup(&self, name: &str) -> RetainedLookup {
+        if let Some(index) = &self.index {
+            return match index.get(name) {
+                None => RetainedLookup::Missing,
+                Some(Some(fp)) => RetainedLookup::Unique(*fp),
+                Some(None) => RetainedLookup::Ambiguous,
+            };
+        }
+        let mut m = self.entries.iter().filter(|(n, _)| n == name);
+        match (m.next(), m.next()) {
+            (Some(&(_, fp)), None) => RetainedLookup::Unique(fp),
+            (None, _) => RetainedLookup::Missing,
+            _ => RetainedLookup::Ambiguous,
+        }
+    }
+}
+
+enum CandidateHead {
+    NoRecord,
+    DecodeFailed,
+    Ok(crate::crate_image::RecordHead),
+}
+
+struct CrateStoreEntry {
+    path: PathBuf,
+    store: Option<std::sync::Arc<Store>>,
+    modified: Option<std::time::SystemTime>,
+    head: std::sync::OnceLock<CandidateHead>,
+}
+
+impl CrateStoreEntry {
+    fn head(&self, name: &str, root: &str) -> &CandidateHead {
+        self.head.get_or_init(|| {
+            let Some(st) = &self.store else { return CandidateHead::NoRecord };
+            FrontImages::read_record_head(st, name, root)
+        })
+    }
+}
+
+trait PathHashKey {
+    fn pair(&self) -> (&str, u128);
+}
+
+impl PartialEq for dyn PathHashKey + '_ {
+    fn eq(&self, other: &Self) -> bool { self.pair() == other.pair() }
+}
+
+impl Eq for dyn PathHashKey + '_ {}
+
+impl std::hash::Hash for dyn PathHashKey + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) { self.pair().hash(state); }
+}
+
+#[derive(PartialEq, Eq)]
+struct OwnedPathHash(String, u128);
+
+impl std::hash::Hash for OwnedPathHash {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) { (self.0.as_str(), self.1).hash(state); }
+}
+
+impl PathHashKey for OwnedPathHash {
+    fn pair(&self) -> (&str, u128) { (&self.0, self.1) }
+}
+
+impl<'a> std::borrow::Borrow<dyn PathHashKey + 'a> for OwnedPathHash {
+    fn borrow(&self) -> &(dyn PathHashKey + 'a) { self }
+}
+
+struct RefPathHash<'a>(&'a str, u128);
+
+impl PathHashKey for RefPathHash<'_> {
+    fn pair(&self) -> (&str, u128) { (self.0, self.1) }
+}
+
+/// Appends any paths not already in `target` in first-seen order without duplicates.
+fn append_missing_paths<'a>(target: &mut Vec<String>, paths: impl ExactSizeIterator<Item = &'a str>) {
+    if target.len() <= 16 && paths.len() <= 16 {
+        for path in paths {
+            if !target.iter().any(|p| p == path) {
+                target.push(path.to_owned());
+            }
+        }
+        return;
+    }
+    let mut seen: FxHashSet<&str> = FxHashSet::with_capacity_and_hasher(target.len(), Default::default());
+    seen.extend(target.iter().map(String::as_str));
+    let mut missing: Vec<String> = Vec::new();
+    for path in paths {
+        if seen.insert(path) {
+            missing.push(path.to_owned());
+        }
+    }
+    drop(seen);
+    target.extend(missing);
+}
+
 #[derive(Default)]
 pub struct FrontImages {
     dir: PathBuf,
@@ -10450,6 +10625,9 @@ pub struct FrontImages {
     content_hashes: std::sync::atomic::AtomicU64,
     probes: relax_session::sync::Mutex<Option<HashMap<String, bool>>>,
     stores: relax_session::sync::Mutex<HashMap<crate::preload::CrateKey, PathBuf>>,
+    /// Candidate front stores (sorted newest-first) and lazily-decoded headers shared across
+    /// `selected_image` and `previous_files_of` during a single load (cleared in begin_load/end_load).
+    crate_stores: relax_session::sync::Mutex<FxHashMap<(String, String), std::sync::Arc<[CrateStoreEntry]>>>,
     certificate: relax_session::sync::Mutex<Option<std::sync::Arc<StoredFrontGraph>>>,
     /// the begun load's graph as read from its store (begin_load), certified or not: the restore and
     /// the demand plan's lookups read it once
@@ -10457,7 +10635,7 @@ pub struct FrontImages {
     begun: relax_session::sync::Mutex<Option<u128>>,
     /// the crates a partial collected restore kept (name, fingerprint): the crates loaded after
     /// them name them as dependencies (restore_collected, full_deps)
-    retained: relax_session::sync::Mutex<Vec<(String, u128)>>,
+    retained: relax_session::sync::Mutex<RetainedDeps>,
     /// of them, the proc-macro crates (CrateImages::retained_proc_macros)
     retained_proc: relax_session::sync::Mutex<Vec<(String, u128)>>,
     /// a reordered load's stored graph (load_order): the restore keeps its leading crates
@@ -10658,6 +10836,43 @@ impl FrontImages {
             })
         })
     }
+    fn read_record_head(st: &Store, name: &str, root: &str) -> CandidateHead {
+        let key = front_crate_key(name, root);
+        let Some(bytes) = st.sized_header(key, KIND_FRONT_CRATE) else {
+            return CandidateHead::NoRecord;
+        };
+        match crate::crate_image::decode_record_head(&bytes) {
+            Some(head) => CandidateHead::Ok(head),
+            None => CandidateHead::DecodeFailed,
+        }
+    }
+
+    /// Enumerates and opens `c`'s candidate front stores once per load, sorted newest-first, with
+    /// lazily decoded `RecordHead`s shared between `selected_image` and `previous_files_of`.
+    fn crate_store_entries(&self, c: &crate::preload::PreCrate) -> std::sync::Arc<[CrateStoreEntry]> {
+        let key = (c.name.clone(), c.root.clone());
+        if let Some(entries) = self.crate_stores.lock().unwrap().get(&key).cloned() {
+            return entries;
+        }
+        let prefix = format!("{}-", c.name);
+        let paths: Vec<_> = crate::store::stores_with_prefix(&self.dir, &prefix).into_iter()
+            .filter(|p| p.file_name().is_some_and(|n| n.len() == prefix.len() + 20)).collect();
+        let mut entries: Vec<CrateStoreEntry> = paths.into_iter().map(|path| {
+            let (store, modified) = match Store::open_unmarked(&path) {
+                Some(st) => {
+                    let modified = st.modified();
+                    (Some(std::sync::Arc::new(st)), modified)
+                }
+                None => (None, None),
+            };
+            CrateStoreEntry { path, store, modified, head: std::sync::OnceLock::new() }
+        }).collect();
+        entries.sort_by(|a, b| b.modified.cmp(&a.modified));
+        let entries: std::sync::Arc<[CrateStoreEntry]> = entries.into();
+        let mut cache = self.crate_stores.lock().unwrap();
+        cache.entry(key).or_insert_with(|| entries.clone()).clone()
+    }
+
     /// `why`: the last check reached (RELAX_BOOT_TRACE names it when the image is not used)
     /// Crate `c`'s image from the front store at `path`. Only a store whose image is taken is
     /// marked as used by this run (store.rs mark_used): the variants a scan rejects stay unused
@@ -10665,68 +10880,74 @@ impl FrontImages {
     fn candidate(&self, options: &crate::options::Options, c: &crate::preload::PreCrate, deps: &[u128], path: &std::path::Path, why: &std::cell::Cell<&'static str>, selection: Option<(u128, &[String])>) -> Option<crate::crate_image::CrateImage> {
         why.set("store open");
         let st = std::sync::Arc::new(Store::open_unmarked(path)?);
-        let r = self.candidate_of(options, c, deps, &st, why, selection);
+        let head = Self::read_record_head(&st, &c.name, &c.root);
+        let r = self.candidate_of_head(options, c, deps, &st, &head, why, selection);
         if r.is_some() {
             st.mark_used();
         }
         r
     }
 
-    fn candidate_of(&self, options: &crate::options::Options, c: &crate::preload::PreCrate, deps: &[u128], st: &std::sync::Arc<Store>, why: &std::cell::Cell<&'static str>, selection: Option<(u128, &[String])>) -> Option<crate::crate_image::CrateImage> {
+    fn candidate_of_head(&self, options: &crate::options::Options, c: &crate::preload::PreCrate, deps: &[u128], st: &std::sync::Arc<Store>, head: &CandidateHead, why: &std::cell::Cell<&'static str>, selection: Option<(u128, &[String])>) -> Option<crate::crate_image::CrateImage> {
         use crate::crate_image::{decode, CrateImage, Record};
-        let st = st.clone();
         let path = &st.path;
-        why.set("no crate record");
-        let (kind, b) = st.get(front_crate_key(&c.name, &c.root))?;
-        if kind != KIND_FRONT_CRATE {
-            return None;
-        }
-        why.set("record decode");
-        let mut rec: Record = decode(&b)?;
+        let head = match head {
+            CandidateHead::NoRecord => {
+                why.set("no crate record");
+                return None;
+            }
+            CandidateHead::DecodeFailed => {
+                why.set("record decode");
+                return None;
+            }
+            CandidateHead::Ok(head) => head,
+        };
         why.set("context demand selection");
-        if selection.is_some_and(|(plan, deferred)| rec.ahead.demand_plan != plan || rec.ahead.deferred != deferred) {
+        if selection.is_some_and(|(plan, deferred)| head.demand_plan != plan || head.deferred != deferred) {
             if crate::preload::trace() {
-                eprintln!("boot-trace: {}: recorded selection {:016x} deferred {:?}, now {:016x} {:?}", c.name, rec.ahead.demand_plan as u64, rec.ahead.deferred, selection.map_or(0, |s| s.0) as u64, selection.map(|s| s.1));
+                eprintln!("boot-trace: {}: recorded selection {:016x} deferred {:?}, now {:016x} {:?}", c.name, head.demand_plan as u64, head.deferred, selection.map_or(0, |s| s.0) as u64, selection.map(|s| s.1));
             }
             return None;
         }
         let mut cfg = c.cfg.set.clone();
         cfg.sort();
+        let parse_options = crate::crate_image::parse_options(options);
+        let lazy_auto = crate::parser::lazy_auto();
         let checks: [(&'static str, bool); 9] = [
-            ("identity: name", rec.name == c.name),
-            ("identity: root", rec.root == c.root),
-            ("identity: edition", rec.edition == c.edition),
-            ("identity: cfg", rec.cfg == cfg),
-            ("identity: proc_macro", rec.proc_macro == c.proc_macro),
-            ("identity: dependency names", rec.deps == c.image_dep_names),
-            ("identity: dependency fingerprints", rec.dep_fps == deps),
-            ("identity: lazy bodies", rec.lazy_auto == crate::parser::lazy_auto()),
-            ("identity: parser options", rec.parse_options == crate::crate_image::parse_options(options)),
+            ("identity: name", head.name == c.name),
+            ("identity: root", head.root == c.root),
+            ("identity: edition", head.edition == c.edition),
+            ("identity: cfg", head.cfg == cfg),
+            ("identity: proc_macro", head.proc_macro == c.proc_macro),
+            ("identity: dependency names", head.deps == c.image_dep_names),
+            ("identity: dependency fingerprints", head.dep_fps == deps),
+            ("identity: lazy bodies", head.lazy_auto == lazy_auto),
+            ("identity: parser options", head.parse_options == parse_options),
         ];
         if let Some((w, _)) = checks.iter().find(|x| !x.1) {
             if crate::preload::trace() && *w == "identity: parser options" {
-                eprintln!("boot-trace: {}: recorded parser options {:032x}, now {:032x}; options now: {:?}", c.name, rec.parse_options, crate::crate_image::parse_options(options), options);
+                eprintln!("boot-trace: {}: recorded parser options {:032x}, now {:032x}; options now: {:?}", c.name, head.parse_options, parse_options, options);
             }
             if crate::preload::trace() && w.starts_with("identity: dependency") {
-                eprintln!("boot-trace: {}: recorded dependencies {:?}, now {:?}", c.name, rec.deps, c.image_dep_names);
+                eprintln!("boot-trace: {}: recorded dependencies {:?}, now {:?}", c.name, head.deps, c.image_dep_names);
             }
             why.set(w);
             return None;
         }
         why.set("incomplete scan or root");
-        if !rec.ahead.complete || rec.files.is_empty() || rec.files[0].path != c.root || rec.ahead.name != c.name || rec.ahead.mods.src != c.root {
+        if !head.complete || head.files.is_empty() || head.files[0].0 != c.root {
             return None;
         }
         why.set("module probes");
-        if rec.ahead.probes.iter().any(|(p, exists)| !self.probe_current(p, *exists)) {
+        if head.probes.iter().any(|(p, exists)| !self.probe_current(p, *exists)) {
             return None;
         }
         // The scan's full input set matters even for files subsequently cfg-stripped by collect.
         // No mod lexer is needed: unchanged bytes plus unchanged path choices close the graph.
         why.set("input files changed");
         let mut inputs = std::collections::BTreeMap::new();
-        for (path, hash) in rec.ahead.inputs.iter().map(|(p, h)| (p, *h)).chain(rec.files.iter().map(|f| (&f.path, f.hash))) {
-            if inputs.insert(path, hash).is_some_and(|old| old != hash) {
+        for (path, hash) in head.inputs.iter().chain(&head.files) {
+            if inputs.insert(path, *hash).is_some_and(|old| old != *hash) {
                 return None;
             }
         }
@@ -10740,13 +10961,29 @@ impl FrontImages {
         }
         why.set("fingerprint / store name");
         let canon = crate::crate_image::canon_deps(c.image_dep_names.iter().map(|x| x.1.clone()).zip(deps.iter().copied()).collect());
-        let fp = crate::crate_image::fingerprint(&c.name, &c.root, c.edition, c.proc_macro, &cfg, rec.file_hashes().into_iter(), &canon, rec.selection_hash);
+        let fp = crate::crate_image::fingerprint(&c.name, &c.root, c.edition, c.proc_macro, &cfg, head.files.iter().map(|(_, h)| *h), &canon, head.selection_hash);
         if path.file_name()?.to_str()? != front_store_name(options, &c.name, fp) {
             return None;
         }
         why.set("late inputs (include!/env!)");
         let present = std::iter::once(c.name.clone()).collect();
-        if !ledger_current(&st, &present, &mut HashMap::new()) {
+        if !ledger_current(st, &present, &mut HashMap::new()) {
+            return None;
+        }
+        // Header, inputs, probes, fingerprint and late-input ledger all validated; now decode the
+        // full record payload.
+        why.set("no crate record");
+        let (kind, b) = st.get(front_crate_key(&c.name, &c.root))?;
+        if kind != KIND_FRONT_CRATE {
+            return None;
+        }
+        why.set("record decode");
+        let mut rec: Record = decode(&b)?;
+        why.set("incomplete scan or root");
+        if rec.ahead.name != c.name || rec.ahead.mods.src != c.root
+            || rec.files.len() != head.files.len()
+            || !rec.files.iter().zip(&head.files).all(|(f, (p, h))| f.path == *p && f.hash == *h)
+        {
             return None;
         }
         // Offsets, lengths and kinds are checked here; an image of the current epoch needs no
@@ -10757,37 +10994,41 @@ impl FrontImages {
         // (dependents restore; this crate is parsed)
         let restored = (|| -> Option<Vec<(String, crate::preload::Preparsed)>> {
             why.set("file image missing");
-            let mut entries = HashMap::new();
+            let keyer = FrontKeyer::new();
+            let mut validated = Vec::with_capacity(rec.files.len());
             for f in &rec.files {
-                let main = Cache::front_key(&f.path, f.hash);
-                let part = Cache::front_part_key(&f.path, f.hash);
-                for key in [main, part] {
-                    let ix = st.index.binary_search_by_key(&key, |e| e.key).ok();
-                    if key == main && ix.is_none() {
-                        return None;
-                    }
-                    if let Some(ix) = ix {
-                        let (kind, _) = st.get_at(ix, key)?;
-                        if kind != KIND_FRONT_REF {
+                let (main, part) = keyer.both(&f.path, f.hash);
+                let main_ix = st.index.binary_search_by_key(&main, |e| e.key).ok()?;
+                if !matches!(st.get_at(main_ix, main), Some((KIND_FRONT_REF, _))) {
+                    return None;
+                }
+                let part_entry = match st.index.binary_search_by_key(&part, |e| e.key).ok() {
+                    Some(part_ix) => {
+                        if !matches!(st.get_at(part_ix, part), Some((KIND_FRONT_REF, _))) {
                             return None;
                         }
-                        entries.insert(key, ix);
+                        Some((part, part_ix))
                     }
-                }
+                    None => None,
+                };
+                validated.push((main, main_ix, part_entry));
             }
-            let mapped = |key| front_file_entry(&st, *entries.get(&key)?, key);
             why.set("file image restore");
-            let mut files = Vec::new();
-            for mut f in rec.files.drain(..) {
-                let (loc, img) = mapped(Cache::front_key(&f.path, f.hash))?;
+            let mut files = Vec::with_capacity(rec.files.len());
+            let sink = self.sink();
+            let verify: Option<fn(&crate::parser::ParsedFile, &crate::parser::ParsedFile)> = crate::front::verify().then_some(crate::front::verify_file);
+            for (mut f, (main_key, main_ix, part_entry)) in rec.files.drain(..).zip(validated) {
+                let (loc, img) = front_file_entry(st, main_ix, main_key)?;
                 let mut pf = crate::front::restore(&mut f, img)?;
                 pf.image = Some(loc);
-                pf.sink = self.sink();
-                if let Some((loc, part)) = mapped(Cache::front_part_key(&f.path, f.hash)) {
-                    if !crate::front::apply_part(&f.path, &mut pf, part, &c.cfg, false) {
-                        return None;
+                pf.sink = sink.clone();
+                if let Some((part_key, part_ix)) = part_entry {
+                    if let Some((loc, part)) = front_file_entry(st, part_ix, part_key) {
+                        if !crate::front::apply_part(&f.path, &mut pf, part, &c.cfg, false) {
+                            return None;
+                        }
+                        pf.part.get_mut()?.image = Some(loc);
                     }
-                    pf.part.get_mut()?.image = Some(loc);
                 }
                 if f.prep.idents.iter().any(|&(lo, hi)| lo > hi || hi as usize > pf.src.len()) {
                     return None;
@@ -10802,7 +11043,7 @@ impl FrontImages {
                         prep: Some(f.prep),
                         mod_path: f.module,
                         src_len: f.src_len as usize,
-                        verify: crate::front::verify().then_some(crate::front::verify_file),
+                        verify,
                         // (restored from its image: no worker wrote one)
                         image_bytes: 0,
                     },
@@ -10815,14 +11056,10 @@ impl FrontImages {
         };
         // Restore the late-input union too: otherwise a warm run's next flush could erase
         // include/env dependencies that no parser needed to read this time.
-        replay_front_ledger(&st)?;
+        replay_front_ledger(st)?;
         // A macro expansion may have declared a module the textual prescan never saw.
         // Its loaded file still has a complete image and must be submitted to the loader.
-        for (path, _) in &files {
-            if !rec.ahead.files.contains(path) {
-                rec.ahead.files.push(path.clone());
-            }
-        }
+        append_missing_paths(&mut rec.ahead.files, files.iter().map(|(path, _)| path.as_str()));
         Some(CrateImage { selection_hash: rec.selection_hash, fingerprint: fp, ahead: rec.ahead, files, fp_only: false })
     }
 }
@@ -10847,51 +11084,75 @@ impl FrontImages {
         let options = &c.cfg.session.options;
         let mut cfg = c.cfg.set.clone();
         cfg.sort();
-        let prefix = format!("{}-", c.name);
-        let paths: Vec<_> = crate::store::stores_with_prefix(&self.dir, &prefix).into_iter()
-            .filter(|p| p.file_name().is_some_and(|n| n.len() == prefix.len() + 20)).collect();
+        let parse_options = crate::crate_image::parse_options(options);
+        let lazy_auto = crate::parser::lazy_auto();
         let present: HashSet<String> = std::iter::once(c.name.clone()).collect();
+        let entries = self.crate_store_entries(c);
+        let keyer = FrontKeyer::new();
+        let mut late_memo = HashMap::new();
         // every such record's files, the newest record's first (any one at a path and source hash
         // is the same parse)
-        let mut stores: Vec<_> = paths.iter().filter_map(|p| { let st = Store::open_unmarked(p); if st.is_none() { tr(p, "open"); } st })
-            .map(|st| (st.modified(), std::sync::Arc::new(st))).collect();
-        stores.sort_by(|a, b| b.0.cmp(&a.0));
-        let mut files: HashMap<(String, u128), (FileMeta, std::sync::Arc<Store>, usize)> = HashMap::new();
-        for (_, st) in stores {
-            let path = st.path.clone();
-            let Some((KIND_FRONT_CRATE, b)) = st.get(front_crate_key(&c.name, &c.root)) else { continue };
-            let Some(rec) = decode::<Record>(&b) else { tr(&path, "decode"); continue };
-            let same = rec.name == c.name && rec.root == c.root && rec.edition == c.edition && rec.cfg == cfg && rec.proc_macro == c.proc_macro
-                && rec.deps == c.image_dep_names && (deps.as_ref().is_some_and(|d| rec.dep_fps == *d) || rec.proc_fps.is_some_and(|p| proc_fps.contains(&p))) && rec.lazy_auto == crate::parser::lazy_auto()
-                && rec.parse_options == crate::crate_image::parse_options(options) && rec.ahead.complete;
-            if !same {
+        let mut files: FxHashMap<OwnedPathHash, (FileMeta, std::sync::Arc<Store>, usize, u128)> = FxHashMap::default();
+        for entry in entries.iter() {
+            let Some(st) = &entry.store else { tr(&entry.path, "open"); continue; };
+            let path = &st.path;
+            let head = match entry.head(&c.name, &c.root) {
+                CandidateHead::NoRecord => continue,
+                CandidateHead::DecodeFailed => { tr(path, "decode"); continue; }
+                CandidateHead::Ok(head) => head,
+            };
+            let head_base_same = head.name == c.name && head.root == c.root && head.edition == c.edition
+                && head.cfg == cfg && head.proc_macro == c.proc_macro && head.deps == c.image_dep_names
+                && head.lazy_auto == lazy_auto && head.parse_options == parse_options && head.complete;
+            let deps_match = deps.as_ref().is_some_and(|d| head.dep_fps == *d);
+            if !head_base_same || (!deps_match && proc_fps.is_empty()) {
                 if crate::preload::trace() {
-                    let checks = [rec.name == c.name, rec.root == c.root, rec.edition == c.edition, rec.cfg == cfg, rec.proc_macro == c.proc_macro, rec.deps == c.image_dep_names,
-                        deps.as_ref().is_some_and(|d| rec.dep_fps == *d), rec.proc_fps.is_some_and(|p| proc_fps.contains(&p)), rec.lazy_auto == crate::parser::lazy_auto(), rec.ahead.complete];
-                    eprintln!("boot-trace: {}: earlier record {} not taken: identity {:?} (proc {:?} recorded {:?})", c.name, path.display(), checks, proc_fps.iter().map(|&x| x as u64).collect::<Vec<_>>(), rec.proc_fps.map(|x| x as u64));
+                    let checks = [head.name == c.name, head.root == c.root, head.edition == c.edition, head.cfg == cfg, head.proc_macro == c.proc_macro, head.deps == c.image_dep_names,
+                        deps_match, false, head.lazy_auto == lazy_auto, head.complete];
+                    eprintln!("boot-trace: {}: earlier record {} not taken: identity {:?} (proc {:?} recorded None)", c.name, path.display(), checks, proc_fps.iter().map(|&x| x as u64).collect::<Vec<_>>());
                 }
                 continue;
             }
-            if !ledger_current(&st, &present, &mut HashMap::new()) { tr(&path, "late inputs"); continue; }
+            if !head.files.iter().any(|(p, h)| !files.contains_key(&RefPathHash(p, *h) as &dyn PathHashKey)) {
+                tr(path, "no file with replay data");
+                continue;
+            }
+            if deps_match && !ledger_current(st, &present, &mut late_memo) {
+                tr(path, "late inputs");
+                continue;
+            }
+            let Some((KIND_FRONT_CRATE, b)) = st.get(front_crate_key(&c.name, &c.root)) else { continue };
+            let Some(rec) = decode::<Record>(&b) else { tr(path, "decode"); continue };
+            if !deps_match {
+                if !rec.proc_fps.is_some_and(|p| proc_fps.contains(&p)) {
+                    if crate::preload::trace() {
+                        let checks = [rec.name == c.name, rec.root == c.root, rec.edition == c.edition, rec.cfg == cfg, rec.proc_macro == c.proc_macro, rec.deps == c.image_dep_names,
+                            false, false, rec.lazy_auto == lazy_auto, rec.ahead.complete];
+                        eprintln!("boot-trace: {}: earlier record {} not taken: identity {:?} (proc {:?} recorded {:?})", c.name, path.display(), checks, proc_fps.iter().map(|&x| x as u64).collect::<Vec<_>>(), rec.proc_fps.map(|x| x as u64));
+                    }
+                    continue;
+                }
+                if !ledger_current(st, &present, &mut late_memo) { tr(path, "late inputs"); continue; }
+            }
             let before = files.len();
             for f in rec.files {
-                if f.replay.0.is_empty() || files.contains_key(&(f.path.clone(), f.hash)) { continue; }
-                let key = Cache::front_key(&f.path, f.hash);
+                if f.replay.0.is_empty() || files.contains_key(&RefPathHash(&f.path, f.hash) as &dyn PathHashKey) { continue; }
+                let key = keyer.front_key(&f.path, f.hash);
                 let Ok(ix) = st.index.binary_search_by_key(&key, |e| e.key) else { continue };
                 if !matches!(st.get_at(ix, key), Some((KIND_FRONT_REF, _))) { continue; }
-                files.insert((f.path.clone(), f.hash), (f, st.clone(), ix));
+                let map_key = OwnedPathHash(f.path.clone(), f.hash);
+                files.insert(map_key, (f, st.clone(), ix, key));
             }
-            if files.len() == before { tr(&path, "no file with replay data"); continue; }
-            replay_front_ledger(&st)?;
+            if files.len() == before { tr(path, "no file with replay data"); continue; }
+            replay_front_ledger(st)?;
             if crate::preload::trace() { eprintln!("boot-trace: {}: parsed, unchanged files' images from {}", c.name, path.display()); }
         }
         if files.is_empty() { return None; }
         let sink = self.sink();
         let files = std::sync::Mutex::new(files);
         Some(std::sync::Arc::new(move |path: &str, hash: u128, module: &str| {
-            let (mut f, st, ix) = files.lock().unwrap().remove(&(path.to_string(), hash))?;
+            let (mut f, st, ix, key) = files.lock().unwrap().remove(&RefPathHash(path, hash) as &dyn PathHashKey)?;
             if f.module != module { return None; }
-            let key = Cache::front_key(&f.path, f.hash);
             let (loc, img) = front_file_entry(&st, ix, key)?;
             let mut pf = crate::front::restore(&mut f, img)?;
             pf.image = Some(loc);
@@ -10923,11 +11184,10 @@ impl FrontImages {
         let mut rest = deps.iter();
         let mut out = Vec::with_capacity(c.image_dep_names.len());
         for (_, name) in &c.image_dep_names {
-            let mut m = kept.iter().filter(|(n, _)| n == name);
-            match (m.next(), m.next()) {
-                (Some(&(_, fp)), None) => out.push(fp),
-                (None, _) => out.push(*rest.next()?),
-                _ => return None,
+            match kept.lookup(name) {
+                RetainedLookup::Unique(fp) => out.push(fp),
+                RetainedLookup::Missing => out.push(*rest.next()?),
+                RetainedLookup::Ambiguous => return None,
             }
         }
         rest.next().is_none().then_some(out)
@@ -10943,16 +11203,27 @@ impl FrontImages {
         if let Some(path) = certified {
             if let Some(image) = self.candidate(options, c, deps, &path, &std::cell::Cell::new(""), selection) { return Some(image); }
         }
-        let prefix = format!("{}-", c.name);
-        let paths: Vec<_> = crate::store::stores_with_prefix(&self.dir, &prefix).into_iter()
-            .filter(|p| p.file_name().is_some_and(|n| n.len() == prefix.len() + 20)).collect();
+        let entries = self.crate_store_entries(c);
         let why = std::cell::Cell::new("no store");
         let mut whys: Vec<String> = Vec::new();
         let mut fp_only = None;
-        let r = paths.into_iter().find_map(|p| {
-            let r = self.candidate(options, c, deps, &p, &why, selection);
+        let r = entries.iter().find_map(|entry| {
+            let r = match &entry.store {
+                Some(st) => {
+                    let head = entry.head(&c.name, &c.root);
+                    let r = self.candidate_of_head(options, c, deps, st, head, &why, selection);
+                    if r.is_some() {
+                        st.mark_used();
+                    }
+                    r
+                }
+                None => {
+                    why.set("store open");
+                    None
+                }
+            };
             if r.as_ref().map_or(true, |i| i.fp_only) {
-                whys.push(format!("{}: {}", p.file_name().and_then(|n| n.to_str()).unwrap_or("?"), why.get()));
+                whys.push(format!("{}: {}", entry.path.file_name().and_then(|n| n.to_str()).unwrap_or("?"), why.get()));
             }
             match r {
                 Some(i) if i.fp_only => {
@@ -10982,6 +11253,7 @@ impl crate::crate_image::CrateImages for FrontImages {
         *self.hashes.lock().unwrap() = Some(HashMap::new());
         *self.probes.lock().unwrap() = Some(HashMap::new());
         self.stores.lock().unwrap().clear();
+        self.crate_stores.lock().unwrap().clear();
         let rejected = |why: &str| if crate::preload::trace() {
             eprintln!("relax front: graph certificate not restored: {}", why);
         };
@@ -11047,6 +11319,7 @@ impl crate::crate_image::CrateImages for FrontImages {
         self.hashes.lock().unwrap().take();
         *self.probes.lock().unwrap() = None;
         self.stores.lock().unwrap().clear();
+        self.crate_stores.lock().unwrap().clear();
         *self.certificate.lock().unwrap() = None;
         *self.graph_read.lock().unwrap() = None;
         *self.begun.lock().unwrap() = None;
@@ -11636,15 +11909,21 @@ fn build_front_record(prog: &FrontRecordView) -> Result<crate::crate_image::Reco
     ahead.probes.extend(prog.probes.iter().cloned());
     ahead.inputs.sort(); ahead.inputs.dedup();
     ahead.probes.sort(); ahead.probes.dedup();
-    let mut files = Vec::new();
-    let mut indices = Vec::new();
+    let mut files = Vec::with_capacity(prog.metadata.len());
+    let mut indices = Vec::with_capacity(prog.metadata.len());
+    let mut seen: Option<FxHashSet<&str>> = (prog.metadata.len() > 16)
+        .then(|| FxHashSet::with_capacity_and_hasher(prog.metadata.len(), Default::default()));
     for (i, bytes) in &prog.metadata {
         let f = decode::<FileMeta>(bytes).ok_or("invalid file meta decode")?;
         let loaded = prog.files.binary_search_by_key(i, |f| f.index).ok().map(|j| &prog.files[j]);
-        if loaded.map(|f| &f.path) != Some(&f.path) || loaded.map(|pf| pf.hash) != Some(f.hash) {
+        let Some(loaded) = loaded.filter(|pf| pf.path == f.path && pf.hash == f.hash) else {
             return Err(format!("file meta mismatch for {}", f.path));
-        }
-        if files.iter().any(|x: &FileMeta| x.path == f.path) {
+        };
+        let duplicate = match &mut seen {
+            Some(seen) => !seen.insert(loaded.path.as_str()),
+            None => files.iter().any(|x: &FileMeta| x.path == f.path),
+        };
+        if duplicate {
             return Err(format!("duplicate file path {} (multiple #[path] modules)", f.path));
         }
         files.push(f);
@@ -15849,6 +16128,215 @@ mod data_tests {
         let msg = build_front_record(&view).err().expect("two loaded modules share a file path");
         assert_eq!(msg, format!("duplicate file path {path} (multiple #[path] modules)"));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn build_front_record_reports_duplicate_path_above_set_threshold() {
+        isolated_test!(build_front_record_reports_duplicate_path_above_set_threshold);
+        let sess = std::sync::Arc::new(crate::Session::default());
+        let (root, prog, _) = front_fixture(&sess, "duplicate-path-large");
+        let mut view = FrontRecordView::new(&prog, 0, |_| None).unwrap();
+        let base_bytes = view.metadata[0].1.clone();
+        let mut next_idx = view.files.last().unwrap().index + 1;
+        // Add 20 unique files so prog.metadata.len() > 16 (activates FxHashSet path).
+        for k in 0..20usize {
+            let mut m: crate::crate_image::FileMeta = crate::crate_image::decode(&base_bytes).unwrap();
+            m.path = format!("{}/extra_{k}.rs", root.display());
+            m.hash = 0x1000 + k as u128;
+            view.files.push(FrontRecordFile {
+                index: next_idx, path: m.path.clone(), hash: m.hash, fragment: false, image: None, part: None,
+            });
+            view.metadata.push((next_idx, crate::crate_image::encode(&m)));
+            next_idx += 1;
+        }
+        // Duplicate the 5th extra file, then another duplicate later: must report the first duplicate.
+        let dup_path = format!("{}/extra_5.rs", root.display());
+        let dup_hash = 0x1005u128;
+        let mut dup_meta: crate::crate_image::FileMeta = crate::crate_image::decode(&base_bytes).unwrap();
+        dup_meta.path = dup_path.clone();
+        dup_meta.hash = dup_hash;
+        view.files.push(FrontRecordFile {
+            index: next_idx, path: dup_path.clone(), hash: dup_hash, fragment: false, image: None, part: None,
+        });
+        view.metadata.push((next_idx, crate::crate_image::encode(&dup_meta)));
+        next_idx += 1;
+        let second_dup = view.files[0].path.clone();
+        view.files.push(FrontRecordFile {
+            index: next_idx, path: second_dup, hash: view.files[0].hash, fragment: false, image: None, part: None,
+        });
+        view.metadata.push((next_idx, view.metadata[0].1.clone()));
+        let msg = build_front_record(&view).err().expect("duplicate file path above threshold");
+        assert_eq!(msg, format!("duplicate file path {dup_path} (multiple #[path] modules)"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn append_missing_paths_preserves_order_and_deduplicates() {
+        // Small path (<= 16)
+        let mut small = vec!["a.rs".to_string(), "b.rs".to_string()];
+        let small_in = ["b.rs", "d.rs", "c.rs", "d.rs", "a.rs", "e.rs", "c.rs"];
+        append_missing_paths(&mut small, small_in.iter().copied());
+        assert_eq!(small, vec!["a.rs", "b.rs", "d.rs", "c.rs", "e.rs"]);
+
+        // Large path (> 16)
+        let mut large: Vec<String> = (0..24).map(|i| format!("f{i}.rs")).collect();
+        let mut large_expected = large.clone();
+        let incoming_owned: Vec<String> = vec![
+            "f3.rs".into(), "new_z.rs".into(), "new_a.rs".into(), "new_z.rs".into(),
+            "f23.rs".into(), "new_m.rs".into(), "new_a.rs".into(),
+        ];
+        for p in &incoming_owned {
+            if !large_expected.contains(p) {
+                large_expected.push(p.clone());
+            }
+        }
+        append_missing_paths(&mut large, incoming_owned.iter().map(String::as_str));
+        assert_eq!(large, large_expected);
+    }
+
+    #[test]
+    fn front_keyer_matches_reference_front_keys() {
+        let ref_key = |domain: &str, path: &str, hash: u128| {
+            let mut h = Sip128::new();
+            h.str(domain);
+            h.u128(crate::dirs::anchors_key());
+            h.u32(crate::image::VERSION);
+            h.u128(crate::codegen_id::front_id());
+            h.str(&crate::dirs::anchored(path));
+            h.u128(hash);
+            h.finish128()
+        };
+        let ws = crate::dirs::workspace_dir();
+        let run = crate::dirs::relax_dir().to_string_lossy().into_owned();
+        let paths = [
+            format!("{ws}/libs/relax/compiler/src/cache.rs"),
+            format!("{ws}/libs/relax/../relax/./front/src/lib.rs"),
+            format!("{run}/cache/generated.rs"),
+            "relative/src/lib.rs".to_string(),
+            "./relative/../src/mod.rs".to_string(),
+            "/outside/tree/unanchored/file.rs".to_string(),
+            "/outside/tree/../other/été.rs".to_string(),
+        ];
+        let keyer = FrontKeyer::new();
+        for (i, path) in paths.iter().enumerate() {
+            let hash = 0xdead_beef_0000_0000u128 + i as u128;
+            let want_main = ref_key("front", path, hash);
+            let want_part = ref_key("front-part", path, hash);
+            assert_eq!(Cache::front_key(path, hash), want_main, "front_key mismatch for {path}");
+            assert_eq!(Cache::front_part_key(path, hash), want_part, "front_part_key mismatch for {path}");
+            assert_eq!(keyer.front_key(path, hash), want_main, "FrontKeyer::front_key mismatch for {path}");
+            assert_eq!(keyer.front_part_key(path, hash), want_part, "FrontKeyer::front_part_key mismatch for {path}");
+            assert_eq!(keyer.both(path, hash), (want_main, want_part), "FrontKeyer::both mismatch for {path}");
+        }
+    }
+
+    #[test]
+    fn full_deps_indexed_matches_linear_semantics() {
+        let sess = std::sync::Arc::new(crate::Session::default());
+        let cfg = crate::cfg::CfgSet::host(&sess, &[]);
+        let mk_crate = |dep_names: &[&str]| crate::preload::PreCrate {
+            is_bin: false, harness: false, name: "app".into(), root: "lib.rs".into(),
+            edition: 2021, cfg: cfg.clone(), deps: Vec::new(), proc_macro: false,
+            image_deps: Vec::new(),
+            image_dep_names: dep_names.iter().map(|n| ((*n).to_string(), (*n).to_string())).collect(),
+        };
+        for count in [4usize, 32usize] {
+            let mut retained: Vec<(String, u128)> = (0..count).map(|i| (format!("k{i}"), 100 + i as u128)).collect();
+            retained.push(("dup_same".into(), 777));
+            retained.push(("dup_same".into(), 777));
+            retained.push(("dup_diff".into(), 888));
+            retained.push(("dup_diff".into(), 999));
+            let images = FrontImages::default();
+            *images.retained.lock().unwrap() = RetainedDeps::from_entries(retained);
+            let c = mk_crate(&["k0", "fresh_a", "k3", "fresh_b"]);
+            assert_eq!(images.full_deps(&c, &[501, 502]), Some(vec![100, 501, 103, 502]), "count={count}");
+            // Too few fresh fingerprints -> None
+            assert_eq!(images.full_deps(&c, &[501]), None, "missing fresh fp count={count}");
+            // Extra fresh fingerprints -> None
+            assert_eq!(images.full_deps(&c, &[501, 502, 503]), None, "extra fresh fp count={count}");
+            // Ambiguous retained name (even with identical fingerprints) -> None
+            assert_eq!(images.full_deps(&mk_crate(&["k0", "dup_same"]), &[]), None, "dup same fp count={count}");
+            assert_eq!(images.full_deps(&mk_crate(&["k0", "dup_diff"]), &[]), None, "dup diff fp count={count}");
+        }
+    }
+
+    #[test]
+    fn previous_files_header_filtered_reuses_stores_and_preserves_reverts() {
+        isolated_test!(previous_files_header_filtered_reuses_stores_and_preserves_reverts);
+        let mut session = crate::Session::default();
+        session.options.source_eager = true;
+        let sess = std::sync::Arc::new(session);
+        let dir = std::env::temp_dir().join(format!("relax-prev-history-{}-{}", std::process::id(), crate::clock::wall_ns()));
+        let pkg = dir.join("pkg");
+        let store = dir.join("cache");
+        std::fs::create_dir_all(&pkg).unwrap();
+        pack::ensure_private_dir(&store).unwrap();
+        let root_path = pkg.join("lib.rs");
+        let sub_path = pkg.join("sub.rs");
+        let root_s = root_path.to_string_lossy().into_owned();
+        let sub_s = sub_path.to_string_lossy().into_owned();
+        let lib_v1 = "pub mod sub; pub fn entry() -> u32 { sub::val() + 1 }";
+        let sub_v1 = "pub fn val() -> u32 { 10 }";
+        let sub_v2 = "pub fn val() -> u32 { 20 }";
+        let lib_v2 = "pub mod sub; pub fn entry() -> u32 { sub::val() + 2 }";
+        let cfg = crate::cfg::CfgSet::host(&sess, &[]);
+        let pre = vec![crate::preload::PreCrate {
+            is_bin: false, harness: false, name: "hist".into(), root: root_s.clone(),
+            edition: 2021, cfg: cfg.clone(), deps: vec![], proc_macro: false,
+            image_deps: vec![], image_dep_names: vec![],
+        }];
+        let record_current = |pre: &[crate::preload::PreCrate]| {
+            let mut prog = crate::program::Program::new(&sess);
+            prog.record_front = true;
+            prog.front_sink = Some(FrontSink::for_dir(&store));
+            prog.preload(pre.to_vec());
+            prog.load_crate(&pre[0].name, &pre[0].root, 2021, pre[0].cfg.clone(), vec![]).unwrap();
+            prog.resolve_imports();
+            assert!(prog.errors.is_empty(), "{:?}", prog.errors);
+            let report = ColdFront::default().finish_mode(&mut prog, store.clone(), false);
+            assert_eq!(report.records_written, 1, "record_current failed: {report:?}");
+        };
+        // Record v1 (lib_v1 + sub_v1)
+        std::fs::write(&root_path, lib_v1).unwrap();
+        std::fs::write(&sub_path, sub_v1).unwrap();
+        record_current(&pre);
+        // Sleep briefly so v2 has a strictly newer mtime than v1
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // Record a mismatched-cfg store to ensure header filtering rejects it cleanly
+        let mut other_cfg = cfg.clone();
+        other_cfg.set.push("feature=\"other_cfg_variant\"".into());
+        let pre_other = vec![crate::preload::PreCrate { cfg: other_cfg, ..pre[0].clone() }];
+        record_current(&pre_other);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // Record v2 (lib_v1 + sub_v2)
+        std::fs::write(&sub_path, sub_v2).unwrap();
+        record_current(&pre);
+
+        // Now edit lib.rs -> lib_v2 AND revert sub.rs -> sub_v1 (only present in older v1 store!)
+        std::fs::write(&root_path, lib_v2).unwrap();
+        std::fs::write(&sub_path, sub_v1).unwrap();
+
+        let images = FrontImages { dir: store.clone(), ..Default::default() };
+        // selected_image misses (current sources never recorded), populating shared crate_stores
+        assert!(images.selected_image(&pre[0], &[], None).is_none());
+        let cached_before = images.crate_stores.lock().unwrap().get(&(pre[0].name.clone(), pre[0].root.clone())).cloned()
+            .expect("selected_image populates shared crate_stores");
+        assert_eq!(cached_before.len(), 3, "v1, mismatched-cfg, and v2 stores enumerated once");
+
+        // previous_files_of reuses the exact same cached store list and recovers reverted sub_v1
+        let prev = images.previous_files_of(&pre[0], Some(&[]), &[]).expect("previous_files should find earlier images");
+        let cached_after = images.crate_stores.lock().unwrap().get(&(pre[0].name.clone(), pre[0].root.clone())).cloned().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&cached_before, &cached_after), "previous_files_of must reuse selected_image's store entries");
+
+        let sub_v1_hash = crate::crate_image::file_hash(&sub_s, sub_v1.as_bytes());
+        let restored_sub = prev(&sub_s, sub_v1_hash, "hist::sub").expect("reverted sub.rs must be recovered from older store in history");
+        assert!(restored_sub.parsed.as_ref().unwrap().0.src.is_mapped());
+        assert_eq!(&restored_sub.parsed.as_ref().unwrap().0.src[..], sub_v1.as_bytes());
+
+        // end_load releases cached store entries
+        crate::crate_image::CrateImages::end_load(&images);
+        assert!(images.crate_stores.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

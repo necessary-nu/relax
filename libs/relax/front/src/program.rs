@@ -7818,14 +7818,18 @@ impl<'a> Judged<'a> {
     pub fn has_crate(&self, k: u32) -> bool {
         self.own.get(k as usize).copied().unwrap_or(false)
     }
+    /// Whether file `f` is a current version belonging to a judged crate (without checking `self.files`).
+    fn has_owned_file(&self, prog: &Program, f: u32) -> bool {
+        prog.is_current_version(f) && self.has_crate(prog.file_crate.get(f as usize).copied().unwrap_or(u32::MAX))
+    }
     /// Whether file `f` is judged: its crate is an own one and, for an edit, it is one of its files.
     pub fn has_file(&self, prog: &Program, f: u32) -> bool {
-        prog.is_current_version(f) && self.has_crate(prog.file_crate.get(f as usize).copied().unwrap_or(u32::MAX)) && self.files.map_or(true, |fs| fs.contains(&f))
+        self.has_owned_file(prog, f) && self.files.map_or(true, |fs| fs.contains(&f))
     }
     /// The files judged, by index.
     pub fn file_ids(self, prog: &'a Program) -> impl Iterator<Item = u32> + 'a {
         let all = self.files.is_none().then(|| 0..prog.files.len() as u32);
-        all.into_iter().flatten().chain(self.files.into_iter().flatten().copied()).filter(move |&f| self.has_file(prog, f))
+        all.into_iter().flatten().chain(self.files.into_iter().flatten().copied()).filter(move |&f| self.has_owned_file(prog, f))
     }
     /// The defs to look at, in definition order: every def (a check skips other crates' by
     /// `has_crate`), or those of the files judged (from the per-file index).

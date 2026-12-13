@@ -31,6 +31,20 @@ impl Program {
         glob && scoped.unwrap_or(true)
     }
 
+    /// First module in `self.mods` belonging to each file and its owning crate (`u32::MAX`: none).
+    fn first_file_modules(&self) -> Vec<u32> {
+        let mut first_mod = vec![u32::MAX; self.files.len()];
+        for (mi, m) in self.mods.iter().enumerate() {
+            let fi = m.file as usize;
+            if let Some(slot) = first_mod.get_mut(fi) {
+                if *slot == u32::MAX && self.file_crate.get(fi).copied() == Some(m.krate) {
+                    *slot = mi as u32;
+                }
+            }
+        }
+        first_mod
+    }
+
     /// E0433 / "cannot find attribute" for the attributes of the files judged (the own crates', or
     /// an edit's).
     pub fn attribute_errors(&self, j: Judged) -> Vec<String> {
@@ -47,15 +61,22 @@ impl Program {
                 by_file[d.file as usize].push(i);
             }
         }
+        let first_mod = (!j.files.is_some_and(|fs| fs.len() <= 4)).then(|| self.first_file_modules());
         for fi in j.file_ids(self).map(|f| f as usize) {
             let f = &self.files[fi];
             let krate = self.file_crate.get(fi).copied().unwrap_or(u32::MAX);
             if !j.has_crate(krate) || f.token_input || fi == 0 {
                 continue;
             }
-            let module = match self.mods.iter().position(|m| m.file == fi as u32 && m.krate == krate) {
-                Some(m) => m as u32,
-                None => continue,
+            let module = match &first_mod {
+                Some(first_mod) => match first_mod[fi] {
+                    u32::MAX => continue,
+                    m => m,
+                },
+                None => match self.mods.iter().position(|m| m.file == fi as u32 && m.krate == krate) {
+                    Some(m) => m as u32,
+                    None => continue,
+                },
             };
             let text = |i: u32| f.tok_text(i).trim_start_matches("r#");
             // the attributes of the file and of the definitions it holds (cfg-stripped items own
@@ -513,4 +534,90 @@ fn attr_shape_error(f: &ParsedFile, name: &str, i: u32, end: u32) -> Option<Stri
         }
     }
     None
+}
+
+#[cfg(test)]
+mod attrs_index_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn first_file_modules_and_judged_file_ids_parity() {
+        let sess = Arc::new(crate::Session::default());
+        let mut prog = Program::new(&sess);
+        let mk_file = |src: &[u8], token_input: bool| {
+            let mut pf = crate::parser::parse_owned(&sess, src.to_vec(), 2021).unwrap();
+            pf.token_input = token_input;
+            Arc::new(pf)
+        };
+        // File 0 (crate 0), file 1 (crate 0, two modules + one mismatched crate module before it),
+        // file 2 (crate 0, token_input), file 3 (crate 0, no module), file 4 (crate 1),
+        // file 5 (crate 0, supersedes file 1 via edit_versions).
+        prog.files.clear();
+        prog.file_crate.clear();
+        prog.file_paths.clear();
+        prog.mods = Default::default();
+        for (idx, (krate, tok_in)) in [(0u32, false), (0, false), (0, true), (0, false), (1, false), (0, false)].into_iter().enumerate() {
+            prog.files.push(mk_file(b"pub fn f() {}", tok_in));
+            prog.file_crate.push(krate);
+            prog.file_paths.push(format!("f{idx}.rs"));
+        }
+        let mk_mod = |krate: u32, file: u32| Module {
+            def: DefId(0),
+            normal: 0,
+            krate,
+            file,
+            lexical_parent: None,
+            parent_mod: None,
+            types: SymMap::default(),
+            values: SymMap::default(),
+            extra: None,
+        };
+        // mod 0: file 0, crate 0
+        // mod 1: file 1, crate 1 (mismatched crate! must be ignored for file 1 whose crate is 0)
+        // mod 2: file 1, crate 0 (first valid module for file 1)
+        // mod 3: file 1, crate 0 (second module for file 1, must NOT overwrite mod 2)
+        // mod 4: file 2, crate 0 (token_input file)
+        // mod 5: file 4, crate 1
+        // mod 6: out-of-bounds file index u32::MAX (must not panic)
+        prog.mods.push(mk_mod(0, 0));
+        prog.mods.push(mk_mod(1, 1));
+        prog.mods.push(mk_mod(0, 1));
+        prog.mods.push(mk_mod(0, 1));
+        prog.mods.push(mk_mod(0, 2));
+        prog.mods.push(mk_mod(1, 4));
+        prog.mods.push(mk_mod(0, u32::MAX));
+
+        let first = prog.first_file_modules();
+        assert_eq!(first.len(), prog.files.len());
+        for fi in 0..prog.files.len() {
+            let krate = prog.file_crate[fi];
+            let expected = prog.mods.iter().position(|m| m.file == fi as u32 && m.krate == krate).map_or(u32::MAX, |m| m as u32);
+            assert_eq!(first[fi], expected, "mismatch for file {fi}");
+        }
+        assert_eq!(first[0], 0);
+        assert_eq!(first[1], 2);
+        assert_eq!(first[2], 4);
+        assert_eq!(first[3], u32::MAX);
+        assert_eq!(first[4], 5);
+        assert_eq!(first[5], u32::MAX);
+
+        // Verify Judged::file_ids preserves version, ownership, order, duplicates, and OOB filtering.
+        prog.edit_versions.push(5);
+        prog.edit_boot.insert(5, 1);
+        prog.edit_current.insert(1, 5);
+        let own = [true, false];
+        let selected = [5, 1, 4, 2, 5, 99, 0];
+        let j = Judged::files(&own, &selected);
+        let got: Vec<u32> = j.file_ids(&prog).collect();
+        let expected: Vec<u32> = selected.iter().copied().filter(|&f| j.has_file(&prog, f)).collect();
+        assert_eq!(got, expected);
+        assert_eq!(got, vec![5, 2, 5, 0]);
+
+        let all_j = Judged::crates(&own);
+        let got_all: Vec<u32> = all_j.file_ids(&prog).collect();
+        let expected_all: Vec<u32> = (0..prog.files.len() as u32).filter(|&f| all_j.has_file(&prog, f)).collect();
+        assert_eq!(got_all, expected_all);
+        assert_eq!(got_all, vec![0, 2, 3, 5]);
+    }
 }

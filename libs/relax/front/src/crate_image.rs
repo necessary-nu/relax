@@ -618,7 +618,14 @@ impl Codec for Record {
         if len.checked_sub(4)? > r.bytes.len() { return None; }
         let (name, root, edition, cfg, proc_macro) = (Codec::get(r)?, Codec::get(r)?, Codec::get(r)?, Codec::get(r)?, Codec::get(r)?);
         let (deps, dep_fps, lazy_auto, parse_options, selection_hash) = (Codec::get(r)?, Codec::get(r)?, Codec::get(r)?, Codec::get(r)?, Codec::get(r)?);
-        let _hashes: Vec<(String, u128)> = Codec::get(r)?;
+        // Validate and skip the header's (path, hash) table in place without allocating.
+        let n_hashes = usize::get(r)?;
+        if n_hashes > r.bytes.len() || r.depth >= 256 { return None; }
+        for _ in 0..n_hashes {
+            let slen = usize::get(r)?;
+            std::str::from_utf8(r.take(slen)?).ok()?;
+            r.take(std::mem::size_of::<u128>())?;
+        }
         Some(Self { name, root, edition, cfg, proc_macro, deps, dep_fps, lazy_auto, parse_options, ahead: Codec::get(r)?, files: Codec::get(r)?, selection_hash, proc_fps: Codec::get(r)? })
     }
 }
@@ -627,6 +634,14 @@ impl Codec for Record {
 pub struct RecordHead {
     pub name: String,
     pub root: String,
+    pub edition: u16,
+    pub cfg: Vec<String>,
+    pub proc_macro: bool,
+    pub deps: Vec<(String, String)>,
+    pub dep_fps: Vec<u128>,
+    pub lazy_auto: bool,
+    pub parse_options: u128,
+    pub selection_hash: u128,
     /// its files' paths and source hashes
     pub files: Vec<(String, u128)>,
     pub inputs: Vec<(String, u128)>,
@@ -638,10 +653,13 @@ pub struct RecordHead {
 pub fn decode_record_head(b: &[u8]) -> Option<RecordHead> {
     let len = u32::from_le_bytes(*b.first_chunk::<4>()?) as usize;
     let r = &mut Decode::new(b.get(4..len)?);
-    let (name, root) = (String::get(r)?, String::get(r)?);
-    u16::get(r)?; Vec::<String>::get(r)?; bool::get(r)?; Vec::<(String, String)>::get(r)?; Vec::<u128>::get(r)?; bool::get(r)?; u128::get(r)?; u128::get(r)?;
+    let (name, root, edition, cfg, proc_macro) = (Codec::get(r)?, Codec::get(r)?, Codec::get(r)?, Codec::get(r)?, Codec::get(r)?);
+    let (deps, dep_fps, lazy_auto, parse_options, selection_hash) = (Codec::get(r)?, Codec::get(r)?, Codec::get(r)?, Codec::get(r)?, Codec::get(r)?);
     let files = Codec::get(r)?;
-    let head = RecordHead { name, root, files, inputs: Codec::get(r)?, probes: Codec::get(r)?, deferred: Codec::get(r)?, demand_plan: Codec::get(r)?, complete: Codec::get(r)? };
+    let head = RecordHead {
+        name, root, edition, cfg, proc_macro, deps, dep_fps, lazy_auto, parse_options, selection_hash,
+        files, inputs: Codec::get(r)?, probes: Codec::get(r)?, deferred: Codec::get(r)?, demand_plan: Codec::get(r)?, complete: Codec::get(r)?,
+    };
     r.bytes.is_empty().then_some(head)
 }
 impl Record {
@@ -980,5 +998,92 @@ mod parse_option_tests {
             change(&mut changed);
             assert_ne!(base, parse_options(&changed));
         }
+    }
+
+    #[test]
+    fn record_head_and_inplace_skip_preserve_roundtrip_and_utf8_check() {
+        use super::{decode, decode_record_head, encode, FileMeta, Record};
+        let mut mods = crate::macros::CrateMods::default();
+        mods.root = "demo".into();
+        mods.src = "/ws/src/lib.rs".into();
+        let ahead = crate::preload::CrateAhead {
+            name: "demo".into(),
+            idx: 0,
+            defs: Vec::new(),
+            aliases: Vec::new(),
+            macro_use: Vec::new(),
+            mods: std::sync::Arc::new(mods),
+            files: vec!["/ws/src/lib.rs".into()],
+            prelexed: Vec::new(),
+            image: false,
+            valid: false,
+            inputs: vec![("/ws/src/lib.rs".into(), 0x1111)],
+            probes: vec![("/ws/src/foo.rs".into(), false)],
+            deferred: vec!["/ws/src/deferred.rs".into()],
+            demand_plan: 0x2222,
+            complete: true,
+        };
+        let file = FileMeta {
+            path: "/ws/src/lib.rs".into(),
+            hash: 0x1111,
+            module: "demo".into(),
+            numbering: Default::default(),
+            shared: false,
+            edition: 2021,
+            src_len: 42,
+            token_input: false,
+            lazy: Default::default(),
+            used: crate::macros::MacroUse::from_image(Vec::new(), Default::default()),
+            prep: crate::program::FilePrep { blocks: Default::default(), idents: vec![(0, 4)], lines: 1 },
+            replay: Default::default(),
+        };
+        let rec = Record {
+            name: "demo".into(),
+            root: "/ws/src/lib.rs".into(),
+            edition: 2021,
+            cfg: vec!["debug_assertions".into(), "unix".into()],
+            proc_macro: false,
+            deps: vec![("dep_alias".into(), "dep_crate".into())],
+            dep_fps: vec![0x3333],
+            lazy_auto: true,
+            parse_options: 0x4444,
+            ahead,
+            files: vec![file],
+            selection_hash: 0x5555,
+            proc_fps: Some(0x6666),
+        };
+        let mut bytes = encode(&rec);
+        let head = decode_record_head(&bytes).expect("decode_record_head");
+        assert_eq!(head.name, rec.name);
+        assert_eq!(head.root, rec.root);
+        assert_eq!(head.edition, rec.edition);
+        assert_eq!(head.cfg, rec.cfg);
+        assert_eq!(head.proc_macro, rec.proc_macro);
+        assert_eq!(head.deps, rec.deps);
+        assert_eq!(head.dep_fps, rec.dep_fps);
+        assert_eq!(head.lazy_auto, rec.lazy_auto);
+        assert_eq!(head.parse_options, rec.parse_options);
+        assert_eq!(head.selection_hash, rec.selection_hash);
+        assert_eq!(head.files, vec![("/ws/src/lib.rs".into(), 0x1111)]);
+        assert_eq!(head.inputs, rec.ahead.inputs);
+        assert_eq!(head.probes, rec.ahead.probes);
+        assert_eq!(head.deferred, rec.ahead.deferred);
+        assert_eq!(head.demand_plan, rec.ahead.demand_plan);
+        assert_eq!(head.complete, rec.ahead.complete);
+
+        let full: Record = decode(&bytes).expect("full Record decode");
+        assert_eq!(full.name, rec.name);
+        assert_eq!(full.files.len(), 1);
+        assert_eq!(full.files[0].path, "/ws/src/lib.rs");
+        assert_eq!(full.proc_fps, Some(0x6666));
+
+        // Corrupt the UTF-8 path inside the skipped header (path, hash) table: Record::get must reject it.
+        let needle = b"/ws/src/lib.rs";
+        let first = bytes.windows(needle.len()).position(|w| w == needle).expect("root path");
+        let second = bytes[first + needle.len()..].windows(needle.len()).position(|w| w == needle)
+            .map(|p| first + needle.len() + p).expect("head file path");
+        bytes[second] = 0xff;
+        assert!(decode::<Record>(&bytes).is_none(), "invalid UTF-8 in skipped head file path must fail decode");
+        assert!(decode_record_head(&bytes).is_none(), "invalid UTF-8 in head file path must fail head decode");
     }
 }
