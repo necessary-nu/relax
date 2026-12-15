@@ -12,11 +12,18 @@ pub(crate) struct FileDigest {
     holes: Vec<(u32, u32, u32)>,
     /// (item, the hole item whose body defines it), by item: its text is that body's
     nested_in: Vec<(u32, u32)>,
+    /// Reverse membership for repeated body hashes. Derived from nested_in, never serialized.
+    nested_owners: std::sync::OnceLock<crate::fxhash::HashSet<u32>>,
     /// token_origins sorted by position (binary search; else scanned whole)
     origins_sorted: bool,
 }
 
 impl FileDigest {
+    fn defines_items(&self, owner: u32) -> bool {
+        if self.nested_in.len() <= 16 { return self.nested_in.iter().any(|x| x.1 == owner); }
+        self.nested_owners.get_or_init(|| self.nested_in.iter().map(|x| x.1).collect()).contains(&owner)
+    }
+
     fn hole(&self, item: u32) -> Option<(u32, u32)> {
         self.holes.binary_search_by_key(&item, |h| h.0).ok().map(|i| (self.holes[i].1, self.holes[i].2))
     }
@@ -62,7 +69,7 @@ impl FileDigest {
         let n = u32_(&mut p)? as usize;
         let mut nested_in = Vec::with_capacity(n.min(p.len() / 8));
         for _ in 0..n { nested_in.push((u32_(&mut p)?, u32_(&mut p)?)); }
-        p.is_empty().then_some((FileDigest { iface, holes, nested_in, origins_sorted }, extra))
+        p.is_empty().then_some((FileDigest { iface, holes, nested_in, nested_owners: Default::default(), origins_sorted }, extra))
     }
 
     /// The hole whose body defines item `item` (or `item`'s own hole): its span.
@@ -331,7 +338,7 @@ fn digest_into(pf: &ParsedFile, mut text: Option<&mut Vec<u8>>) -> FileDigest {
     nested_in.dedup_by_key(|x| x.0);
     let origins_sorted = pf.token_origins.sorted();
     let iface = h.finish128();
-    FileDigest { iface, holes, nested_in, origins_sorted }
+    FileDigest { iface, holes, nested_in, nested_owners: Default::default(), origins_sorted }
 }
 
 /// What another crate's type check can read of a file that its interface hash (`FileDigest::iface`,
@@ -948,15 +955,12 @@ pub(crate) fn body_hash(pf: &ParsedFile, d: &FileDigest, item: ItemId) -> Option
 /// text or in an expansion it calls).
 fn hash_body(idx: &BodyInputs<'_>, d: &FileDigest, item: ItemId, no_include: bool) -> Option<u128> {
     // an item a body defines: that body's text
-    let item = match d.nested_in.binary_search_by_key(&item.0, |x| x.0) {
-        Ok(k) => ItemId(d.nested_in[k].1),
-        Err(_) => item,
-    };
-    let (lo, hi) = d.hole(item.0)?;
+    let owner = d.hole_owner(item);
+    let (lo, hi) = d.hole(owner)?;
     let mut h = hash_text(idx, "body", lo, hi, no_include)?;
     // items the body defines are identified by their file offset (stable::def_ident: TypeId,
     // folded into this code): the body's place is part of its code then
-    if d.nested_in.iter().any(|x| x.1 == item.0) {
+    if d.defines_items(owner) {
         h.u32(lo);
     }
     Some(h.finish128())
@@ -1504,6 +1508,35 @@ pub(crate) fn file_digests(prog: &crate::program::Program) -> Vec<Option<std::sy
 #[cfg(test)]
 mod tests {
     use crate::program::{DefId, DefKind};
+
+    #[test]
+    fn restored_nested_owners_keep_the_enclosing_offset_in_body_hashes() {
+        let session = std::sync::Arc::new(crate::Session::default());
+        for n in [2, 24] {
+            let mut src = String::from("fn plain() {}\n");
+            for i in 0..n { src.push_str(&format!("fn f{i}() {{ fn a() {{}} fn b() {{}} }}\n")); }
+            let hashes = |text: &str| {
+                let pf = crate::parser::parse_owned(&session, text.as_bytes().to_vec(), 2021).unwrap();
+                let d = super::file_digest(&pf);
+                assert_eq!(d.nested_in.len(), 2 * n);
+                let bytes = d.encode(42);
+                let (read, extra) = super::FileDigest::decode(&bytes).unwrap();
+                assert_eq!(extra, 42);
+                assert!(read.nested_owners.get().is_none());
+                for &(child, owner) in &d.nested_in {
+                    let hash = super::body_hash(&pf, &read, super::ItemId(child)).unwrap();
+                    assert_eq!(Some(hash), super::body_hash(&pf, &d, super::ItemId(owner)));
+                }
+                assert_eq!(read.nested_owners.get().is_some(), n == 24);
+                assert_eq!(read.encode(extra), bytes);
+                pf.ast.root_items.iter().map(|&id| super::body_hash(&pf, &read, id).unwrap()).collect::<Vec<_>>()
+            };
+            let original = hashes(&src);
+            let shifted = hashes(&format!("// moved\n{src}"));
+            assert_eq!(original[0], shifted[0]);
+            assert!(original[1..].iter().zip(&shifted[1..]).all(|(a, b)| a != b));
+        }
+    }
 
     #[test]
     fn body_tokens_preserve_indices_across_overlaps_and_unordered_input() {
