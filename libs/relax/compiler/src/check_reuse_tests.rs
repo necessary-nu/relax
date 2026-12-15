@@ -1906,6 +1906,48 @@ fn the_item_lint_passes_report_alike_on_any_thread_count() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Serial lint-level checking and the walk beside signatures must publish
+/// the same reports and expectations, even across a failed check and repair.
+#[test]
+fn lint_levels_and_replayed_methods_survive_edits_and_recovery() {
+    if std::env::var_os(CHILD).is_some() { return; }
+    let lib = "
+        pub struct Left;
+        pub struct Right;
+        impl Left { pub fn value(self) -> usize { 1 } }
+        impl Right { pub fn value(self) -> usize { 2 } }
+        #[expect(non_snake_case)] pub fn Loud() {}
+        #[expect(non_snake_case)] pub fn quiet() {}
+        pub fn both() -> usize {
+            #[expect(unused_variables)] let local = Left.value();
+            Left.value() + Right.value()
+        }
+        #[warn(made_up_lint)] pub fn marker() -> usize { 3 }
+    ";
+    let dir = package("lint-levels-methods", &[("lib.rs", lib), ("bin.rs", "fn main() {}\n")]);
+    let compare = |src: &str| {
+        std::fs::write(dir.join("lib.rs"), src).unwrap();
+        let serial = check_in_child(&dir, false, &[("RELAX_JOBS", "1")]);
+        let parallel = check_in_child(&dir, true, &[("RELAX_JOBS", "8")]);
+        assert_eq!((&serial.diags, serial.code), (&parallel.diags, parallel.code), "{parallel:?}");
+        parallel
+    };
+    let first = compare(lib);
+    assert_eq!(first.code, 0, "{first:?}");
+    assert_eq!(first.diags.iter().filter(|d| d.contains("unfulfilled")).count(), 1, "{first:?}");
+    assert!(first.diags.iter().any(|d| d.contains("made_up_lint")), "{first:?}");
+    let edited = lib.replace("{ 3 }", "{ 4 }");
+    let warm = compare(&edited);
+    assert!(warm.items > 0 && warm.replayed >= 3, "{warm:?}");
+    let (_, verified) = reused_and_verified(&dir, &[("RELAX_JOBS", "8")], "same-named methods");
+    assert!(verified.verified >= 3, "{verified:?}");
+    let bad = compare(&edited.replace("#[warn(made_up_lint)]", "#[deny]"));
+    assert_ne!(bad.code, 0, "{bad:?}");
+    let repaired = compare(&edited.replace("{ 4 }", "{ 5 }"));
+    assert_eq!(repaired.code, 0, "{repaired:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A workspace whose members `mid` and `app_pkg` an app check checks, `app_pkg` on `mid` and on
 /// `dep` outside the workspace, which it does not check. One cache serves the checks.
 struct Incr2b(std::path::PathBuf);

@@ -3186,6 +3186,13 @@ pub(crate) fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: V
         None => crate_level_errors(prog, tcx, whole(prog), st),
     };
     let mut crate_found = None;
+    let files_at_owners = u.prog.files.len();
+    // Structured errors are recorded outside the lint bucket. Keep their
+    // normal phase, and avoid moving lazy parsing or interning into the walk.
+    let prepare_levels = resident.is_none() && !compile && jobs() > 1
+        && relax_types::lint::enabled() && !crate::diag::enabled()
+        && !(u.prog.has_lazy_files && u.prog.files.iter().zip(&u.prog.file_crate)
+            .any(|(pf, &k)| own[k as usize] && pf.lazy.is_some()));
     // a resident check's fresh crates: the file lints of every file, or of the files a body edit
     // changed (`LintJobs`), the others' kept
     let mut lint_jobs = resident.as_deref_mut().map(|b| { let mut j = b.lint_jobs(&u.prog, &fresh_crates); b.plan_items(&u.prog, &mut j); j });
@@ -3203,7 +3210,14 @@ pub(crate) fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: V
             // and the crate-level checks, which read what collection made too
             let crate_checks = std::thread::Builder::new().name("run-check-crates".into()).stack_size(256 << 20).spawn_scoped(sc, || {
                 let _z = crate::zone_alloc::compiler_thread();
-                check_level(prog, tcx, &mut StepTimes::new("item_checks"))
+                let found = check_level(prog, tcx, &mut StepTimes::new("item_checks"));
+                let levels = prepare_levels.then(|| {
+                    let mut st = StepTimes::new("beside the signatures");
+                    let levels = relax_types::lint_levels::PendingLevels::collect(prog, own);
+                    st.mark("lint_levels");
+                    levels
+                });
+                (found, levels)
             }).expect("check crates");
             let lint_jobs = &lint_jobs;
             let lints = std::thread::Builder::new().name("run-check-lints".into()).stack_size(256 << 20).spawn_scoped(sc, move || {
@@ -3255,13 +3269,15 @@ pub(crate) fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: V
     let t_items0 = std::time::Instant::now();
     let mut st = StepTimes::new("item_checks");
     // (found beside the signatures; again if a signature loaded a file that brought definitions)
-    let (crate_level, refused_imports) = crate_found.filter(|_| u.prog.defs.len() == defs_at_owners)
-        .unwrap_or_else(|| check_level(&u.prog, &u.tcx, &mut st));
+    let ((crate_level, refused_imports), levels) = crate_found
+        .filter(|_| u.prog.defs.len() == defs_at_owners && u.prog.files.len() == files_at_owners)
+        .unwrap_or_else(|| (check_level(&u.prog, &u.tcx, &mut st), None));
     if let Some(b) = resident.as_deref_mut() { b.level_clean = crate_level.is_empty(); }
     errors.extend(crate_level);
     erroneous_imports.extend(refused_imports);
-    let level_errors = match (resident.as_deref_mut(), lint_jobs.as_ref()) {
-        (Some(b), Some(jobs)) => b.lint_levels(&u.prog, jobs),
+    let level_errors = match (resident.as_deref_mut(), lint_jobs.as_ref(), levels) {
+        (Some(b), Some(jobs), _) => b.lint_levels(&u.prog, jobs),
+        (_, _, Some(levels)) => levels.publish(),
         _ => relax_types::lint_levels::check(&u.prog, &own),
     };
     errors.extend(staged(Stage::new(Phase::Early, 2), level_errors)); st.mark("lint_levels");

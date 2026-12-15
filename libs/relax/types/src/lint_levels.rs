@@ -113,10 +113,35 @@ fn is_group(n: &str) -> bool {
 pub fn check(prog: &Program, own: &[bool]) -> Vec<String> {
     if !lint::enabled() { return Vec::new(); }
     begin();
-    let out = check_files(prog, own, None);
+    publish(check_files(prog, own, None))
+}
+
+fn publish(out: LevelsOut) -> Vec<String> {
     push_expectations(&out.expectations);
     note_raised(!out.raised.is_empty());
     out.errors.into_iter().map(|(_, e)| e).collect()
+}
+
+/// A nonresident check can walk the attributes beside the signatures. The
+/// results stay private until the normal lint-level phase, after item lints.
+pub struct PendingLevels {
+    out: LevelsOut,
+    reported: Vec<lint::Reported>,
+    fulfilled: Vec<(AttrKey, u32)>,
+}
+
+impl PendingLevels {
+    pub fn collect(prog: &Program, own: &[bool]) -> Self {
+        let (out, reported, fulfilled) = lint::capture_scoped(|| check_files(prog, own, None));
+        Self { out, reported, fulfilled }
+    }
+
+    pub fn publish(self) -> Vec<String> {
+        begin();
+        let fulfilled: Vec<_> = self.fulfilled.into_iter().map(|(key, _)| key).collect();
+        lint::replay_reported_and_fulfilled(&self.reported, &fulfilled);
+        publish(self.out)
+    }
 }
 
 /// `check`'s walk over the lint attributes the files `files` hold (None: all), its expectations
