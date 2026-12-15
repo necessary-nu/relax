@@ -3913,6 +3913,31 @@ pub fn finish(prog: &Program, own: &[bool]) {
     pt.report(own.iter().filter(|&&o| o).count());
 }
 
+fn macro_word(b: u8) -> bool { b.is_ascii_alphanumeric() || b == b'_' }
+
+/// A textual fallback for unexpanded bodies, including comments and strings.
+/// Search for the rarer punctuation first. A raw invocation counts for both spellings.
+fn written_macro_names<'a>(s: &'a [u8], set: &mut HashSet<&'a [u8]>) {
+    use std::io::BufRead;
+    let mut tail = s;
+    while !tail.is_empty() {
+        // A byte slice cannot fail to read.
+        tail.skip_until(b'!').unwrap();
+        let bang = s.len() - tail.len() - 1;
+        if s[bang] != b'!' { break; }
+        if tail.first() == Some(&b'=') { continue; }
+        let mut end = bang;
+        while end > 0 && s[end - 1].is_ascii_whitespace() { end -= 1; }
+        let mut at = end;
+        while at > 0 && macro_word(s[at - 1]) { at -= 1; }
+        if at == end { continue; }
+        set.insert(&s[at..end]);
+        if at >= 2 && &s[at - 2..at] == b"r#" && (at == 2 || !macro_word(s[at - 3])) {
+            set.insert(&s[at - 2..end]);
+        }
+    }
+}
+
 /// rustc_resolve `check_unused_macros`, after the checked crates' bodies are all expanded: a
 /// private `macro_rules!` no invocation resolved to, and the rules of the others that no
 /// expansion matched.
@@ -3923,7 +3948,6 @@ fn unused_macros(prog: &Program, own: &[bool]) {
     // Bodies nothing demanded are never expanded, so an invocation inside one leaves no record:
     // a macro whose `name!` is written anywhere in the checked crates counts as used: its name
     // after no word byte, then spaces and a `!` that is not `!=`.
-    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     fn src(f: &ParsedFile) -> &[u8] { &f.src[..(f.src_len as usize).min(f.src.len())] }
     let bang_at = |s: &[u8], mut j: usize| { while j < s.len() && s[j].is_ascii_whitespace() { j += 1; } j < s.len() && s[j] == b'!' && s.get(j + 1) != Some(&b'=') };
     let written_at = |n: &[u8]| -> bool {
@@ -3934,7 +3958,7 @@ fn unused_macros(prog: &Program, own: &[bool]) {
             while let Some(k) = s[from..].windows(n.len()).position(|w| w == n) {
                 let at = from + k;
                 from = at + 1;
-                if at > 0 && word(s[at - 1]) { continue; }
+                if at > 0 && macro_word(s[at - 1]) { continue; }
                 if bang_at(s, at + n.len()) { return true; }
             }
             false
@@ -3948,18 +3972,7 @@ fn unused_macros(prog: &Program, own: &[bool]) {
         let mut set = HashSet::default();
         for (i, f) in prog.files.iter().enumerate() {
             if !own_file(i) { continue; }
-            let s = src(f);
-            let mut at = 0;
-            while at < s.len() {
-                if !word(s[at]) || (at > 0 && word(s[at - 1])) { at += 1; continue; }
-                let mut end = at;
-                while end < s.len() && word(s[end]) { end += 1; }
-                if bang_at(s, end) {
-                    set.insert(&s[at..end]);
-                    if at >= 2 && &s[at - 2..at] == b"r#" && (at == 2 || !word(s[at - 3])) { set.insert(&s[at - 2..end]); }
-                }
-                at = end;
-            }
+            written_macro_names(src(f), &mut set);
         }
         set
     };
@@ -4002,7 +4015,7 @@ fn unused_macros(prog: &Program, own: &[bool]) {
         if !resolved && !any_rule {
             let n = d.name.as_bytes();
             let plain = n.strip_prefix(b"r#").unwrap_or(n);
-            let is_written = if !plain.is_empty() && plain.iter().all(|&b| word(b)) { written.get_or_insert_with(written_names).contains(n) } else { written_at(n) };
+            let is_written = if !plain.is_empty() && plain.iter().all(|&b| macro_word(b)) { written.get_or_insert_with(written_names).contains(n) } else { written_at(n) };
             if is_written { continue; }
             if pf.expansion_kind(d.pos) == crate::parser::ExpnKind::ExternalRules { continue; }
             emit(prog, def(), &UNUSED_MACROS, file as u32, d.pos, &format!("unused macro definition: `{}`", d.name));
@@ -4159,6 +4172,15 @@ pub(crate) fn absolute_use_paths(prog: &Program, d: DefId, file: u32, item: &Ite
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn written_macros_keep_word_boundaries_and_raw_spellings() {
+        let mut names = HashSet::default();
+        written_macro_names(b"!! a!=b; r#raw \t!(); ar#suffix!(); // comment!\n\"text !\" ignored", &mut names);
+        written_macro_names(b"last!", &mut names);
+        let expected: HashSet<_> = ["raw", "r#raw", "suffix", "comment", "text", "last"].iter().map(|s| s.as_bytes()).collect();
+        assert_eq!(names, expected);
+    }
 
     fn source(text: &str) -> (Program, Tcx) {
         let path = std::env::temp_dir().join(format!("relax-chk3-early-{}-{}.rs", std::process::id(), crate::conc::thread_id()));
