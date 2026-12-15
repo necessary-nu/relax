@@ -1034,7 +1034,6 @@ impl<'a> Visitor<'a> for BodyRefs<'a> {
 /// `pub use`, and what such items expose (variants, `pub` fields, trait items, the `pub` items
 /// of impls of reachable types).
 pub struct Reach {
-    own: Vec<bool>,
     pub defs: FxSet<DefId>,
     /// `defs` before the types of reachable interfaces were added: what a path can name
     pub named: FxSet<DefId>,
@@ -1070,26 +1069,33 @@ fn use_leaves(ast: &Ast, t: &UseTree, prefix: &mut Vec<PathSeg>, out: &mut Vec<(
     }
 }
 
+/// Scratch for one visibility computation. A definition enters the next batch
+/// on its first insertion. Neither the queue nor blocked impls survive in DeadBase.
+struct ReachWork<'a> {
+    own: &'a [bool],
+    defs: FxSet<DefId>,
+    fields: FxSet<FieldKey>,
+    pending: Vec<DefId>,
+    blocked: FxMap<DefId, Vec<DefId>>,
+}
+
 impl Reach {
     fn compute(prog: &Program, tcx: &Tcx, c: &CrateItems) -> Reach {
         let own = &c.own[..];
-        let mut r = Reach { own: own.to_vec(), defs: FxSet::default(), named: FxSet::default(), fields: FxSet::default() };
-        let mut done: FxSet<u32> = FxSet::default();
+        let mut r = ReachWork {
+            own, defs: FxSet::default(), fields: FxSet::default(),
+            pending: Vec::new(), blocked: FxMap::default(),
+        };
+        let mut done = FxSet::default();
         r.module(prog, prog.crates[c.krate as usize].root_mod, &mut done);
-        // the crate's impls; one that is reached stays reached (`impls` keeps the others)
-        let mut impls: Vec<DefId> = c.defs.iter().copied().filter(|&d| prog.def(d).kind == DefKind::Impl).collect();
-        r.impls(prog, tcx, &mut impls);
-        r.named = r.defs.clone();
-        // the types a reachable item mentions in its interface are reachable too; each item's
-        // interface is read once: what it names that is not reached yet is reached by this round
-        let mut done2: FxSet<u32> = FxSet::default();
-        let mut scanned: FxSet<DefId> = FxSet::default();
-        loop {
-            let mut found: Vec<DefId> = Vec::new();
-            let fresh: Vec<DefId> = r.defs.iter().copied().filter(|d| !scanned.contains(d)).collect();
-            scanned.extend(fresh.iter().copied());
+        for &d in &c.defs {
+            if prog.def(d).kind == DefKind::Impl { r.visit_impl(prog, tcx, d); }
+        }
+        let named = r.defs.clone();
+        // Read a batch against a stable set. Newly exposed interfaces run next.
+        while !r.pending.is_empty() {
             let reached = &r.defs;
-            found.extend(crate::lint::par_split(&fresh, c.split, |&d, found| {
+            let found = crate::lint::par_split(&r.pending, c.split, |&d, found| {
                 let k = prog.def(d).kind;
                 if !matches!(k, DefKind::Fn | DefKind::AssocFn | DefKind::Struct | DefKind::Union | DefKind::Enum | DefKind::Trait | DefKind::TypeAlias | DefKind::Const | DefKind::Static | DefKind::AssocConst | DefKind::AssocTy | DefKind::Impl | DefKind::ForeignFn | DefKind::ForeignStatic) { return; }
                 for u in item_refs_in(prog, d, true) {
@@ -1098,59 +1104,64 @@ impl Reach {
                         if own.get(prog.def(t).krate as usize).copied().unwrap_or(false) && matches!(tk, DefKind::Struct | DefKind::Union | DefKind::Enum | DefKind::Trait | DefKind::TypeAlias) && !reached.contains(&t) { found.push(t); }
                     }
                 }
-            }));
-            if found.is_empty() { break; }
-            for t in found { let td = prog.def(t); r.mark_item(prog, td.file, td.item, t, &mut done2); }
-            // the impls of the types just reached expose their items too
-            r.impls(prog, tcx, &mut impls);
-        }
-        r
-    }
-
-    /// The `pub` items of impls of reachable types, and every item of a trait impl whose trait
-    /// and type are reachable. `impls`: the checked crates' impls not reached yet; the reached
-    /// ones leave it (their items are in `defs` for good).
-    fn impls(&mut self, prog: &Program, tcx: &Tcx, impls: &mut Vec<DefId>) {
-        let own = &self.own;
-        let defs = &mut self.defs;
-        let local = |k: DefId| own.get(prog.def(k).krate as usize).copied().unwrap_or(false);
-        impls.retain(|&d| {
-            let def = *prog.def(d);
-            let ast = &prog.files[def.file as usize].ast;
-            let ItemKind::Impl(row) = ast.item(def.item).kind else { return false };
-            let imp = *ast.row(row);
-            let self_reach = match tcx.impl_self(prog, d).map(|t| *tcx.tys.kind(t)) {
-                Some(TyKind::Adt(a, ..)) => !local(a) || defs.contains(&a),
-                Some(_) => true,
-                // (no self type: never reached)
-                None => return false,
-            };
-            if !self_reach { return true; }
-            let trait_reach = match imp.trait_.get() {
-                None => None,
-                Some(_) => Some(tcx.impl_trait(prog, d).map_or(true, |t| !local(t) || defs.contains(&t))),
-            };
-            if trait_reach == Some(false) { return true; }
-            if trait_reach.is_some() { defs.insert(d); }
-            for &it in ast.list(imp.items) {
-                if let Some(&cd) = prog.item_defs.get(&(def.file, it.0)) {
-                    if trait_reach.is_some() || ast.item(it).vis().is_pub() { defs.insert(cd); }
+            });
+            r.pending.clear();
+            for t in found {
+                if r.defs.contains(&t) { continue; }
+                let td = prog.def(t);
+                r.mark_item(prog, td.file, td.item, t, &mut done);
+                if let Some(waiting) = r.blocked.remove(&t) {
+                    for d in waiting { r.visit_impl(prog, tcx, d); }
                 }
             }
-            false
-        });
+        }
+        Reach { defs: r.defs, named, fields: r.fields }
+    }
+}
+
+impl ReachWork<'_> {
+    fn insert(&mut self, d: DefId) {
+        if self.defs.insert(d) { self.pending.push(d); }
+    }
+
+    /// Wait on the first missing local key. When the self type becomes
+    /// reachable an impl may still have to wait for its trait.
+    fn visit_impl(&mut self, prog: &Program, tcx: &Tcx, d: DefId) {
+        let def = prog.def(d);
+        let ast = &prog.files[def.file as usize].ast;
+        let ItemKind::Impl(row) = ast.item(def.item).kind else { return };
+        let imp = ast.row(row);
+        let Some(ty) = tcx.impl_self(prog, d) else { return };
+        let mut wait = |key: DefId| {
+            if !self.own.get(prog.def(key).krate as usize).copied().unwrap_or(false) || self.defs.contains(&key) { return false; }
+            self.blocked.entry(key).or_default().push(d);
+            true
+        };
+        if let TyKind::Adt(a, ..) = *tcx.tys.kind(ty) {
+            if wait(a) { return; }
+        }
+        let trait_impl = imp.trait_.get().is_some();
+        if trait_impl {
+            if tcx.impl_trait(prog, d).is_some_and(wait) { return; }
+            self.insert(d);
+        }
+        for &it in ast.list(imp.items) {
+            if trait_impl || ast.item(it).vis().is_pub() {
+                if let Some(&cd) = prog.item_defs.get(&(def.file, it.0)) { self.insert(cd); }
+            }
+        }
     }
 
     fn mark_item(&mut self, prog: &Program, file: u32, it: ItemId, d: DefId, done: &mut FxSet<u32>) {
         let ast = &prog.files[file as usize].ast;
-        self.defs.insert(d);
+        self.insert(d);
         match ast.item(it).kind {
             ItemKind::Mod(_) => {
                 let m = prog.def(d).sub;
                 self.module(prog, m, done);
             }
             ItemKind::Enum(_) => {
-                for &v in &prog.variants[prog.def(d).sub as usize] { self.defs.insert(v); }
+                for &v in &prog.variants[prog.def(d).sub as usize] { self.insert(v); }
             }
             ItemKind::Struct(r) => {
                 if let VariantData::Struct(l) | VariantData::Tuple(l) = ast.row(r).data {
@@ -1162,7 +1173,7 @@ impl Reach {
             }
             ItemKind::Trait(r) => {
                 for &c in ast.list(ast.row(r).items) {
-                    if let Some(&cd) = prog.item_defs.get(&(file, c.0)) { self.defs.insert(cd); }
+                    if let Some(&cd) = prog.item_defs.get(&(file, c.0)) { self.insert(cd); }
                 }
             }
             _ => {}
@@ -1182,20 +1193,18 @@ impl Reach {
         let def = prog.def(d);
         // another crate's items are not ours to judge
         if !self.own.get(def.krate as usize).copied().unwrap_or(false) { return; }
-        let ast = &prog.files[def.file as usize].ast;
         if def.kind == DefKind::Variant {
-            self.defs.insert(d);
-            self.defs.insert(def.parent);
+            self.insert(d);
+            self.insert(def.parent);
             return;
         }
         if matches!(def.kind, DefKind::Prim(_)) { return; }
         self.mark_item(prog, def.file, def.item, d, done);
-        let _ = ast;
     }
 
     fn module(&mut self, prog: &Program, m: u32, done: &mut FxSet<u32>) {
         if !done.insert(m) { return; }
-        self.defs.insert(prog.mods[m as usize].def);
+        self.insert(prog.mods[m as usize].def);
         let (file, items) = module_items(prog, m);
         let ast = &prog.files[file as usize].ast;
         for it in items {
@@ -1234,7 +1243,7 @@ impl Reach {
         for it in module_items(prog, m).1 {
             if let ItemKind::ForeignMod(r) = ast.item(it).kind {
                 for &c in ast.list(ast.row(r).items) {
-                    if ast.item(c).vis().is_pub() { if let Some(&cd) = prog.item_defs.get(&(file, c.0)) { self.defs.insert(cd); } }
+                    if ast.item(c).vis().is_pub() { if let Some(&cd) = prog.item_defs.get(&(file, c.0)) { self.insert(cd); } }
                 }
             }
         }

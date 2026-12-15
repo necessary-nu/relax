@@ -1008,6 +1008,35 @@ fn a_lock_dropped_by_a_wildcard_fails_the_check() {
     assert_eq!(warnings, ["error: non-binding let on a synchronization lock [let_underscore_lock]"; 4]);
 }
 
+/// The type and trait of an impl may first appear in different rounds of
+/// interface traversal. A reachable impl can itself expose another type.
+#[test]
+fn private_modules_expose_types_through_successive_interfaces() {
+    let Some(warnings) = warnings_in_child("check_lint_tests::private_modules_expose_types_through_successive_interfaces") else {
+        check_package(r#"
+            #![warn(unnameable_types)]
+            mod hidden {
+                pub struct Start(pub *const Next);
+                pub struct Next;
+                impl Next { pub fn visit(_: End) {} }
+                pub enum End { Again(Start) }
+                pub trait Later { fn f(); }
+                impl Later for Start { fn f() {} }
+                pub trait First { fn g(); }
+                impl First for Next { fn g() {} }
+            }
+            pub use hidden::First;
+            pub fn entry(_: hidden::Start) {}
+            pub fn bound<T: hidden::Later>() {}
+        "#, &[]);
+        return;
+    };
+    for name in ["Start", "Next", "End", "Later"] {
+        assert!(warnings.iter().any(|w| w.contains(&format!("`{name}` is reachable but cannot be named"))), "{warnings:?}");
+    }
+    assert!(!warnings.iter().any(|w| w.contains("`First`") || w.contains("[dead_code]")), "{warnings:?}");
+}
+
 /// The cases of `a_constants_steps_reach_long_running_const_eval_where_rustcs_do`, one per line
 /// (each its own functions, so each line's diagnostics are its own): a shape at N - 1 steps short
 /// of the tiny limit and at N, then an allowed constant, an endless one and a warn-level one.
