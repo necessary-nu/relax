@@ -56,13 +56,13 @@ pub fn def_ident(prog: &Program, d: DefId, h: &mut Sip128) {
     // an impl, or an item inside an impl / trait / enum, named through its parent
     if let Some(named) = parent_names(prog, d) {
         match named {
-            ParentNamed::Impl(head) => { h.str("impl"); h.write(&head); }
+            ParentNamed::Impl(head, twin) => { h.str("impl"); h.write(head); h.u32(twin); }
             ParentNamed::Item(p) => { h.str("in"); def_ident(prog, p, h); }
         }
         return;
     }
     match prog.file_paths.get(def.file as usize) {
-        Some(p) => h.str(&crate::dirs::anchored(p)),
+        Some(p) => crate::dirs::hash_anchored(h, p),
         None => h.str(""),
     }
     let (owner, ord) = block_place(prog, d);
@@ -129,10 +129,10 @@ fn path_names(prog: &Program, d: DefId) -> bool {
     ns.get(&def.name) == Some(&d) && prog.syms.str(def.name) != "_"
 }
 
-enum ParentNamed {
+enum ParentNamed<'a> {
     /// a module-level impl: its header text (`impl<T> Trait for Type<T>`), whitespace dropped,
     /// and its ordinal among the file's impls with that header (identical twins differ)
-    Impl(Vec<u8>),
+    Impl(&'a [u8], u32),
     /// an associated item, a variant or field, a closure, an anonymous constant or an opaque
     /// type: its parent's identity names it with its own path
     Item(DefId),
@@ -149,16 +149,14 @@ enum ParentNamed {
 /// `[u8; FOUR]` and `[u8; TWO]` gave their lengths' constants one identity the same way. An item
 /// declared in a body (a struct, enum or impl in a fn's block) keeps its place: two enums `E`
 /// in two blocks of one fn have one parent and one name.
-fn parent_names(prog: &Program, d: DefId) -> Option<ParentNamed> {
+fn parent_names(prog: &Program, d: DefId) -> Option<ParentNamed<'_>> {
     use crate::program::DefKind;
     let def = prog.def(d);
     if def.kind == DefKind::Impl {
         let m = prog.mods.get(def.scope as usize)?;
         if m.lexical_parent.is_some() || m.def != def.parent { return None; }
         let (head, twin) = prog.files.get(def.file as usize)?.impl_head(def.item)?;
-        let mut v = head.to_vec();
-        v.extend_from_slice(&twin.to_le_bytes());
-        return Some(ParentNamed::Impl(v));
+        return Some(ParentNamed::Impl(head, twin));
     }
     let child = matches!(def.kind, DefKind::AssocFn | DefKind::AssocConst | DefKind::AssocTy | DefKind::Variant | DefKind::Field | DefKind::Closure | DefKind::AnonConst | DefKind::OpaqueTy);
     (child && def.parent != NO_DEF && prog.def(def.parent).kind != DefKind::Mod).then_some(ParentNamed::Item(def.parent))

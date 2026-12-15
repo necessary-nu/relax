@@ -1595,6 +1595,18 @@ mod tests {
             if !matches!(def.kind, DefKind::Impl | DefKind::AssocFn) || prog.syms.str(prog.crates[def.krate as usize].name) != "fixture" { continue; }
             let mut h = crate::sip::Sip128::new();
             crate::stable::def_ident(&prog, d, &mut h);
+            if def.kind == DefKind::Impl {
+                // Preserve the original single write of the header followed by its twin number.
+                let (head, twin) = prog.files[def.file as usize].impl_head(def.item).unwrap();
+                let mut reference = crate::sip::Sip128::new();
+                reference.str("fixture");
+                reference.str(&crate::dirs::anchored(&prog.file_paths[def.file as usize]));
+                reference.str(&prog.def_path(d));
+                reference.str("Impl");
+                reference.str("impl");
+                reference.write(&[head, &twin.to_le_bytes()].concat());
+                assert_eq!(h.finish128(), reference.finish128());
+            }
             let name = if def.kind == DefKind::Impl { format!("impl#{}", i) } else { prog.def_path(d) };
             out.push((name, h.finish128()));
         }
