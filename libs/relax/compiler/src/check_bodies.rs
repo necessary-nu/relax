@@ -92,6 +92,44 @@ pub(crate) struct DefIndex<'a> {
     crate_defs: OnceLock<Vec<Vec<DefId>>>,
     /// A crate's name-and-kind buckets, built when its first definition is asked.
     names: Vec<OnceLock<HashMap<(Sym, u32), Bucket>>>,
+    /// Built only when a body uses an import from a block.
+    blocks: OnceLock<BlockScopes>,
+}
+
+/// A block borrows its parent module's definition. The body's key already identifies
+/// the function and its text, so the opening brace relative to the item names the
+/// scope even after a source shift. Neither a block ID nor a module ID survives a load.
+#[derive(Default)]
+struct BlockScopes {
+    offsets: HashMap<u32, u32>,
+    modules: HashMap<(DefId, u32), Option<u32>>,
+}
+
+impl BlockScopes {
+    fn new(prog: &Program) -> Self {
+        let mut scopes = Self::default();
+        for (&(file, block), &m) in prog.block_mods.iter() {
+            let Some(&owner) = prog.block_owner.get(&m) else { continue };
+            let def = prog.def(owner);
+            if def.file != file || !matches!(def.kind, DefKind::Fn | DefKind::AssocFn) { continue; }
+            let pf = &prog.files[file as usize];
+            let id = crate::ast::BlockId(block);
+            if !pf.ast.has_item(def.item) || !pf.ast.has_block(id) { continue; }
+            let item = pf.ast.item(def.item);
+            let b = pf.ast.block(id);
+            // Blocks synthesized outside the owner's source span cannot be relocated.
+            if b.lo < item.lo || b.lo >= b.hi || b.hi > item.hi || pf.src.get(b.lo as usize) != Some(&b'{') { continue; }
+            let offset = b.lo - item.lo;
+            if offset >= BLOCK_SCOPE_BIT { continue; }
+            scopes.offsets.insert(m, offset);
+            scopes.modules.entry((owner, offset)).and_modify(|v| *v = None).or_insert(Some(m));
+        }
+        scopes
+    }
+
+    fn module(&self, owner: DefId, offset: u32) -> Option<u32> {
+        *self.modules.get(&(owner, offset))?
+    }
 }
 
 /// The definitions of one crate with one name and kind.
@@ -120,7 +158,12 @@ impl<'a> DefIndex<'a> {
             crate_ids: idents.iter().enumerate().map(|(i, &k)| (k, i as u32)).collect(),
             crate_defs: OnceLock::new(),
             names: prog.crates.iter().map(|_| OnceLock::new()).collect(),
+            blocks: OnceLock::new(),
         }
+    }
+
+    fn block_scopes(&self) -> &BlockScopes {
+        self.blocks.get_or_init(|| BlockScopes::new(self.prog))
     }
 
     /// The bucket of a name and kind in crate `krate`, its keys computed.
@@ -299,6 +342,7 @@ impl FactCodec for FactTable<'_, '_> {
             if self.index.module_of(d) != Some(m) { return None; }
             if let Some(&i) = self.module_at.get(&def) { return Some(i); }
             let i = u32::try_from(self.table.modules.len()).ok()?;
+            if i >= BLOCK_SCOPE_BIT { return None; }
             self.table.modules.push(def);
             Some(i)
         })();
@@ -375,7 +419,9 @@ impl<'i, 'a> FactResolver<'i, 'a> {
         for _ in 0..r.u32()? {
             table.defs.push(DefEntry { krate: r.u128()?, name: r.str()?, kind: r.u32()?, key: r.u128()? });
         }
-        for _ in 0..r.u32()? {
+        let modules = r.u32()?;
+        if modules > BLOCK_SCOPE_BIT { return None; }
+        for _ in 0..modules {
             let def = r.u32()?;
             if def as usize >= table.defs.len() { return None; }
             table.modules.push(def);
@@ -458,6 +504,37 @@ fn slices<T>(items: &[T]) -> std::slice::Chunks<'_, T> {
     items.chunks(items.len().div_ceil(crate::preload::jobs() * 4).max(1))
 }
 
+/// Only body verdicts have an owner. Item verdicts use the named-module table directly.
+/// Keep block references out of that shared table, including when extending a stored blob.
+struct BodyScope<'t, T> {
+    owner: DefId,
+    table: &'t mut T,
+}
+
+impl FactCodec for BodyScope<'_, FactTable<'_, '_>> {
+    fn def(&mut self, d: DefId) -> Option<u32> { self.table.def(d) }
+    fn krate(&mut self, k: u32) -> Option<u32> { self.table.krate(k) }
+    fn sym(&mut self, s: Sym) -> Option<u32> { self.table.sym(s) }
+    fn module(&mut self, m: u32) -> Option<u32> {
+        let index = self.table.index;
+        if !block_scope(index.prog, m) { return self.table.module(m); }
+        let scopes = index.block_scopes();
+        let offset = *scopes.offsets.get(&m)?;
+        // A use inherited from an enclosing function or an ambiguous span must be rechecked.
+        (scopes.module(self.owner, offset)? == m).then_some(BLOCK_SCOPE_BIT | offset)
+    }
+}
+
+impl FactDecodec for BodyScope<'_, FactResolver<'_, '_>> {
+    fn def(&mut self, i: u32) -> Option<DefId> { self.table.def(i) }
+    fn krate(&mut self, i: u32) -> Option<u32> { self.table.krate(i) }
+    fn sym(&mut self, i: u32) -> Option<Sym> { self.table.sym(i) }
+    fn module(&mut self, i: u32) -> Option<u32> {
+        if i & BLOCK_SCOPE_BIT == 0 { return self.table.module(i); }
+        self.table.index.block_scopes().module(self.owner, i & !BLOCK_SCOPE_BIT)
+    }
+}
+
 /// A body to decode: its blob (an index into the resolvers), the owner and the stored bytes.
 type Stored<'r> = (usize, DefId, &'r [u8]);
 
@@ -469,7 +546,7 @@ fn decode_bodies(tables: &[Option<FactResolver>], bodies: &[Stored]) -> Vec<(Def
         let mut resolver: Option<(usize, FactResolver)> = None;
         task.iter().map(|&(bi, d, bytes)| {
             if resolver.as_ref().is_none_or(|r| r.0 != bi) { resolver = tables[bi].as_ref().map(|t| (bi, t.fork())); }
-            (d, resolver.as_mut().and_then(|r| BodyFacts::decode(bytes, &mut r.1)))
+            (d, resolver.as_mut().and_then(|r| BodyFacts::decode(bytes, &mut BodyScope { owner: d, table: &mut r.1 })))
         }).collect::<Vec<_>>()
     }).into_iter().flatten().collect()
 }
@@ -510,7 +587,7 @@ fn encode_blobs<'i, 'a>(index: &'i DefIndex<'a>, blobs: &[Encode<'_, 'i, 'a>]) -
         let mut bodies = Vec::new();
         for (d, f) in blob.facts {
             let mut bytes = Vec::new();
-            if f.encode(&mut table, &mut bytes) { bodies.push((*d, bytes)); }
+            if f.encode(&mut BodyScope { owner: *d, table: &mut table }, &mut bytes) { bodies.push((*d, bytes)); }
         }
         let items = blob.items.and_then(|f| { let mut bytes = Vec::new(); f.encode(&mut table, &mut bytes).then_some(bytes) });
         Encoded { table, bodies, items }
@@ -717,7 +794,10 @@ impl ItemPhase {
 }
 
 /// The blob format's version: a blob of another is no blob of this check's (it is in the key).
-pub(crate) const BLOB_VERSION: u32 = 6;
+pub(crate) const BLOB_VERSION: u32 = 7;
+
+/// A body import's module word is a table index or a tagged owner-relative block offset.
+const BLOCK_SCOPE_BIT: u32 = 1 << 31;
 
 /// In a stored definition entry's kind (def_kind_code is under 256): a body-local definition,
 /// its ordinal in bits 8.., named by its owner's crate, name, kind and key (DefIndex::entry).
@@ -978,7 +1058,7 @@ impl Bodies {
             for d in ds {
                 self.stats.rechecked += 1;
                 let (lo, hi) = blob.entries[&self.owners[&d].1];
-                let stored = resolver.as_mut().and_then(|r| BodyFacts::decode(&blob.raw[lo..hi], r));
+                let stored = resolver.as_mut().and_then(|table| BodyFacts::decode(&blob.raw[lo..hi], &mut BodyScope { owner: d, table }));
                 let fresh = if unclean.contains(&d) { None } else {
                     let f = facts.binary_search_by_key(&d, |x| x.0).map_or(&none, |i| &facts[i].1);
                     f.stored_for(prog, d).map(|mut f| { f.retain_uses(prog, |c| self.checked[c as usize]); f.canonical() })
@@ -1242,7 +1322,7 @@ pub(crate) fn assert_round_trip(prog: &Program, tcx: &Tcx, own_all: &[bool], fac
             continue;
         };
         let mut bytes = Vec::new();
-        if stored.encode(&mut table, &mut bytes) { encoded.push((*owner, bytes)); storable.push((*owner, stored)); } else { failed += 1; }
+        if stored.encode(&mut BodyScope { owner: *owner, table: &mut table }, &mut bytes) { encoded.push((*owner, bytes)); storable.push((*owner, stored)); } else { failed += 1; }
     }
     let mut bytes = Vec::new();
     table.write(&mut bytes);
@@ -1328,6 +1408,44 @@ mod tests {
         let verify = check(dir, true, &venv);
         assert!(verify.differ == Some(0) && !verify.diags.iter().any(|d| d.contains("internal: ")), "{what}: a stored verdict differs from its body's check\n{}", verify.err);
         reused
+    }
+
+    #[test]
+    fn body_verdict_replays_imports_in_distinct_block_scopes() {
+        let lib = r#"
+            pub fn marker() -> u32 { std::cmp::max(10000, 200000) }
+            pub fn nested(x: u32) -> u32 {
+                use std::cmp::max as pick;
+                let a = { use std::cmp::min as pick; pick(x, 7) };
+                let b = { use std::cmp::max as pick; pick(x, 2) };
+                pick(a, b)
+            }
+            pub fn glob(x: u32) -> u32 {
+                use std::cmp::*;
+                min(x, 9)
+            }
+        "#;
+        let dir = package("block-imports", &[("lib.rs", lib), ("bin.rs", "fn main() { pkg::glob(pkg::nested(pkg::marker())); }")]);
+        let first = check(&dir, true, &[]);
+        assert!(first.diags.is_empty(), "{}", first.err);
+        // Change module numbering without changing later bodies' positions.
+        let moved = lib.replace("std::cmp::max(10000, 200000)", "use std::cmp::max; max(1, 2)");
+        assert_eq!(lib.len(), moved.len());
+        std::fs::write(dir.join("lib.rs"), &moved).unwrap();
+        let r = alike(&dir, &[], "earlier block added");
+        assert!(r.diags.is_empty(), "{}", r.err);
+        assert_eq!(r.replayed, 2, "both functions retain their own imports\n{}", r.err);
+
+        // Exercise the table extended by the previous edit. A use in another scope
+        // must not suppress the now-unused import in the first inner block.
+        let unused = moved.replace("pick(x, 7)", "x");
+        std::fs::write(dir.join("lib.rs"), &unused).unwrap();
+        let r = alike(&dir, &[], "shadowed local import unused");
+        assert_eq!(r.diags.iter().filter(|d| d.contains("unused import")).count(), 1, "{}", r.err);
+        std::fs::write(dir.join("lib.rs"), unused.replace("max(1, 2)", "\nmax(1, 2)")).unwrap();
+        let shifted = alike(&dir, &[], "shifted local import");
+        assert_eq!(shifted.diags.iter().filter(|d| d.contains("unused import")).count(), 1, "{}", shifted.err);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
