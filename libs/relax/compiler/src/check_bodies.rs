@@ -131,9 +131,25 @@ impl BlockScopes {
     }
 }
 
-/// The definitions of one crate with one name and kind.
-#[derive(Default)]
-struct Bucket {
+/// Most names have just one candidate. Allocate the list and reverse lookup
+/// only for a name and kind that occur more than once in the crate.
+enum Bucket {
+    One(DefId, OnceLock<u128>),
+    Many(Box<Candidates>),
+}
+
+impl Bucket {
+    fn push(&mut self, d: DefId) {
+        match self {
+            Self::One(first, _) => *self = Self::Many(Box::new(Candidates {
+                defs: vec![*first, d], keys: OnceLock::new(),
+            })),
+            Self::Many(c) => c.defs.push(d),
+        }
+    }
+}
+
+struct Candidates {
     /// In definition order.
     defs: Vec<DefId>,
     /// Computed when first asked.
@@ -165,8 +181,7 @@ impl<'a> DefIndex<'a> {
         self.blocks.get_or_init(|| BlockScopes::new(self.prog))
     }
 
-    /// The bucket of a name and kind in crate `krate`, its keys computed.
-    fn bucket(&self, krate: u32, name: Sym, kind: u32, memo: &mut Memo) -> Option<(&Bucket, &Keys)> {
+    fn bucket(&self, krate: u32, name: Sym, kind: u32) -> Option<&Bucket> {
         let names = self.names.get(krate as usize)?.get_or_init(|| {
             let by_crate = self.crate_defs.get_or_init(|| {
                 let mut by_crate = vec![Vec::new(); self.prog.crates.len()];
@@ -176,27 +191,39 @@ impl<'a> DefIndex<'a> {
             let mut names: HashMap<(Sym, u32), Bucket> = HashMap::default();
             for &d in &by_crate[krate as usize] {
                 let def = self.prog.def(d);
-                names.entry((def.name, def_kind_code(&def.kind))).or_default().defs.push(d);
+                names.entry((def.name, def_kind_code(&def.kind)))
+                    .and_modify(|b| b.push(d)).or_insert_with(|| Bucket::One(d, OnceLock::new()));
             }
             names
         });
-        let bucket = names.get(&(name, kind))?;
-        // (the initialiser asks the index nothing, so no cell waits on itself)
-        let keys = bucket.keys.get_or_init(|| {
-            let of: Vec<u128> = bucket.defs.iter().map(|&d| def_key_in(self.prog, self.tcx, self.idents, &mut memo.keys, &mut memo.files, d)).collect();
+        names.get(&(name, kind))
+    }
+
+    // Computing a key never asks the name index, so no cell waits on itself.
+    fn compute(&self, d: DefId, memo: &mut Memo) -> u128 {
+        def_key_in(self.prog, self.tcx, self.idents, &mut memo.keys, &mut memo.files, d)
+    }
+
+    fn keys<'b>(&self, candidates: &'b Candidates, memo: &mut Memo) -> &'b Keys {
+        candidates.keys.get_or_init(|| {
+            let of: Vec<u128> = candidates.defs.iter().map(|&d| self.compute(d, memo)).collect();
             let mut only = HashMap::with_capacity_and_hasher(of.len(), Default::default());
-            for (&key, &d) in of.iter().zip(&bucket.defs) { only.entry(key).and_modify(|x| *x = None).or_insert(Some(d)); }
+            for (&key, &d) in of.iter().zip(&candidates.defs) { only.entry(key).and_modify(|x| *x = None).or_insert(Some(d)); }
             Keys { of, only }
-        });
-        Some((bucket, keys))
+        })
     }
 
     /// `d`'s stable key (cache.rs `def_key_in`).
     fn key(&self, d: DefId, memo: &mut Memo) -> u128 {
         let def = self.prog.def(d);
-        let at = self.bucket(def.krate, def.name, def_kind_code(&def.kind), memo)
-            .and_then(|(b, k)| b.defs.binary_search(&d).ok().map(|i| k.of[i]));
-        at.unwrap_or_else(|| def_key_in(self.prog, self.tcx, self.idents, &mut memo.keys, &mut memo.files, d))
+        match self.bucket(def.krate, def.name, def_kind_code(&def.kind)) {
+            Some(Bucket::One(id, key)) if *id == d => *key.get_or_init(|| self.compute(d, memo)),
+            Some(Bucket::Many(c)) => match c.defs.binary_search(&d) {
+                Ok(i) => self.keys(c, memo).of[i],
+                Err(_) => self.compute(d, memo),
+            },
+            _ => self.compute(d, memo),
+        }
     }
 
     /// The stable entry of `d`; None: no definition of this program. A body-local definition
@@ -223,12 +250,17 @@ impl<'a> DefIndex<'a> {
     fn resolve(&self, e: &DefEntry, memo: &mut Memo) -> Option<DefId> {
         let krate = *self.crate_ids.get(&e.krate)?;
         let name = self.prog.syms.get(&e.name)?;
-        if e.kind & BODY_LOCAL_ENTRY_BIT != 0 {
+        let local = e.kind & BODY_LOCAL_ENTRY_BIT != 0;
+        let kind = if local { e.kind & 0xFF } else { e.kind };
+        let owner = match self.bucket(krate, name, kind)? {
+            Bucket::One(d, key) => (*key.get_or_init(|| self.compute(*d, memo)) == e.key).then_some(*d)?,
+            Bucket::Many(c) => (*self.keys(c, memo).only.get(&e.key)?)?,
+        };
+        if local {
             let ord = (e.kind & !BODY_LOCAL_ENTRY_BIT) >> 8;
-            let owner = (*self.bucket(krate, name, e.kind & 0xFF, memo)?.1.only.get(&e.key)?)?;
             return crate::cache::body_local_def(owner, ord);
         }
-        *self.bucket(krate, name, e.kind, memo)?.1.only.get(&e.key)?
+        Some(owner)
     }
 
     /// The module a module's own definition owns; a block borrowing another module's def: None.
@@ -1367,6 +1399,44 @@ mod tests {
     //! with the verdict store in its `store` folder. A check that replays prints what a check of
     //! every crate prints, and Verify mode finds every stored verdict as the body's check.
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn definition_buckets_require_a_unique_matching_key() {
+        use super::{Bucket, DefId, DefIndex, Memo, Program, Tcx, def_kind_code};
+        let session = std::sync::Arc::new(crate::Session::default());
+        let mut prog = Program::new(&session);
+        let src = "fn unique() {} mod a { fn shared() {} } mod b { fn shared() {} } trait T { fn clash(); }";
+        let dir = package("buckets", &[("lib.rs", src)]);
+        prog.load_crate("pkg", dir.join("lib.rs").to_str().unwrap(), 2021, crate::cfg::CfgSet::host(&session, &[]), vec![]).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        let named = |name: &str| (0..prog.defs.len() as u32).map(DefId).filter(|&d| prog.name(d) == name).collect::<Vec<_>>();
+        let unique = named("unique")[0];
+        let shared = named("shared");
+        assert_eq!(shared.len(), 2);
+        let clash = named("clash")[0];
+        // Two associated items with exactly the same identity must both be rejected.
+        let duplicate = prog.add_def(*prog.def(clash));
+        let tcx = Tcx::new();
+        let index = DefIndex::new(&prog, &tcx, &[42]);
+        let mut memo = Memo::default();
+        let bucket = |d| {
+            let def = prog.def(d);
+            index.bucket(def.krate, def.name, def_kind_code(&def.kind)).unwrap()
+        };
+        assert!(matches!(bucket(unique), Bucket::One(_, key) if key.get().is_none()));
+        assert!(matches!(bucket(shared[0]), Bucket::Many(c) if c.defs == shared));
+        for owner in [unique, shared[0], shared[1]] {
+            for d in [owner, DefId::body_local(owner, 5)] {
+                let mut e = index.entry(d, &mut memo).unwrap();
+                assert_eq!(index.resolve(&e, &mut memo), Some(d));
+                e.key ^= 1;
+                assert_eq!(index.resolve(&e, &mut memo), None);
+            }
+        }
+        assert_eq!(index.key(clash, &mut memo), index.key(duplicate, &mut memo));
+        let e = index.entry(clash, &mut memo).unwrap();
+        assert_eq!(index.resolve(&e, &mut memo), None);
+    }
 
     /// One child check: its diagnostic lines, its stderr, the bodies it replayed, and in Verify
     /// mode how many stored verdicts differ.
