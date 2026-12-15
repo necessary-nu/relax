@@ -1281,7 +1281,7 @@ struct Dead<'a> {
     /// what exploring a definition reads of the interface, kept by a `DeadBase` (empty: none kept)
     base_edges: &'a FxMap<DefId, Edges>,
     /// the ones this run read (a `DeadBase` built from it keeps them)
-    fresh_edges: FxMap<DefId, Edges>,
+    fresh_edges: Option<FxMap<DefId, Edges>>,
     /// the lint levels it asked of definitions and fields: kept (`levels`, a base's) or found
     /// this check (`new_levels`)
     levels: &'a Levels,
@@ -1403,7 +1403,7 @@ impl<'a> Dead<'a> {
                 if let Some(b) = body { self.apply(&b.refs); }
             }
         }
-        if let Some(e) = fresh { self.fresh_edges.insert(id, e); }
+        if let (Some(edges), Some(e)) = (&mut self.fresh_edges, fresh) { edges.insert(id, e); }
     }
 
     /// What exploring `id` reads of the interface.
@@ -2036,7 +2036,8 @@ fn late_lints(cx: &CrateCx<'_>, reach: &Reach, base: Option<&DeadBase>, keep: bo
     let own = &c.own[..];
     let (no_edges, no_allow, no_levels) = (FxMap::default(), FxMap::default(), Levels::default());
     let mut s = Dead { prog, tcx, own, refs, live: FxSet::default(), live_log: Vec::new(), live_fields: FxSet::default(), worklist: Vec::new(), scanned: FxSet::default(), propagated: false, ignored_derived: FxMap::default(), children,
-        base_edges: base.map_or(&no_edges, |b| &b.edges), fresh_edges: FxMap::default(), levels: base.map_or(&no_levels, |b| &b.levels), new_levels: Default::default(), allow_memo: base.map_or(&no_allow, |b| &b.allow) };
+        base_edges: base.map_or(&no_edges, |b| &b.edges), fresh_edges: keep.then(FxMap::default),
+        levels: base.map_or(&no_levels, |b| &b.levels), new_levels: Default::default(), allow_memo: base.map_or(&no_allow, |b| &b.allow) };
     let (seeds, allow) = match base {
         Some(b) => (b.seeds.clone(), FxMap::default()),
         None => seeds(&s, cx, reach),
@@ -2064,7 +2065,7 @@ fn late_lints(cx: &CrateCx<'_>, reach: &Reach, base: Option<&DeadBase>, keep: bo
         FxMap::default()
     };
     pt.mark("interface late lints");
-    let edges = std::mem::take(&mut s.fresh_edges);
+    let edges = s.fresh_edges.take().unwrap_or_default();
     let levels = s.new_levels.take();
     match base {
         Some(_) => Run::Kept { edges, levels, late },
