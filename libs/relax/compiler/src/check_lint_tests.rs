@@ -1113,3 +1113,24 @@ pub fn filtered(x: &[u32]) { x.iter().filter(|_| true); }
         "unused `Map` that must be used [unused_must_use]",
     ]);
 }
+
+/// Repeated keywords use their own definition's lint level. Non-ASCII identifiers
+/// are reported once per crate, independently of the keyword positions.
+#[test]
+fn token_lints_keep_keyword_scopes_and_crate_level_unicode() {
+    let Some(warnings) = warnings_in_child("check_lint_tests::token_lints_keep_keyword_scopes_and_crate_level_unicode") else {
+        return check_package(r#"
+            #![warn(keyword_idents_2024, non_ascii_idents)]
+            #[allow(keyword_idents_2024)]
+            pub fn quiet(gen: u32) -> u32 { gen+gen+gen+gen+gen+gen+gen+gen }
+            pub fn loud(gen: u32) -> u32 { gen }
+            pub fn raw(r#gen: u32) -> u32 { r#gen }
+            pub fn other(mått: u32) -> u32 { mått }
+        "#, &[]);
+    };
+    assert_eq!(warnings, [
+        "`gen` is a keyword in the 2024 edition [keyword_idents_2024]",
+        "`gen` is a keyword in the 2024 edition [keyword_idents_2024]",
+        "identifier contains non-ASCII characters [non_ascii_idents]",
+    ]);
+}

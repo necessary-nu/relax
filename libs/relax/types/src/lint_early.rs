@@ -345,6 +345,14 @@ pub fn token_lints_of_file(prog: &Program, f: usize, krate: u32) -> Vec<TokenHit
     let pf = &prog.files[f];
     {
         let edition = pf.edition;
+        // The scan stops at src_len. From 2018 on, only non-ASCII identifiers and
+        // (before 2024) the spelling `gen` can match. Keep token inputs on their own path.
+        if edition >= 2018 && !pf.token_input {
+            let text = &pf.src[..pf.src_len as usize];
+            if text.is_ascii() && (edition >= 2024 || std::str::from_utf8(text).is_ok_and(|s| !s.contains("gen"))) {
+                return hits;
+            }
+        }
         // For sparse/compact mapped token tables, re-lex only this own file's authored prefix
         // into a temporary Vec (dropped at loop end) so we never materialize the full token table.
         let mut local_toks: Option<Vec<crate::lexer::Tok>> = None;
@@ -364,7 +372,7 @@ pub fn token_lints_of_file(prog: &Program, f: usize, krate: u32) -> Vec<TokenHit
         let n = local_toks.as_ref().map_or_else(|| pf.toks.len(), Vec::len);
         // delimiters: whether each open one belongs to a macro definition or call
         let mut delims: Vec<bool> = Vec::new();
-        let mut spans: Option<Vec<(u32, u32, DefId)>> = None;
+        let mut keywords = Vec::new();
         let mut root: Option<DefId> = None;
         let mut prev = T::Eof;
         for i in 0..n {
@@ -392,16 +400,11 @@ pub fn token_lints_of_file(prog: &Program, f: usize, krate: u32) -> Vec<TokenHit
                     };
                     let non_ascii = t.kind == T::Ident && !raw.is_ascii();
                     if (kw.is_some() && !after_dollar) || non_ascii {
-                        let sp = spans.get_or_insert_with(|| def_spans(prog, f as u32));
                         let rt = *root.get_or_insert_with(|| crate_root(prog, krate));
-                        let mut def = rt;
-                        let mut best = u32::MAX;
-                        for &(lo, hi, d) in sp.iter() {
-                            if lo <= t.lo && t.lo < hi && hi - lo < best { best = hi - lo; def = d; }
-                        }
                         if let (Some((l, ed)), false) = (kw, after_dollar) {
                             let kwname = String::from_utf8_lossy(name);
-                            hits.push(TokenHit::Keyword { def, lint: l, pos: t.lo, msg: format!("`{}{}` is a keyword in the {} edition", prefix, kwname, ed) });
+                            keywords.push((t.lo, hits.len()));
+                            hits.push(TokenHit::Keyword { def: rt, lint: l, pos: t.lo, msg: format!("`{}{}` is a keyword in the {} edition", prefix, kwname, ed) });
                         }
                         if non_ascii { hits.push(TokenHit::NonAscii { root: rt, pos: t.lo, raw: raw.to_vec() }); }
                     }
@@ -410,8 +413,49 @@ pub fn token_lints_of_file(prog: &Program, f: usize, krate: u32) -> Vec<TokenHit
             }
             prev = t.kind;
         }
+        if !keywords.is_empty() {
+            assign_keyword_owners(&mut hits, keywords, &def_spans(prog, f as u32));
+        }
     }
     hits
+}
+
+/// Only keyword hits use the innermost definition. Leave hits in token order, including
+/// non-ASCII identifiers (always reported at the crate root).
+fn assign_keyword_owners(hits: &mut [TokenHit], mut keywords: Vec<(u32, usize)>, spans: &[(u32, u32, DefId)]) {
+    let mut set = |idx: usize, d| {
+        if let TokenHit::Keyword { def, .. } = &mut hits[idx] { *def = d; }
+    };
+    if keywords.len() <= 8 {
+        for (pos, idx) in keywords {
+            let mut best = u32::MAX;
+            for &(lo, hi, d) in spans {
+                if lo <= pos && pos < hi && hi - lo < best { best = hi - lo; set(idx, d); }
+            }
+        }
+        return;
+    }
+
+    // Visit definitions once in start order. The shortest live span wins, with ties
+    // resolved by the original definition order, exactly as in the direct scan.
+    use std::cmp::Reverse;
+    let mut order: Vec<_> = (0..spans.len()).collect();
+    order.sort_unstable_by_key(|&i| spans[i].0);
+    let mut pending = order.into_iter().peekable();
+    let mut live = std::collections::BinaryHeap::new();
+    keywords.sort_unstable();
+    for (pos, idx) in keywords {
+        while let Some(i) = pending.next_if(|&i| spans[i].0 <= pos) {
+            let (lo, hi, _) = spans[i];
+            if pos < hi && hi - lo < u32::MAX {
+                live.push(Reverse((hi - lo, i)));
+            }
+        }
+        while let Some(&Reverse((_, i))) = live.peek() {
+            if pos < spans[i].1 { set(idx, spans[i].2); break; }
+            live.pop();
+        }
+    }
 }
 
 fn tk(pf: &ParsedFile, i: usize) -> crate::lexer::Tok {
