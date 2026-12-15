@@ -76,6 +76,16 @@ struct Decl {
     exp: u32,
 }
 
+/// A module binding waiting for macro expansion. Its declaration ID is allocated
+/// only after resolving the written imports.
+struct ExpandedItem {
+    module: u32,
+    name: Sym,
+    ns: usize,
+    def: DefId,
+    exp: u32,
+}
+
 enum IK {
     Single { source: Sym, target: Sym, decls: [Pend; 3] },
     Glob { max_vis: Option<BindVis> },
@@ -271,10 +281,9 @@ impl Program {
         let (out, amb, macros, cached) = {
             let mut sim = Sim::new(self, own);
             sim.ext_tables = cached;
-            sim.init(false);
+            let expanded = sim.init();
             sim.resolve_imports();
-            sim.unexpanded.clear();
-            sim.init(true);
+            sim.expand(expanded);
             sim.resolve_imports();
             let out = sim.finalize_imports();
             let chains = sim.chain_summaries();
@@ -1002,52 +1011,59 @@ impl<'a> Sim<'a> {
         }
     }
 
-    /// Defines the items and imports written in the source (`expanded` false) or produced by macro
-    /// expansion (true). rustc expands macros while imports resolve: what an expansion makes is not
-    /// there while the written imports resolve, and a module that has such output has "unexpanded
-    /// invocations" until then.
-    fn init(&mut self, expanded: bool) {
+    /// Plant written items and imports. Collect the expanded items in the same
+    /// module, namespace and symbol order while the sorted bindings are at hand.
+    fn init(&mut self) -> Vec<ExpandedItem> {
         let p = self.p;
-        // (a resolution per item name of the checked modules at least: room for them up front)
-        if !expanded {
-            let names: usize = self.local_mods.iter().map(|&m| { let md = &p.mods[m as usize]; md.types.len() + md.values.len() + md.macros().len() }).sum();
-            self.res.reserve(names);
-            self.resolutions.reserve(names);
-        }
-        // items
+        let names: usize = self.local_mods.iter().map(|&m| {
+            let md = &p.mods[m as usize];
+            md.types.len() + md.values.len() + md.macros().len()
+        }).sum();
+        self.res.reserve(names);
+        self.resolutions.reserve(names);
+        let mut expanded = Vec::new();
+        let mut bindings = Vec::new();
         for mi in 0..self.local_mods.len() {
             let m = self.local_mods[mi];
             let md = &p.mods[m as usize];
-            for ns in 0..2 {
-                let tbl = if ns == 0 { &md.types } else { &md.values };
-                let mut names: Vec<(Sym, DefId)> = tbl.iter().map(|(n, d)| (*n, *d)).collect();
-                names.sort_unstable();
-                for (name, d) in names {
-                    if md.has_import_pub(&(name, ns_type(ns))) { continue; }
-                    let vis = p.precise_vis(m, name, ns_type(ns), d);
-                    let exp = self.exp_of(d);
-                    if (exp != 0) != expanded {
-                        if exp != 0 { self.unexpanded.insert(m); }
-                        continue;
+            for (ns, tbl) in [&md.types, &md.values, md.macros()].into_iter().enumerate() {
+                bindings.clear();
+                bindings.extend(tbl.iter().map(|(&n, &d)| (n, d)));
+                bindings.sort_unstable();
+                for &(name, def) in &bindings {
+                    if ns != 2 && md.has_import_pub(&(name, ns_type(ns))) { continue; }
+                    let exp = self.exp_of(def);
+                    if exp == 0 {
+                        self.plant_item(m, name, ns, def, exp);
+                    } else {
+                        self.unexpanded.insert(m);
+                        expanded.push(ExpandedItem { module: m, name, ns, def, exp });
                     }
-                    let decl = self.alloc(Decl { def: Some(d), import: None, ambiguity: None, vis, vis_max: None, vis_min: None, exp });
-                    self.plant_initial(m, name, ns, decl, expanded);
                 }
-            }
-            // the macro namespace: a `#[macro_export]` macro_rules! is a binding of its crate root
-            let mut names: Vec<(Sym, DefId)> = md.macros().iter().map(|(n, d)| (*n, *d)).collect();
-            names.sort_unstable();
-            for (name, d) in names {
-                let exp = self.exp_of(d);
-                if (exp != 0) != expanded {
-                    if exp != 0 { self.unexpanded.insert(m); }
-                    continue;
-                }
-                let decl = self.alloc(Decl { def: Some(d), import: None, ambiguity: None, vis: None, vis_max: None, vis_min: None, exp });
-                self.plant_initial(m, name, 2, decl, expanded);
             }
         }
-        // imports
+        self.init_imports(false);
+        expanded
+    }
+
+    /// The first round has resolved what it can without the macro output.
+    fn expand(&mut self, items: Vec<ExpandedItem>) {
+        self.unexpanded.clear();
+        for ExpandedItem { module, name, ns, def, exp } in items {
+            self.plant_item(module, name, ns, def, exp);
+        }
+        self.init_imports(true);
+    }
+
+    fn plant_item(&mut self, m: u32, name: Sym, ns: usize, def: DefId, exp: u32) {
+        // A macro_export macro_rules! is a binding of its crate root.
+        let vis = if ns == 2 { None } else { self.p.precise_vis(m, name, ns_type(ns), def) };
+        let decl = self.alloc(Decl { def: Some(def), import: None, ambiguity: None, vis, vis_max: None, vis_min: None, exp });
+        self.plant_initial(m, name, ns, decl, exp != 0);
+    }
+
+    fn init_imports(&mut self, expanded: bool) {
+        let p = self.p;
         for j in 0..self.local_imports.len() {
             let pi = self.local_imports[j];
             let im = &p.imports[pi];
@@ -2056,6 +2072,34 @@ mod tests {
     fn has(v: &[(String, usize)], text: &str, line: usize) -> bool { v.iter().any(|(m, l)| m.contains(text) && *l == line) }
 
     #[test]
+    fn expanded_bindings_wait_for_the_second_import_round() {
+        let (p, root, diags) = replayed("
+            macro_rules! make { () => { pub struct Made; pub fn run() {} } }
+            mod api { make!(); pub struct Written; }
+            pub use api::*;
+        ", 2021);
+        assert!(diags.is_empty(), "{diags:?}");
+        let mut sim = Sim::new(&p, &p.own_crates);
+        let expanded = sim.init();
+        let made = p.syms.get("Made").unwrap();
+        let run = p.syms.get("run").unwrap();
+        let written = p.syms.get("Written").unwrap();
+        let api = expanded.iter().find(|e| e.name == made && e.ns == 0).unwrap().module;
+        assert!(sim.unexpanded.contains(&api));
+        assert!(sim.res.contains_key(&(api, written, 0)));
+        assert!(!sim.res.contains_key(&(api, made, 0)));
+        assert!(!sim.res.contains_key(&(api, run, 1)));
+        sim.resolve_imports();
+        sim.expand(expanded);
+        sim.resolve_imports();
+        for (name, ns) in [(made, 0), (run, 1), (written, 0)] {
+            let direct = sim.resolutions[sim.res[&(api, name, ns)]].non_glob.unwrap();
+            let imported = sim.resolutions[sim.res[&(root, name, ns)]].glob.unwrap();
+            assert_eq!(sim.dres(imported), sim.dres(direct));
+        }
+    }
+
+    #[test]
     fn chk2_rsim_ext_table_cache_invalidation_on_dep_edit() {
         let (mut p, root, d) = replayed_with_dep("use dep::*; pub fn local() {}", 2021, Some("pub fn before() {}"));
         assert!(d.is_empty(), "{d:?}");
@@ -2116,7 +2160,7 @@ mod tests {
         sim.ext_procs.insert(dep, std::rc::Rc::new(["hosted_macro".to_string()].into_iter().collect()));
         let def = sim.synthetic_macro(MacRes::ProcMacro(0));
         sim.external_binding(dep, name, 2, def, None, false);
-        sim.init(false);
+        sim.init();
         sim.resolve_imports();
         let macros = sim.macro_table(&sim.chain_summaries());
         assert_eq!(macros[&(root, name)].glob, Some(MacRes::ProcMacro(0)));
@@ -2149,7 +2193,7 @@ mod tests {
         let name = p.syms.get("pick").unwrap();
         let own = p.own_crates.clone();
         let mut sim = Sim::new(&p, &own);
-        sim.init(false);
+        sim.init();
         let mut answers = Vec::new();
         for i in 0..sim.imps.len() {
             let im = &p.imports[sim.imps[i].pi];
