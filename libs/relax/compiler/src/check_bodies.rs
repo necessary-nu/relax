@@ -43,7 +43,7 @@
 //! Verify mode (cache Mode::Verify) checks every body and compares the stored verdicts under each
 //! body's key with its check's facts.
 
-use crate::cache::{def_key_in, def_kind_code};
+use crate::cache::{def_key_with_places, def_kind_code};
 use crate::program::{DefId, DefKind, Program, Sym};
 use crate::tcx::Tcx;
 use relax_types::body_facts::{BodyFacts, FactCodec, FactDecodec};
@@ -91,6 +91,8 @@ pub(crate) struct DefIndex<'a> {
     crate_defs: OnceLock<Vec<Vec<DefId>>>,
     /// A crate's name-and-kind buckets, built when its first definition is asked.
     names: Vec<OnceLock<HashMap<(Sym, u32), Bucket>>>,
+    /// Positions shared only for the lifetime of this program view.
+    places: crate::stable::BlockPlaces<'a>,
     /// Built only when a body uses an import from a block.
     blocks: OnceLock<BlockScopes>,
 }
@@ -173,6 +175,7 @@ impl<'a> DefIndex<'a> {
             crate_ids: idents.iter().enumerate().map(|(i, &k)| (k, i as u32)).collect(),
             crate_defs: OnceLock::new(),
             names: prog.crates.iter().map(|_| OnceLock::new()).collect(),
+            places: crate::stable::BlockPlaces::new(prog),
             blocks: OnceLock::new(),
         }
     }
@@ -201,7 +204,7 @@ impl<'a> DefIndex<'a> {
 
     // Computing a key never asks the name index, so no cell waits on itself.
     fn compute(&self, d: DefId, memo: &mut Memo) -> u128 {
-        def_key_in(self.prog, self.tcx, self.idents, &mut memo.keys, &mut memo.files, d)
+        def_key_with_places(self.prog, self.tcx, self.idents, &mut memo.keys, &mut memo.files, d, &|id| self.places.place(id))
     }
 
     fn keys<'b>(&self, candidates: &'b Candidates, memo: &mut Memo) -> &'b Keys {

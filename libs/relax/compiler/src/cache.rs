@@ -9265,11 +9265,21 @@ fn prim_of(c: u8) -> Option<crate::program::Prim> {
 /// gives TypeId (memoized in `memo`; parents are in
 /// the same crate).
 pub(crate) fn def_key_in<S: std::hash::BuildHasher>(prog: &crate::program::Program, tcx: &crate::tcx::Tcx, crate_ident: &[u128], memo: &mut HashMap<DefId, u128, S>, files: &mut HashMap<u32, u128, S>, d: DefId) -> u128 {
+    def_key_with_places(prog, tcx, crate_ident, memo, files, d, &|d| crate::stable::block_place(prog, d))
+}
+
+/// Body verdicts share a place index across workers, including the recursive
+/// lookups of enclosing definitions. Other callers use the direct scan above.
+pub(crate) fn def_key_with_places<S: std::hash::BuildHasher>(
+    prog: &crate::program::Program, tcx: &crate::tcx::Tcx, crate_ident: &[u128],
+    memo: &mut HashMap<DefId, u128, S>, files: &mut HashMap<u32, u128, S>, d: DefId,
+    place: &impl Fn(DefId) -> (Option<DefId>, u32),
+) -> u128 {
     if let Some(&k) = memo.get(&d) {
         return k;
     }
     let def = prog.def(d);
-    let parent = if def.parent == NO_DEF { crate_ident.get(def.krate as usize).copied().unwrap_or(u128::MAX ^ def.krate as u128) } else { def_key_in(prog, tcx, crate_ident, memo, files, def.parent) };
+    let parent = if def.parent == NO_DEF { crate_ident.get(def.krate as usize).copied().unwrap_or(u128::MAX ^ def.krate as u128) } else { def_key_with_places(prog, tcx, crate_ident, memo, files, def.parent, place) };
     let fk = *files.entry(def.file).or_insert_with(|| hash_bytes(crate::dirs::anchored(prog.file_paths.get(def.file as usize).map_or("", |p| p.as_str())).as_bytes()));
     let mut h = Sip128::new();
     h.u128(parent);
@@ -9279,10 +9289,10 @@ pub(crate) fn def_key_in<S: std::hash::BuildHasher>(prog: &crate::program::Progr
     // the item's place only when its path does not name it -- the identity TypeId uses
     // (stable::def_ident): a key and the TypeId folded into its code never disagree
     if crate::stable::ident_has_place(prog, d) {
-        let (owner, ord) = crate::stable::block_place(prog, d);
+        let (owner, ord) = place(d);
         if let Some(o) = owner {
             h.str("block of");
-            h.u128(def_key_in(prog, tcx, crate_ident, memo, files, o));
+            h.u128(def_key_with_places(prog, tcx, crate_ident, memo, files, o, place));
         }
         h.u32(ord);
     }

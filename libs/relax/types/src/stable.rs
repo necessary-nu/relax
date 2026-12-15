@@ -16,6 +16,8 @@ use crate::program::{DefId, Program, NO_DEF};
 use crate::tcx::Tcx;
 use crate::types::{TyId, TyKind};
 use crate::sip::{hash_bytes, Sip128};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::OnceLock;
 
 // ------------------------------------------------------------ definitions and types
 
@@ -98,6 +100,64 @@ pub fn block_place(prog: &Program, d: DefId) -> (Option<DefId>, u32) {
         }
     }
     (owner, ord)
+}
+
+/// Batch lookups of `block_place` for one immutable view of the program. A new
+/// collection or edit can change the item order, bindings or block owners.
+pub struct BlockPlaces<'a> {
+    prog: &'a Program,
+    files: OnceLock<Vec<FilePlaces>>,
+}
+
+#[derive(Default)]
+struct FilePlaces {
+    requests: AtomicU32,
+    /// By canonical item number. None keeps a file with aliases on the direct scan.
+    ordinals: OnceLock<Option<Box<[u32]>>>,
+}
+
+impl<'a> BlockPlaces<'a> {
+    pub fn new(prog: &'a Program) -> Self {
+        Self { prog, files: OnceLock::new() }
+    }
+
+    pub fn place(&self, d: DefId) -> (Option<DefId>, u32) {
+        self.indexed(d).unwrap_or_else(|| block_place(self.prog, d))
+    }
+
+    fn indexed(&self, d: DefId) -> Option<(Option<DefId>, u32)> {
+        let prog = self.prog;
+        let def = prog.def(d);
+        let file = def.file as usize;
+        let item = def.item.0;
+        // Short prefixes and occasional queries cost less than building the index.
+        if item < 16 { return None; }
+        let n = prog.files.get(file)?.ast.items.len();
+        if n < 64 || item as usize >= n { return None; }
+        let files = self.files.get_or_init(|| prog.files.iter().map(|_| FilePlaces::default()).collect());
+        let slot = &files[file];
+        if slot.ordinals.get().is_none() && slot.requests.fetch_add(1, Ordering::Relaxed) < 7 { return None; }
+        let ordinals = slot.ordinals.get_or_init(|| {
+            let mut counts = crate::fxhash::HashMap::default();
+            let mut ordinals = vec![u32::MAX; n];
+            for (i, ord) in ordinals.iter_mut().enumerate() {
+                let Some(&o) = prog.item_defs.get(&(def.file, i as u32)) else { continue };
+                let od = prog.def(o);
+                // An alias could count the query itself, which block_place excludes.
+                if od.file != def.file || od.item.0 as usize != i { return None; }
+                if !ident_has_place(prog, o) { continue; }
+                let key = (od.kind, od.name, od.parent, block_owner_of(prog, od.scope));
+                let next = counts.entry(key).or_insert(0);
+                *ord = *next;
+                *next += 1;
+            }
+            Some(ordinals.into_boxed_slice())
+        }).as_ref()?;
+        let ord = ordinals[item as usize];
+        // Several definitions can share an item (for example a derive and its type).
+        if ord == u32::MAX || prog.item_defs.get(&(def.file, item)) != Some(&d) { return None; }
+        Some((block_owner_of(prog, def.scope), ord))
+    }
 }
 
 /// The fn whose body block scope `m` is in, through the blocks around it.
@@ -535,6 +595,39 @@ pub fn loaded_crate_fingerprint(prog: &Program, ci: usize, previous: &[Option<u1
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_block_places_match_item_order_and_exclude_aliases() {
+        let session = std::sync::Arc::new(crate::Session::default());
+        let mut prog = Program::new(&session);
+        let path = std::env::temp_dir().join(format!("relax-block-places-{}.rs", std::process::id()));
+        let mut src = "const _: u8 = 0;\n".repeat(80);
+        for i in 0..4 {
+            src.push_str(&format!("fn f{i}() {{ {{ struct S; impl S {{}} }} {{ struct S; impl S {{}} }} }}\n"));
+        }
+        std::fs::write(&path, src).unwrap();
+        let krate = prog.load_crate("places", path.to_str().unwrap(), 2021, crate::cfg::CfgSet::host(&session, &[]), vec![]).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let file = prog.mods[prog.crates[krate as usize].root_mod as usize].file;
+        let defs: Vec<_> = (0..prog.files[file as usize].ast.items.len())
+            .filter_map(|i| prog.item_defs.get(&(file, i as u32)).copied())
+            .filter(|&d| ident_has_place(&prog, d)).collect();
+        let places = BlockPlaces::new(&prog);
+        assert_eq!(places.place(defs[0]), (None, 0));
+        assert!(places.files.get().is_none());
+        for &d in defs.iter().rev() {
+            assert_eq!(places.place(d), block_place(&prog, d));
+        }
+        assert_eq!(places.indexed(defs[79]), Some((None, 79)));
+        assert!(defs.iter().any(|&d| matches!(places.indexed(d), Some((Some(_), 1)))));
+
+        // A second binding of the queried definition must not count towards its ordinal.
+        let last = defs[79];
+        prog.item_defs.insert((file, 0), last);
+        let places = BlockPlaces::new(&prog);
+        for _ in 0..10 { assert_eq!(places.place(last), (None, 78)); }
+        assert!(matches!(places.files.get().unwrap()[file as usize].ordinals.get(), Some(None)));
+    }
 
     #[test]
     fn closure_identity_preserves_anchored_and_missing_path_bytes() {
