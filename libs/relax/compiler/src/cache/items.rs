@@ -392,17 +392,30 @@ pub(crate) fn check_extra(pf: &ParsedFile, crate_places: &CratePlaces) -> u128 {
             let k = uses.partition_point(|u| u.0 <= pos);
             k > 0 && use_reach[k - 1] > pos
         };
-        for i in 0..pf.toks.len() {
-            let t = pf.toks.at(i);
+        let mut pending = Vec::new();
+        for (i, t) in pf.toks.iter().enumerate() {
             let Some(name) = ident_name(pf, t) else { continue };
             if !crate_places.matches_ident(name) { continue; }
             let cpos = pf.call_site(t.lo);
             if in_body(cpos) { continue; }
             if name == "caller" && is_fmtmac_panic_caller(pf, i, t.lo) { continue; }
             if in_use(t.lo) || !can_reference_place_fn(pf, i) { continue; }
-            let (tl, tc) = pf.location(t.lo);
-            let (il, ic) = pf.location(enclosing_item_lo(pf, cpos));
+            pending.push((cpos, t.lo));
+        }
+        let mut record = |item, token| {
+            let (tl, tc) = pf.location(token);
+            let (il, ic) = pf.location(item);
             sites.push((il, ic, tl, tc));
+        };
+        // Sorting is worthwhile only when enough sites would rescan the items.
+        if pending.len() < 8 || ast.items.len() < 8 || (ast.items.len() <= 64 && pending.len() < 32) {
+            for (pos, token) in pending { record(enclosing_item_lo(pf, pos), token); }
+        } else {
+            let spans = ast.items.iter().map(|it| {
+                let leaf = !matches!(it.kind, ItemKind::Mod(_) | ItemKind::Impl(_) | ItemKind::Trait(_) | ItemKind::ForeignMod(_));
+                (it.lo, it.hi, leaf)
+            }).collect();
+            group_sites(spans, pending, record);
         }
         sites.sort_unstable();
         sites.dedup();
@@ -500,6 +513,21 @@ fn enclosing_item_lo(pf: &ParsedFile, cpos: u32) -> u32 {
         if slot.is_none_or(|(lo, hi)| it.lo > lo || (it.lo == lo && it.hi < hi)) { *slot = Some((it.lo, it.hi)); }
     }
     leaf.or(any).map_or(cpos, |x| x.0)
+}
+
+// Match enclosing_item_lo's preference for leaves, then the latest start.
+fn group_sites(mut items: Vec<(u32, u32, bool)>, mut sites: Vec<(u32, u32)>, mut record: impl FnMut(u32, u32)) {
+    items.sort_unstable();
+    sites.sort_unstable();
+    let mut spans = items.into_iter().peekable();
+    let mut active = std::collections::BinaryHeap::new();
+    for (pos, token) in sites {
+        while let Some((lo, hi, leaf)) = spans.next_if(|s| s.0 <= pos) {
+            if pos < hi { active.push((leaf, lo, hi)); }
+        }
+        while active.peek().is_some_and(|s| s.2 <= pos) { active.pop(); }
+        record(active.peek().map_or(pos, |s| s.1), token);
+    }
 }
 
 /// Whether the `caller` token `tok_idx` at `pos` is the one a built-in panic expands to
@@ -1431,6 +1459,26 @@ pub(crate) fn file_digests(prog: &crate::program::Program) -> Vec<Option<std::sy
 #[cfg(test)]
 mod tests {
     use crate::program::{DefId, DefKind};
+
+    #[test]
+    fn batched_caller_sites_match_direct_scan_at_item_boundaries() {
+        let session = std::sync::Arc::new(crate::Session::default());
+        let src = b"mod m { struct S; impl S { fn f() { fn g() {} g(); } } trait T { fn t(); } } fn last() {}";
+        let pf = crate::parser::parse_owned(&session, src.to_vec(), 2021).unwrap();
+        let spans = pf.ast.items.iter().map(|it| {
+            let leaf = !matches!(it.kind, super::ItemKind::Mod(_) | super::ItemKind::Impl(_) | super::ItemKind::Trait(_) | super::ItemKind::ForeignMod(_));
+            (it.lo, it.hi, leaf)
+        }).collect();
+        let mut sites: Vec<_> = (0..=pf.src_len).rev().map(|p| (p, p)).collect();
+        sites.push((5, 1000));
+        let mut results = Vec::new();
+        super::group_sites(spans, sites, |start, token| results.push((token, start)));
+        assert_eq!(results.len(), src.len() + 2);
+        for (token, start) in results {
+            let site = if token == 1000 { 5 } else { token };
+            assert_eq!(start, super::enclosing_item_lo(&pf, site), "call site {site}");
+        }
+    }
 
     #[test]
     fn tracked_names_propagate_through_reverse_aliases_and_cycles() {
