@@ -11213,6 +11213,15 @@ impl FrontImages {
     }
 }
 impl FrontImages {
+    /// An older record may offer a different revision of a file already in the
+    /// fallback map. Only a known mismatch can rule out this revision. Validation
+    /// may have stopped at another input, leaving the current hash unknown.
+    fn previous_revision_possible(&self, path: &str, hash: u128) -> bool {
+        let memo = self.hashes.lock().unwrap();
+        let Some(memo) = memo.as_ref() else { return true };
+        memo.get(path).is_none_or(|current| current.is_none_or(|h| h == hash))
+    }
+
     /// CrateImages::previous_files: the newest record of crate `c` (among its stores) whose
     /// identity is `c`'s -- name, root, edition, cfg, kind, dependencies and their fingerprints,
     /// parser options -- with a complete scan and current late inputs (include!/env!): its files'
@@ -11262,7 +11271,10 @@ impl FrontImages {
                 }
                 continue;
             }
-            if !head.files.iter().any(|(p, h)| !files.contains_key(&RefPathHash(p, *h) as &dyn PathHashKey)) {
+            if !head.files.iter().any(|(p, h)| {
+                !files.contains_key(&RefPathHash(p, *h) as &dyn PathHashKey)
+                    && self.previous_revision_possible(p, *h)
+            }) {
                 tr(path, "no file with replay data");
                 continue;
             }
@@ -16826,6 +16838,17 @@ mod data_tests {
         let restored_sub = prev(&sub_s, sub_v1_hash, "hist::sub").expect("reverted sub.rs must be recovered from older store in history");
         assert!(restored_sub.parsed.as_ref().unwrap().0.src.is_mapped());
         assert_eq!(&restored_sub.parsed.as_ref().unwrap().0.src[..], sub_v1.as_bytes());
+
+        // Neither old revision can supply the next edit. The record supplying
+        // the unchanged root is useful, but the older sub-only change is stale.
+        let root_hash = crate::crate_image::file_hash(&root_s, lib_v1.as_bytes());
+        *images.hashes.lock().unwrap() = Some(HashMap::from([
+            (root_s.clone(), Some(root_hash)),
+            (sub_s.clone(), Some(crate::crate_image::file_hash(&sub_s, b"pub fn val() -> u32 { 30 }"))),
+        ]));
+        let prev = images.previous_files_of(&pre[0], Some(&[]), &[]).unwrap();
+        assert!(prev(&sub_s, sub_v1_hash, "hist::sub").is_none());
+        assert!(prev(&root_s, root_hash, "hist").is_some());
 
         // end_load releases cached store entries
         crate::crate_image::CrateImages::end_load(&images);
