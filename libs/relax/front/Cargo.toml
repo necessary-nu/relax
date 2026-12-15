@@ -14,6 +14,7 @@ include = ["../print_vfs.rs", "../stamp_build.rs", "../self_stamp.rs", "../base/
 windows = { "lib" = "9 of 129 fail there: native (4), unit-graph scripts (3), lazy preload, builtins payload" }
 
 [dependencies]
+makepad-core-util = { path = "../../core_util", version = "0.1.0" }
 makepad-thread-local = { path = "../../thread_local", version = "1.0.0" }
 relax-base = { workspace = true }
 relax-session = { workspace = true }

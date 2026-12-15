@@ -48,6 +48,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../base/src/json.rs");
     println!("cargo:rerun-if-changed=../base/src/srchash.rs");
     println!("cargo:rerun-if-changed=../base/src/sha256.rs");
+    println!("cargo:rerun-if-changed=../base/src/std_digest.rs");
     println!("cargo:rerun-if-changed=../build_stamp.rs");
     let dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let std = std_digest(&dir);

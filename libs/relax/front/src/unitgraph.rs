@@ -3331,7 +3331,9 @@ fn compiler_std_digest(dir: &str) -> Result<String, String> {
             }
         }
     }
-    Ok(relax_base::std_digest::digest(files))
+    let mut h = makepad_core_util::sha256::Sha256::new();
+    relax_base::std_digest::visit_bytes(files, |part| h.update(part));
+    Ok(makepad_core_util::sha256::to_hex(&h.finalize()))
 }
 
 fn stable_pkg_stamp(name: &str, version: &str, mut features: Vec<&str>) -> u128 {
@@ -3951,21 +3953,48 @@ mod shared_script_tests {
     }
 
     #[test]
+    fn compiler_std_digest_matches_build_script_across_block_boundaries() {
+        let ws = scratch("compiler-std-framing");
+        let root = ws.join("std");
+        std::fs::create_dir_all(root.join("core")).unwrap();
+        let mut files = vec![("empty".to_string(), Vec::new())];
+        for n in [1, 55, 56, 63, 64, 65, 127, 128, 129] {
+            files.push((format!("core/λ{n}.rs"), vec![n as u8; n]));
+        }
+        for (path, data) in &files { std::fs::write(root.join(path), data).unwrap(); }
+        let read = || compiler_std_digest(ws.to_str().unwrap()).unwrap();
+        let before = read();
+        files.reverse();
+        assert_eq!(before, relax_base::std_digest::digest(files.clone()));
+        files[0].1[64] ^= 1;
+        std::fs::write(root.join(&files[0].0), &files[0].1).unwrap();
+        let after = read();
+        assert_ne!(before, after);
+        assert_eq!(after, relax_base::std_digest::digest(files));
+        std::fs::remove_dir_all(ws).unwrap();
+    }
+
+    #[test]
     fn relax_compiler_std_edit_updates_std_digest() {
-        fn copy_tree(src: &Path, dest: &Path) {
+        fn copy_tree(src: &Path, dest: &Path, root: &Path, files: &mut Vec<(String, Vec<u8>)>) {
             std::fs::create_dir_all(dest).unwrap();
             for (name, is_dir) in crate::vfs::read_dir(src).unwrap() {
                 if is_dir {
-                    copy_tree(&src.join(&name), &dest.join(&name));
+                    copy_tree(&src.join(&name), &dest.join(&name), root, files);
                 } else {
-                    std::fs::write(dest.join(&name), crate::vfs::read(src.join(&name)).unwrap()).unwrap();
+                    let path = dest.join(&name);
+                    let bytes = crate::vfs::read(src.join(&name)).unwrap();
+                    std::fs::write(&path, &bytes).unwrap();
+                    let rel = path.strip_prefix(root).unwrap().to_str().unwrap().replace('\\', "/");
+                    files.push((rel, bytes));
                 }
             }
         }
         let ws = scratch("compiler-std-edit");
         let std = ws.join("relax/compiler/std");
         let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("compiler/std");
-        copy_tree(&shipped, &std);
+        let mut files = Vec::new();
+        copy_tree(&shipped, &std, &std, &mut files);
         let root = BuildRoot::at(ws.join("build"), ws.display().to_string(), &["compiler"]);
         let mount = ws.join("mounted");
         crate::vfs::mount_folder(&mount.to_string_lossy(), &ws);
@@ -3975,8 +4004,13 @@ mod shared_script_tests {
             (out, lines.into_iter().find(|l| l.starts_with("cargo:rustc-env=RELAX_STD_DIGEST=")).unwrap())
         };
         let before = answer();
-        std::fs::write(std.join("core/lib.rs"), "// edited std\n").unwrap();
+        let expected = |files| format!("cargo:rustc-env=RELAX_STD_DIGEST={}", relax_base::std_digest::digest(files));
+        assert_eq!(before.1, expected(files.clone()));
+        let (_, core) = files.iter_mut().find(|(path, _)| path == "core/lib.rs").unwrap();
+        core[0] ^= 1;
+        std::fs::write(std.join("core/lib.rs"), core).unwrap();
         let after = answer();
+        assert_eq!(after.1, expected(files));
         assert_ne!(after.1, before.1, "changed std bytes change RELAX_STD_DIGEST");
         assert_ne!(after.0, before.0, "a mounted checkout retains the output of each std");
         std::fs::remove_dir_all(ws).unwrap();
