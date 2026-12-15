@@ -38,11 +38,27 @@ fn check_crate_in(prog: &Program, tcx: &crate::tcx::Tcx, krate: u32, files: Opti
     let info = &prog.crates[krate as usize];
     let feats = info.features(prog);
     let root_file = prog.mods[info.root_mod as usize].file;
+    // Lex sparse files on the pool, but emit diagnostics only when the ordered
+    // item walk reaches that module. A shared file can be visited more than once.
+    let mut scans = crate::fxhash::HashMap::default();
+    if files.is_none_or(|fs| fs.len() >= 4) && crate::preload::jobs() > 1 {
+        let mut todo: Vec<_> = prog.mods.iter().filter(|m| m.krate == krate
+            && crate::lint::in_files(files, m.file) && prog.is_current_version(m.file))
+            .map(|m| m.file).collect();
+        todo.sort_unstable();
+        todo.dedup();
+        if todo.len() >= 4 {
+            todo.sort_unstable_by_key(|&f| std::cmp::Reverse(prog.files[f as usize].src_len));
+            let found = crate::lint::par_each(&todo, |&file| Gates::new(prog, tcx, krate, file, feats).cfg_candidates());
+            scans.extend(todo.into_iter().zip(found));
+        }
+    }
     let mut errors = Vec::new();
     let walk = |file: u32, errors: &mut Vec<(u32, String)>| {
         let mut w = Gates::new(prog, tcx, krate, file, feats);
         // (the root's walk reaches each module file; a filtered one walks just its own)
         w.recurse = files.is_none();
+        w.cfg_scans = Some(&scans);
         if file == root_file { w.crate_features(); }
         w.cfg_scan();
         w.root_attrs();
@@ -70,7 +86,24 @@ fn check_crate_in(prog: &Program, tcx: &crate::tcx::Tcx, krate: u32, files: Opti
     errors
 }
 
+struct CfgGate {
+    feature: &'static str,
+    pos: u32,
+    message: String,
+}
+
+fn cfg_candidate(name: &[u8], call: bool, pos: u32, out: &mut Vec<CfgGate>) {
+    if call && name == b"target" {
+        out.push(CfgGate { feature: "cfg_target_compact", pos, message: "compact `cfg(target(..))` is experimental and subject to change".into() });
+    } else if !call || name == b"version" {
+        if let Some(&(cfg_name, feature)) = GATED_CFGS.iter().find(|(n, _)| n.as_bytes() == name) {
+            out.push(CfgGate { feature, pos, message: format!("`cfg({})` is experimental and subject to change", cfg_name) });
+        }
+    }
+}
+
 struct Gates<'a> {
+    cfg_scans: Option<&'a crate::fxhash::HashMap<u32, Vec<CfgGate>>>,
     prog: &'a Program,
     tcx: &'a crate::tcx::Tcx,
     /// the module whose scope resolves the names of the item being walked
@@ -104,12 +137,14 @@ enum Binder {
 impl<'a> Gates<'a> {
     fn new(prog: &'a Program, tcx: &'a crate::tcx::Tcx, krate: u32, file: u32, feats: &'a Features) -> Gates<'a> {
         let pf = &*prog.files[file as usize];
-        Gates { prog, tcx, scope: prog.crates[krate as usize].root_mod, krate, file, pf, ast: &pf.ast, src: prog.src(file), cfg: &prog.crates[krate as usize].cfg, feats, cur_pos: 0, binders: Vec::new(), recurse: true, errors: Vec::new() }
+        Gates { cfg_scans: None, prog, tcx, scope: prog.crates[krate as usize].root_mod, krate, file, pf, ast: &pf.ast, src: prog.src(file), cfg: &prog.crates[krate as usize].cfg, feats, cur_pos: 0, binders: Vec::new(), recurse: true, errors: Vec::new() }
     }
 
     /// A walker over another file of the crate (an out-of-line module), sharing nothing.
     fn in_file(&self, file: u32) -> Gates<'a> {
-        Gates::new(self.prog, self.tcx, self.krate, file, self.feats)
+        let mut sub = Gates::new(self.prog, self.tcx, self.krate, file, self.feats);
+        sub.cfg_scans = self.cfg_scans;
+        sub
     }
 
     /// Tokens the crate's author wrote: the file's text, fragments substituted from it, and the
@@ -218,7 +253,9 @@ impl<'a> Gates<'a> {
         // (what the file's text wrote is gated by `cfg_scan`, which also sees the items the
         // parser removed for their `cfg`)
         if lo < hi && self.pf.expansion_kind(self.tok_pos(lo)) == crate::parser::ExpnKind::Root { return; }
-        self.cfg_gates_in(lo, hi);
+        let mut found = Vec::new();
+        self.cfg_gates_in(lo, hi, &mut found);
+        for g in found { self.gate(g.feature, g.pos, &g.message); }
     }
 
     /// Every `#[cfg(..)]`, `#[cfg_attr(..)]` and `cfg!(..)` the file's text writes, outside
@@ -226,6 +263,16 @@ impl<'a> Gates<'a> {
     /// the ones it then strips, which the parser has already removed from the tree here.
     /// (A `cfg` nested in a stripped item is gated too, where rustc never evaluates it.)
     fn cfg_scan(&mut self) {
+        let local;
+        let found = match self.cfg_scans.and_then(|scans| scans.get(&self.file)) {
+            Some(found) => found,
+            None => { local = self.cfg_candidates(); &local }
+        };
+        for g in found { self.gate(g.feature, g.pos, &g.message); }
+    }
+
+    fn cfg_candidates(&self) -> Vec<CfgGate> {
+        let mut found = Vec::new();
         if self.pf.toks.is_sparse() && !self.pf.token_input {
             let mut local = Vec::new();
             if crate::lexer::lex(&self.pf.src[..self.pf.src_len as usize], self.pf.edition, &mut local).is_ok() {
@@ -267,14 +314,20 @@ impl<'a> Gates<'a> {
                                 }
                                 j += 1;
                             }
-                            self.cfg_gates_in_slice(&local, open + 1, end);
+                            for k in open + 1..end {
+                                let token = local[k];
+                                if token.kind == T::Ident {
+                                    let call = k + 1 < end && local[k + 1].kind == T::OpenParen;
+                                    cfg_candidate(self.pf.bytes(token.lo, token.hi), call, token.lo, &mut found);
+                                }
+                            }
                             i = end.max(i + 1);
                             continue;
                         }
                     }
                     i += 1;
                 }
-                return;
+                return found;
             }
         }
         let mut skip: Vec<(u32, u32)> = self.ast.items.iter().filter_map(|it| match it.kind {
@@ -311,52 +364,23 @@ impl<'a> Gates<'a> {
                         }
                         j += 1;
                     }
-                    self.cfg_gates_in(open + 1, end);
+                    self.cfg_gates_in(open + 1, end, &mut found);
                     i = end.max(i + 1);
                     continue;
                 }
             }
             i += 1;
         }
+        found
     }
 
-    fn cfg_gates_in_slice(&mut self, toks: &[crate::lexer::Tok], lo: usize, hi: usize) {
-        let mut i = lo;
-        while i < hi {
-            let t = toks[i];
-            if t.kind == T::Ident {
-                let name = String::from_utf8_lossy(self.pf.bytes(t.lo, t.hi)).into_owned();
-                let call = i + 1 < hi && toks[i + 1].kind == T::OpenParen;
-                let pos = t.lo;
-                if call && name == "target" {
-                    self.gate("cfg_target_compact", pos, "compact `cfg(target(..))` is experimental and subject to change");
-                } else if !call || name == "version" {
-                    if let Some(&(cfg_name, feature)) = GATED_CFGS.iter().find(|(n, _)| *n == name) {
-                        self.gate(feature, pos, &format!("`cfg({})` is experimental and subject to change", cfg_name));
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-
-    fn cfg_gates_in(&mut self, lo: usize, hi: usize) {
-        let mut i = lo;
-        while i < hi {
+    fn cfg_gates_in(&self, lo: usize, hi: usize, found: &mut Vec<CfgGate>) {
+        for i in lo..hi {
             let t = self.src.tok(i);
             if t.kind == T::Ident {
-                let name = String::from_utf8_lossy(cfg::tok_str(self.src, i)).into_owned();
                 let call = i + 1 < hi && self.src.tok(i + 1).kind == T::OpenParen;
-                let pos = t.lo;
-                if call && name == "target" {
-                    self.gate("cfg_target_compact", pos, "compact `cfg(target(..))` is experimental and subject to change");
-                } else if !call || name == "version" {
-                    if let Some(&(cfg_name, feature)) = GATED_CFGS.iter().find(|(n, _)| *n == name) {
-                        self.gate(feature, pos, &format!("`cfg({})` is experimental and subject to change", cfg_name));
-                    }
-                }
+                cfg_candidate(cfg::tok_str(self.src, i), call, t.lo, found);
             }
-            i += 1;
         }
     }
 

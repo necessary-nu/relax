@@ -1742,6 +1742,26 @@ fn constants_interpreted_beside_the_bodies_report_alike_on_any_thread_count() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[test]
+fn module_cfg_gates_follow_the_serial_walk() {
+    if std::env::var_os(CHILD).is_some() { return; }
+    let dir = package("cfg-order", &[
+        ("lib.rs", "pub mod z; pub mod a; pub mod other; pub mod last;"),
+        ("bin.rs", "fn main() {}"),
+        ("z.rs", "#[cfg(ub_checks)] pub fn stripped() {}"),
+        ("a.rs", "#[cfg_attr(ub_checks, repr(C))] pub struct A;"),
+        ("other.rs", "#[allow(unused_macros)] macro_rules! skip { () => { #[cfg(ub_checks)] fn f() {} } }"),
+        ("last.rs", "pub fn f() -> bool { cfg!(overflow_checks) }"),
+    ]);
+    let serial = check_in_child(&dir, false, &[("RELAX_JOBS", "1")]);
+    let parallel = check_in_child(&dir, false, &[("RELAX_JOBS", "4")]);
+    assert_ne!(serial.code, 0);
+    assert_eq!(serial.diags.iter().filter(|d| d.contains("E0658")).count(), 3, "{serial:?}");
+    assert_eq!(parallel.code, serial.code);
+    assert_eq!(parallel.diags, serial.diags);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The feature gates run beside the dead code pass's reachability: an error of theirs still keeps
 /// every late lint from being reported, and without one the dead code is.
 #[test]
