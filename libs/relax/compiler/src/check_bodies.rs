@@ -931,9 +931,8 @@ pub(crate) struct Bodies {
 }
 
 impl Bodies {
-    /// Before the item checks: each fresh crate's blob whose late inputs stand, and its stored
-    /// item verdict.
-    pub(crate) fn load(reuse: &mut crate::check_reuse::Reuse, prog: &Program, tcx: &Tcx, fresh: &[u32]) -> Bodies {
+    /// Before the item checks: each fresh crate's blob whose late inputs stand.
+    pub(crate) fn load(reuse: &mut crate::check_reuse::Reuse, prog: &Program, fresh: &[u32]) -> Bodies {
         let t0 = std::time::Instant::now();
         let mut b = Bodies {
             verify: reuse.verifying(), write: reuse.writes(), blobs: Vec::new(), owners: HashMap::default(),
@@ -962,30 +961,37 @@ impl Bodies {
             blob.entries = parsed.entries;
             blob.raw = raw;
         }
-        let idents = reuse.idents().to_vec();
-        let index = DefIndex::new(prog, tcx, &idents);
-        b.items_stored = b.blobs.iter().map(|blob| {
+        b.stats.open = t0.elapsed();
+        b
+    }
+
+    /// The item and body verdict readers see the same collected definitions,
+    /// impl headers and crate identities. Keep their lazy name buckets together
+    /// for this borrow only. Each resolver still creates its own key memo.
+    pub(crate) fn open_items<'a>(&mut self, reuse: &'a crate::check_reuse::Reuse, prog: &'a Program, tcx: &'a Tcx) -> DefIndex<'a> {
+        let t0 = std::time::Instant::now();
+        let index = DefIndex::new(prog, tcx, reuse.idents());
+        self.items_stored = self.blobs.iter().map(|blob| {
             let &(lo, hi) = blob.entries.get(&items_key(blob.key))?;
             let mut table = &blob.raw[blob.table.0..blob.table.1];
             BodyFacts::decode(&blob.raw[lo..hi], &mut FactResolver::read(&index, &mut table)?)
         }).collect();
         #[cfg(test)]
         if std::env::var_os("RELAX_CHECK_REUSE_DROP_ITEM_USES").is_some() {
-            for f in b.items_stored.iter_mut().flatten() { f.import_uses = Default::default(); }
+            for f in self.items_stored.iter_mut().flatten() { f.import_uses = Default::default(); }
         }
-        b.items_found = b.blobs.iter().map(|_| None).collect();
-        b.stats.open = t0.elapsed();
-        b
+        self.items_found = self.blobs.iter().map(|_| None).collect();
+        self.stats.open += t0.elapsed();
+        index
     }
 
     /// Before the bodies: each storable owner's key among `fns`, and the stored facts of the
     /// owners whose verdict stands (to replay: none in Verify mode).
-    pub(crate) fn open_bodies(&mut self, reuse: &crate::check_reuse::Reuse, prog: &Program, tcx: &Tcx, fns: &[(crate::borrowck::body::CheckedBody, bool)]) -> Vec<(DefId, BodyFacts)> {
+    pub(crate) fn open_bodies(&mut self, reuse: &crate::check_reuse::Reuse, index: DefIndex<'_>, fns: &[(crate::borrowck::body::CheckedBody, bool)]) -> Vec<(DefId, BodyFacts)> {
         let t0 = std::time::Instant::now();
         let b = self;
         let slot = &b.slot;
-        let idents = reuse.idents().to_vec();
-        let index = DefIndex::new(prog, tcx, &idents);
+        let prog = index.prog;
         // The fns of the fresh crates that hold an anonymous constant (`const { .. }`, an array
         // length, a const argument), through the closures that hold it: its value can be the line
         // it is on with no byte of the body changed, so such a body's key takes its place when

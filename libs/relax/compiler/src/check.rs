@@ -3146,7 +3146,8 @@ pub(crate) fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: V
     let t_sigs0 = std::time::Instant::now();
     // the stored verdicts (check_bodies.rs), an app check's with the store: the item verdicts that
     // stand replace their definitions' checks, the bodies' are opened while the item lints run
-    let mut bodies = reuse.as_deref_mut().filter(|_| !compile).map(|r| crate::check_bodies::Bodies::load(r, &u.prog, &u.tcx, &fresh_crates));
+    let mut bodies = reuse.as_deref_mut().filter(|_| !compile).map(|r| crate::check_bodies::Bodies::load(r, &u.prog, &fresh_crates));
+    let body_index = bodies.as_mut().zip(reuse.as_deref()).map(|(b, r)| b.open_items(r, &u.prog, &u.tcx));
     let items = match (bodies.as_mut(), reuse.as_deref()) {
         (Some(b), Some(r)) => crate::check_bodies::ItemPhase::begin(b, r, &u.prog),
         _ if resident.is_some() => {
@@ -3219,10 +3220,11 @@ pub(crate) fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: V
             }).expect("check lints");
             // and the stored body verdicts opened beside both: they read what collection made, no
             // item's check
-            let opened = match (bodies.as_mut(), reuse.as_deref(), owners.as_ref()) {
-                (Some(b), Some(r), Some(fns)) => Some(std::thread::Builder::new().name("run-check-verdicts".into()).stack_size(256 << 20).spawn_scoped(sc, move || {
+            // The index drops in this scope, before settled_defs can load files.
+            let opened = match (bodies.as_mut(), reuse.as_deref(), owners.as_ref(), body_index) {
+                (Some(b), Some(r), Some(fns), Some(index)) => Some(std::thread::Builder::new().name("run-check-verdicts".into()).stack_size(256 << 20).spawn_scoped(sc, move || {
                     let _z = crate::zone_alloc::compiler_thread();
-                    b.open_bodies(r, prog, tcx, fns)
+                    b.open_bodies(r, index, fns)
                 }).expect("check verdicts")),
                 _ => None,
             };
