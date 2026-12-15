@@ -675,7 +675,20 @@ impl Program {
             }
         }
         phase("file metadata");
-        p.files = files(&p.crates, metas)?;
+        // A validated partial restore will immediately filter the macro table in
+        // retain_collected_prefix. Overlap its first decode with the file reads.
+        // Full restores can leave the table mapped indefinitely.
+        p.files = if keep_files < n && crate::preload::jobs() > 1 {
+            crate::pool::scope(|scope| {
+                let macros = &p.macros;
+                let decode = scope.spawn(move || { let _ = macros.as_ref(); });
+                let restored = files(&p.crates, metas);
+                decode.join().unwrap();
+                restored
+            })?
+        } else {
+            files(&p.crates, metas)?
+        };
         if p.files.len() != keep_files { return None; }
         // each file's source hash as the recording run wrote it (`source_hash` of this text and
         // path), and its numbering: the cache's file identities take them instead of hashing
