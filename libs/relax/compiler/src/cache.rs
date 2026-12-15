@@ -11216,10 +11216,18 @@ impl FrontImages {
     /// An older record may offer a different revision of a file already in the
     /// fallback map. Only a known mismatch can rule out this revision. Validation
     /// may have stopped at another input, leaving the current hash unknown.
-    fn previous_revision_possible(&self, path: &str, hash: u128) -> bool {
-        let memo = self.hashes.lock().unwrap();
-        let Some(memo) = memo.as_ref() else { return true };
-        memo.get(path).is_none_or(|current| current.is_none_or(|h| h == hash))
+    fn previous_revision_possible(&self, path: &str, hash: u128, competing: bool, probes_left: &mut usize) -> bool {
+        {
+            let memo = self.hashes.lock().unwrap();
+            let Some(memo) = memo.as_ref() else { return true };
+            if let Some(current) = memo.get(path) { return current.is_none_or(|h| h == hash); }
+        }
+        // Bound speculative I/O to competing revisions of small disk files.
+        // Never hold the validation lock across a stat or a content read.
+        if !competing || *probes_left == 0 { return true; }
+        *probes_left -= 1;
+        if !crate::vfs::file_stat(path).is_some_and(|stat| stat.size <= 256 * 1024) { return true; }
+        self.memo_input_hash(path).is_none_or(|h| h == hash)
     }
 
     /// CrateImages::previous_files: the newest record of crate `c` (among its stores) whose
@@ -11251,6 +11259,8 @@ impl FrontImages {
         // every such record's files, the newest record's first (any one at a path and source hash
         // is the same parse)
         let mut files: FxHashMap<OwnedPathHash, (FileMeta, std::sync::Arc<Store>, usize, u128)> = FxHashMap::default();
+        let mut represented: FxHashSet<&str> = FxHashSet::default();
+        let mut probes_left = 4;
         for entry in entries.iter() {
             let Some(st) = &entry.store else { tr(&entry.path, "open"); continue; };
             let path = &st.path;
@@ -11273,7 +11283,7 @@ impl FrontImages {
             }
             if !head.files.iter().any(|(p, h)| {
                 !files.contains_key(&RefPathHash(p, *h) as &dyn PathHashKey)
-                    && self.previous_revision_possible(p, *h)
+                    && self.previous_revision_possible(p, *h, represented.contains(p.as_str()), &mut probes_left)
             }) {
                 tr(path, "no file with replay data");
                 continue;
@@ -11305,6 +11315,11 @@ impl FrontImages {
                 files.insert(map_key, (f, st.clone(), ix, key));
             }
             if files.len() == before { tr(path, "no file with replay data"); continue; }
+            // Borrow paths from the cached heads. A header alone doesn't prove
+            // that a file had replay data and a usable image.
+            for (p, h) in &head.files {
+                if files.contains_key(&RefPathHash(p, *h) as &dyn PathHashKey) { represented.insert(p); }
+            }
             replay_front_ledger(st)?;
             if crate::preload::trace() { eprintln!("boot-trace: {}: parsed, unchanged files' images from {}", c.name, path.display()); }
         }
@@ -16839,6 +16854,13 @@ mod data_tests {
         assert!(restored_sub.parsed.as_ref().unwrap().0.src.is_mapped());
         assert_eq!(&restored_sub.parsed.as_ref().unwrap().0.src[..], sub_v1.as_bytes());
 
+        // The root changed before validation reached sub.rs. Reading the
+        // competing path once must still recover the older, current revision.
+        *images.hashes.lock().unwrap() = Some(HashMap::new());
+        let before = images.content_hashes.load(std::sync::atomic::Ordering::Relaxed);
+        let prev = images.previous_files_of(&pre[0], Some(&[]), &[]).unwrap();
+        assert!(prev(&sub_s, sub_v1_hash, "hist::sub").is_some());
+        assert_eq!(images.content_hashes.load(std::sync::atomic::Ordering::Relaxed), before + 1);
         // Neither old revision can supply the next edit. The record supplying
         // the unchanged root is useful, but the older sub-only change is stale.
         let root_hash = crate::crate_image::file_hash(&root_s, lib_v1.as_bytes());
