@@ -10,7 +10,7 @@
 //!     the writing Relax build u64 (the codegen identity's low half, codegen_id.rs: build_of);
 //!     header checksum u64 last
 //!   index slot 0, index slot 1 (capacity x INDEX_ENTRY bytes each): sorted (key u128, offset u64,
-//!     stored length u32, kind u32 with optional KIND_LZ4 flag, checksum of the stored bytes u64)
+//!     stored length u32, kind u32 with optional code tier and KIND_LZ4 flag, checksum of the stored bytes u64)
 //!   entries (8-byte aligned payloads) up to the active slot's data end
 //! Readers take a shared lock, copy the active slot's index and map the file; payloads below a
 //! committed data end never change. A writer (exclusive lock) appends payloads past data end,
@@ -101,8 +101,34 @@ impl Ix {
 /// describe that frame; callers see the logical kind and uncompressed bytes.
 pub const KIND_LZ4: u32 = 1 << 31;
 
+// Bits 27..30 of the checksummed index cache a code record's two level bits,
+// provisional flag and presence flag. Zero means an older or unrecognised record.
+// The payload, its checksum and the width of the index stay unchanged.
+const TIER_SHIFT: u32 = 27;
+const TIER_MASK: u32 = 0xf << TIER_SHIFT;
+const TIER_PRESENT: u32 = 1 << 30;
+const TIER_PROVISIONAL: u32 = 1 << 29;
+
+fn code_tier_bits(raw: &[u8]) -> u32 {
+    let Some(tier) = crate::cache::payload_tier(raw) else { return 0 };
+    let level = tier & !crate::cache::TIER_PROVISIONAL;
+    if level > 3 { return 0; }
+    let provisional = if tier & crate::cache::TIER_PROVISIONAL != 0 { TIER_PROVISIONAL } else { 0 };
+    TIER_PRESENT | provisional | (u32::from(level) << TIER_SHIFT)
+}
+
 impl Ix {
-    pub fn logical_kind(&self) -> u32 { self.kind & !KIND_LZ4 }
+    /// Only the compression flag describes the bytes handed to payload readers.
+    fn storage_kind(&self) -> u32 { self.kind & !TIER_MASK }
+
+    pub fn logical_kind(&self) -> u32 { self.storage_kind() & !KIND_LZ4 }
+
+    pub(crate) fn code_tier(&self) -> Option<u8> {
+        if self.kind & TIER_PRESENT == 0 { return None; }
+        let level = ((self.kind >> TIER_SHIFT) & 3) as u8;
+        let provisional = if self.kind & TIER_PROVISIONAL != 0 { crate::cache::TIER_PROVISIONAL } else { 0 };
+        Some(level | provisional)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -482,7 +508,7 @@ fn write_entry(out: &mut dyn Write, off: &mut u64, e: &impl Entry) -> std::io::R
     let at = align8(*off);
     out.write_all(&[0; 7][..(at - *off) as usize])?;
     let mut kind = e.kind();
-    if kind & KIND_LZ4 != 0 {
+    if kind & (KIND_LZ4 | TIER_MASK) != 0 {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "reserved store kind bit"));
     }
     if crate::cache::compressible_kind(kind) {
@@ -490,7 +516,11 @@ fn write_entry(out: &mut dyn Write, off: &mut u64, e: &impl Entry) -> std::io::R
         if raw.len() > u32::MAX as usize {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "store payload exceeds u32"));
         }
-        if let Some(prepared) = take_prepared(e.key(), kind, &raw) {
+        // Prepared frames are keyed by logical kind. Tag both write paths from the
+        // same uncompressed bytes, including when a prepared frame is reused.
+        let prepared = take_prepared(e.key(), kind, &raw);
+        if kind == crate::cache::KIND_CODE { kind |= code_tier_bits(&raw); }
+        if let Some(prepared) = prepared {
             let (len, sum) = match prepared {
                 PreparedMatch::Compressed { frame, frame_sum } => {
                     kind |= KIND_LZ4;
@@ -1563,6 +1593,8 @@ impl Store {
 
     /// Exactly `len` leading bytes, under the same epoch and key checks as `get_at`.
     pub fn get_prefix_at(&self, i: usize, key: u128, len: usize) -> Option<Payload<'_>> {
+        #[cfg(test)]
+        tests::PREFIX_READS.with(|n| n.set(n.get() + 1));
         let (kind, stored) = self.stored_at(i, key)?;
         if kind & KIND_LZ4 == 0 { return Some(Payload::Mapped(stored.get(..len)?)); }
         relax_base::lz4::decompress_framed_prefix(stored, len).map(Payload::Owned)
@@ -1630,24 +1662,32 @@ impl Store {
         self.stored_at(i, key)
     }
 
+    fn index_at(&self, i: usize, key: u128) -> Option<&Ix> {
+        let e = self.index.get(i)?;
+        if e.key != key || e.off.checked_add(u64::from(e.len))? > self.data_end { return None; }
+        Some(e)
+    }
+
+    /// Index-only lookups obey the same first-read checks as payload reads.
+    pub(crate) fn validated_index_at(&self, i: usize, key: u128) -> Option<&Ix> {
+        let e = self.index_at(i, key)?;
+        if e.off >= self.suspect.0 && e.off < self.suspect.1 && !self.checked_at(i) { return None; }
+        Some(e)
+    }
+
     fn stored_at(&self, i: usize, key: u128) -> Option<(u32, &[u8])> {
-        let got = self.get_unchecked_at(i, key)?;
-        let off = self.index[i].off;
-        if off >= self.suspect.0 && off < self.suspect.1 && !self.checked_at(i) {
-            return None;
-        }
-        Some(got)
+        self.stored_bytes(self.validated_index_at(i, key)?)
     }
 
     /// `get_at` without the check of a suspect payload.
     fn get_unchecked_at(&self, i: usize, key: u128) -> Option<(u32, &[u8])> {
-        let e = self.index.get(i)?;
-        let end = e.off.checked_add(e.len as u64)?;
-        if e.key != key || end > self.data_end {
-            return None;
-        }
-        let p = self.data.get(usize::try_from(e.off).ok()?..usize::try_from(end).ok()?)?;
-        Some((e.kind, p))
+        self.stored_bytes(self.index_at(i, key)?)
+    }
+
+    fn stored_bytes(&self, e: &Ix) -> Option<(u32, &[u8])> {
+        let start = usize::try_from(e.off).ok()?;
+        let p = self.data.get(start..start.checked_add(e.len as usize)?)?;
+        Some((e.storage_kind(), p))
     }
 
     /// Whether suspect entry `i` matched its checksum, checked once.
@@ -1709,7 +1749,7 @@ impl Store {
     pub fn has_entry(&self, key: u128, kind: u32) -> bool {
         let Ok(i) = self.index.binary_search_by_key(&key, |e| e.key) else { return false };
         let e = &self.index[i];
-        e.kind == kind && e.off.checked_add(u64::from(e.len)).is_some_and(|end| end <= self.data_end)
+        e.storage_kind() == kind && e.off.checked_add(u64::from(e.len)).is_some_and(|end| end <= self.data_end)
     }
 
     /// Whether index entry `i`'s payload matches its checksum.
@@ -2279,7 +2319,7 @@ impl RunStore {
     /// the payload's length and checksum (equal payloads, equal keys). Threads append in
     /// parallel: only the range reservation and the index push take the lock.
     pub fn append(&self, key: u128, kind: u32, len: usize, write: &dyn Fn(&mut dyn Write) -> std::io::Result<()>) -> Appended {
-        if kind & KIND_LZ4 != 0 { return Appended::Failed(std::io::Error::other("reserved store kind bit")); }
+        if kind & (KIND_LZ4 | TIER_MASK) != 0 { return Appended::Failed(std::io::Error::other("reserved store kind bit")); }
         if u32::try_from(len).is_err() { return Appended::Failed(std::io::Error::other("run store image exceeds u32")); }
         let bucket = self.images.by_input.lock().unwrap_or_else(|e| e.into_inner())
             .entry((key, len)).or_insert_with(|| std::sync::Arc::new(relax_session::sync::Mutex::new(Vec::with_capacity(1)))).clone();
@@ -3212,7 +3252,7 @@ pub(crate) fn has_entry_with_header(p: &Path, expected_kind: u32, expected_prefi
         let end = h.slots[k as usize].end;
         let mut head = vec![0u8; expected_prefix.len()];
         for e in ix {
-            if e.kind == expected_kind
+            if e.storage_kind() == expected_kind
                 && (e.len as usize) >= expected_prefix.len()
                 && e.off.checked_add(e.len as u64).is_some_and(|x| x <= end)
             {
@@ -3237,6 +3277,11 @@ pub(crate) fn payload_reads() -> u32 {
     tests::PAYLOAD_READS.with(|r| r.replace(0))
 }
 
+#[cfg(test)]
+pub(crate) fn prefix_reads() -> u32 {
+    tests::PREFIX_READS.with(|r| r.replace(0))
+}
+
 /// Tests: every store this process opens or writes is taken to be of the epoch `e` (0: the
 /// real one); a test that sets it runs in a process of its own.
 #[cfg(test)]
@@ -3251,6 +3296,7 @@ mod tests {
     thread_local! {
         /// The payload reads this thread made (payload_matches, Store::verify_at)
         pub(super) static PAYLOAD_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        pub(super) static PREFIX_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
         pub(super) static DECOMPRESSIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
         pub(super) static COMPRESSIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }

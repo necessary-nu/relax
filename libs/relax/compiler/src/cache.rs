@@ -637,7 +637,7 @@ const TIER_BASE: u8 = 3;
 /// withheld), or one whose pending slots (rir::Func::pending) are recorded with it. It ranks
 /// below the complete code of its level, which replaces it (a warm launch that links it has it
 /// built again: jit.rs o1v_enqueue), and verify compares it only with code built the same way.
-const TIER_PROVISIONAL: u8 = 0x80;
+pub(super) const TIER_PROVISIONAL: u8 = 0x80;
 
 /// What an earlier run decided for a slot's code below O3 (KIND_TIER; jit.rs stored_tier_verdict).
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -8117,9 +8117,12 @@ pub(crate) const RANK_O1: u8 = tier_rank(TIER_O1);
 /// The rank of complete baseline code (slot_entry_rank).
 pub(crate) const RANK_BASE: u8 = tier_rank(TIER_BASE);
 
-/// A stored record begins with the version and the byte length of its UTF-8 name.
+/// A new code record carries its tier in the store index. Older records and
+/// records with an unfamiliar encoding still use the versioned payload header.
 fn stored_tier(store: &Store, i: usize, key: u128) -> Option<u8> {
-    if store.index.get(i)?.logical_kind() != KIND_CODE { return None; }
+    let ix = store.validated_index_at(i, key)?;
+    if ix.logical_kind() != KIND_CODE || ix.len == 0 { return None; }
+    if let Some(tier) = ix.code_tier() { return Some(tier); }
     // Short records need an exact prefix. Common names in longer records fit the first read.
     let head = store.get_prefix_at(i, key, 256).or_else(|| store.get_prefix_at(i, key, 8))?;
     let mut d = D { b: &head, p: 0 };
@@ -8129,7 +8132,7 @@ fn stored_tier(store: &Store, i: usize, key: u128) -> Option<u8> {
 }
 
 /// A code entry payload's tier byte.
-fn payload_tier(p: &[u8]) -> Option<u8> {
+pub(super) fn payload_tier(p: &[u8]) -> Option<u8> {
     let mut d = D { b: p, p: 0 };
     if d.u32()? != ENTRY_VERSION { return None; }
     d.str()?;
@@ -16255,11 +16258,21 @@ mod data_tests {
         }
         entries.push(NewEntry { key: 3, kind: KIND_CODE, payload: Vec::new() });
         crate::store::append(&path, entries, false).unwrap();
-        let store = Store::open(&path).unwrap();
-        assert_eq!(stored_tier(&store, 0, 0), Some(TIER_O2));
-        assert_eq!(stored_tier(&store, 1, 1), Some(TIER_O2));
-        assert_eq!(stored_tier(&store, 2, 2), Some(TIER_O2), "the first prefix contains the tier");
+        let mut store = Store::open(&path).unwrap();
+        crate::store::prefix_reads();
+        for i in 0..3 {
+            assert_eq!(stored_tier(&store, i, i as u128), Some(TIER_O2));
+        }
         assert_eq!(stored_tier(&store, 3, 3), None);
+        assert_eq!(crate::store::prefix_reads(), 0);
+        // Simulate a pre-tag index, keeping the original raw and LZ4 payloads.
+        for ix in store.index.iter_mut() {
+            ix.kind = KIND_CODE | (ix.kind & crate::store::KIND_LZ4);
+        }
+        for i in 0..3 {
+            assert_eq!(stored_tier(&store, i, i as u128), Some(TIER_O2));
+        }
+        assert!(crate::store::prefix_reads() >= 3);
         let mut cache = claim_test_cache(&dir, &path, 0, 0);
         assert!(!cache.has_code_entries());
         cache.add_store(std::sync::Arc::new(store));
@@ -16273,6 +16286,71 @@ mod data_tests {
         assert!(!cache.image_tier_current(4, 0, TIER_O2));
         drop(cache);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn indexed_code_tiers_preserve_flags_kinds_and_epoch_checks() {
+        isolated_test!(indexed_code_tiers_preserve_flags_kinds_and_epoch_checks);
+        let dir = std::env::temp_dir().join(format!("relax-tier-index-{}-{}", std::process::id(), crate::clock::wall_ns()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("crate-0000000000000001.rcs");
+        let mut entries = Vec::new();
+        for level in [TIER_O1, TIER_O2, TIER_O3, TIER_BASE] {
+            for flag in [0, TIER_PROVISIONAL] {
+                for compressed in [false, true] {
+                    let mut e = E::default();
+                    e.u32(ENTRY_VERSION);
+                    e.str("example");
+                    e.u8(level | flag);
+                    if compressed { e.0.resize(1024, 0); }
+                    let key = entries.len() as u128;
+                    if flag != 0 { crate::store::stored_sum_for(key, KIND_CODE, &e.0); }
+                    entries.push(NewEntry { key, kind: KIND_CODE, payload: e.0 });
+                }
+            }
+        }
+        let raw = entries[0].payload.clone();
+        entries.push(NewEntry { key: 16, kind: KIND_DATA, payload: raw.clone() });
+        entries.push(NewEntry { key: 17, kind: KIND_CODE, payload: raw[..8].to_vec() });
+        crate::store::set_epoch(1);
+        crate::store::append(&path, entries, false).unwrap();
+        let mut store = Store::open(&path).unwrap();
+        let mut scratch = Vec::new();
+        crate::store::prefix_reads();
+        for i in 0..16 {
+            let key = i as u128;
+            let ix = store.index[i];
+            assert_eq!(ix.logical_kind(), KIND_CODE);
+            assert_eq!(ix.kind & crate::store::KIND_LZ4 != 0, i % 2 == 1);
+            let (kind, bytes) = store.get_checked_at(i, key).unwrap();
+            assert_eq!(kind, KIND_CODE);
+            assert_eq!(store.checked_code_at(i, key, &mut scratch).unwrap(), bytes.as_ref());
+            assert_eq!(stored_tier(&store, i, key), payload_tier(&bytes));
+            assert_eq!(stored_tier(&store, i, key + 1), None);
+            if i % 2 == 0 {
+                assert_eq!(store.get_mapped_at(i, key).unwrap().0, KIND_CODE);
+                assert_eq!(store.get_checked(key).unwrap().0, KIND_CODE);
+                assert!(store.has_entry(key, KIND_CODE));
+            }
+        }
+        assert_eq!(crate::store::prefix_reads(), 0);
+        assert_eq!(stored_tier(&store, 16, 16), None);
+        assert_eq!(stored_tier(&store, 17, 17), None);
+        let off = store.index[1].off as usize;
+        store.index[1].off = u64::MAX;
+        assert_eq!(stored_tier(&store, 1, 1), None);
+        drop(store);
+
+        // A valid tag must not bypass a suspect payload's first-read verification.
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[off] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        crate::store::set_epoch(2);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(stored_tier(&store, 1, 1), None);
+        assert_eq!(stored_tier(&store, 0, 0), Some(TIER_O1));
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Two impls in two `const _` blocks of one file (serde-derive's shape), or in one fn body,
