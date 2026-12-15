@@ -2042,6 +2042,7 @@ fn late_lints(cx: &CrateCx<'_>, reach: &Reach, base: Option<&DeadBase>, keep: bo
         Some(b) => (b.seeds.clone(), FxMap::default()),
         None => seeds(&s, cx, reach),
     };
+    if base.is_none() { s.allow_memo = &allow; }
     pt.mark("seeds");
     let mut unsolved = seeds.unsolved.clone();
     s.worklist.extend_from_slice(&seeds.worklist);
