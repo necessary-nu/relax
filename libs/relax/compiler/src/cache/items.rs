@@ -607,6 +607,41 @@ fn is_fmtmac_panic_caller(pf: &ParsedFile, tok_idx: usize, pos: u32) -> bool {
     false
 }
 
+/// Membership in the sorted body and expansion spans for a token stream
+/// whose source positions can go backwards. Merging makes both endpoints
+/// monotonic, so a backwards jump needs just one binary search.
+struct SpanCursor {
+    ranges: Vec<(u32, u32)>,
+    next: usize,
+    last: u32,
+}
+
+impl SpanCursor {
+    fn new(spans: &[(u32, u32)]) -> Self {
+        debug_assert!(spans.iter().map(|s| s.0).is_sorted());
+        let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(spans.len());
+        for &(lo, hi) in spans {
+            if lo >= hi { continue; }
+            if let Some(tail) = ranges.last_mut().filter(|r| r.1 >= lo) {
+                tail.1 = tail.1.max(hi);
+            } else {
+                ranges.push((lo, hi));
+            }
+        }
+        Self { ranges, next: 0, last: 0 }
+    }
+
+    fn contains(&mut self, pos: u32) -> bool {
+        if pos < self.last {
+            self.next = self.ranges.partition_point(|r| r.1 <= pos);
+        } else {
+            while self.ranges.get(self.next).is_some_and(|r| r.1 <= pos) { self.next += 1; }
+        }
+        self.last = pos;
+        self.ranges.get(self.next).is_some_and(|r| r.0 <= pos)
+    }
+}
+
 /// The indexes for a single file while computing body keys or reading crate facts.
 /// Keep these local to the pass. A later parse may append tokens, items and expansions.
 pub(crate) struct BodyInputs<'a> {
@@ -644,6 +679,10 @@ impl<'a> BodyInputs<'a> {
     fn any_token(&self, spans: &[(u32, u32)], mut visit: impl FnMut(usize, crate::lexer::Tok) -> bool) -> bool {
         let toks = &self.pf.toks;
         if toks.len() <= 64 || !self.sorted.get_or_init(|| toks.iter().map(|t| t.lo).is_sorted()) {
+            if toks.len() > 64 && spans.len() >= 4 {
+                let mut cursor = SpanCursor::new(spans);
+                return toks.iter().enumerate().any(|(i, t)| cursor.contains(t.lo) && visit(i, t));
+            }
             return toks.iter().enumerate().any(|(i, t)| {
                 spans.iter().any(|&(a, b)| t.lo >= a && t.lo < b) && visit(i, t)
             });
@@ -1569,9 +1608,22 @@ mod tests {
         pf.toks = relax_front::compact_toks::mapped_compact(Box::leak(words.into_boxed_slice()), Some(pf.src.clone()), Some(pf.src_len), false).unwrap();
         assert!(pf.toks.is_sparse());
         compare(&pf, true);
-        shuffled.swap(2, 80);
+        // Jump back across disjoint ranges, including after leaving the last one.
+        for chunk in shuffled.chunks_mut(17) { chunk.reverse(); }
+        let last = shuffled.len() - 1;
+        shuffled.swap(2, last);
+        shuffled.swap(7, 80);
         pf.toks = shuffled.into();
         compare(&pf, false);
+    }
+
+    #[test]
+    fn span_cursor_matches_direct_membership_after_repeated_jumps() {
+        let spans = [(0, 0), (1, 4), (2, 3), (3, 5), (5, 6), (9, 11), (12, 12), (u32::MAX - 2, u32::MAX)];
+        let mut cursor = super::SpanCursor::new(&spans);
+        for pos in [u32::MAX, 1, 3, 4, 5, 6, 9, 9, 8, 11, 12, 2, 0, u32::MAX - 1, 10, 4, 1] {
+            assert_eq!(cursor.contains(pos), spans.iter().any(|&(lo, hi)| lo <= pos && pos < hi), "{pos}");
+        }
     }
 
     #[test]
