@@ -507,6 +507,24 @@ fn a_post_monomorphization_error_is_the_builds_not_the_checks() {
     assert!(build.lines().any(|l| l.contains("E0080") && l.contains("ZERO_SIZED")), "the check of a build did not report E0080:\n{build}");
 }
 
+#[test]
+fn deref_nullptr_checks_each_cast_and_exempts_zero_sized_pointees() {
+    let Some(warnings) = warnings_in_child("check_lint_tests::deref_nullptr_checks_each_cast_and_exempts_zero_sized_pointees") else {
+        return check_package(r#"
+            #![warn(deref_nullptr)]
+            pub unsafe fn ordinary(p: *const u32) -> u32 { *p }
+            pub unsafe fn address() -> *const u32 { &raw const *std::ptr::null::<u32>() }
+            pub unsafe fn zst() { *(0usize as *const ()); }
+            pub unsafe fn inner_zst() -> u32 { *((0usize as *const ()) as *const u32) }
+            pub unsafe fn outer_zst() { *((0usize as *const u8) as *const ()); }
+            pub unsafe fn nested() -> u32 { *((0usize as *const u8) as *const u32) }
+            pub unsafe fn null() -> u32 { *std::ptr::null::<u32>() }
+            pub unsafe fn mutable() -> u32 { *std::ptr::null_mut::<u32>() }
+        "#, &[]);
+    };
+    assert_eq!(warnings, ["dereferencing a null pointer [deref_nullptr]"; 3]);
+}
+
 /// WARNZERO class 3: `std::env::set_var` and `remove_var` are unsafe fns marked
 /// `#[rustc_deprecated_safe_2024]` (real std's env.rs): before edition 2024 a call needs no
 /// unsafe block, and the block around one is used, not `unused_unsafe` (Relax std had declared

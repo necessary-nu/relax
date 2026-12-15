@@ -875,36 +875,34 @@ impl<'a, 's> Late<'a, 's> {
         let e = unparen(self.ast, e);
         let Some(t) = self.expr_ty(e) else { return false };
         let TyKind::Ptr(_, pointee) = self.kind(t) else { return false };
-        let f = self.tcx.tys.flags(pointee);
-        if !f.intersects(crate::types::TypeFlags::HAS_PARAM | crate::types::TypeFlags::HAS_INFER | crate::types::TypeFlags::HAS_ALIAS) {
-            let lcx = crate::layout::LayoutCx::new(self.prog);
-            let lay = crate::layout::Layouts::new();
-            if !lay.is_unsized(&lcx, self.tcx, pointee) && lay.of(&lcx, self.tcx, pointee).size == 0 { return false; }
-        }
-        match self.ast.expr(e).kind() {
-            ExprKind::Cast(x, ty) => {
-                if matches!(self.ast.ty(ty), Ty::Ptr(..)) {
-                    let x = unparen(self.ast, x);
-                    let zero = matches!(self.ast.expr(x).kind(), ExprKind::Lit(LitKind::Int))
-                        && crate::const_fold::parse_int_lit(std::str::from_utf8(self.prog.files[self.body.file as usize].bytes(self.ast.expr(x).lo, self.ast.expr_hi(x))).unwrap_or("")) == Some(0);
-                    return zero || self.is_null_ptr(x);
-                }
-                false
+        let is_null = match self.ast.expr(e).kind() {
+            ExprKind::Cast(x, ty) if matches!(self.ast.ty(ty), Ty::Ptr(..)) => {
+                let x = unparen(self.ast, x);
+                let zero = matches!(self.ast.expr(x).kind(), ExprKind::Lit(LitKind::Int))
+                    && crate::const_fold::parse_int_lit(std::str::from_utf8(self.prog.files[self.body.file as usize].bytes(self.ast.expr(x).lo, self.ast.expr_hi(x))).unwrap_or("")) == Some(0);
+                zero || self.is_null_ptr(x)
             }
             ExprKind::Call(f, _) => match self.path_def(f) {
                 Some(d) => matches!(self.diag_item(d).as_deref(), Some("ptr_null" | "ptr_null_mut")),
                 None => false,
             },
             _ => false,
+        };
+        // The zero-sized pointee exemption matters only for a recognized null pointer.
+        if !is_null { return false; }
+        let f = self.tcx.tys.flags(pointee);
+        if !f.intersects(crate::types::TypeFlags::HAS_PARAM | crate::types::TypeFlags::HAS_INFER | crate::types::TypeFlags::HAS_ALIAS) {
+            let lcx = crate::layout::LayoutCx::new(self.prog);
+            let lay = crate::layout::Layouts::new();
+            if !lay.is_unsized(&lcx, self.tcx, pointee) && lay.of(&lcx, self.tcx, pointee).size == 0 { return false; }
         }
+        true
     }
 
     fn check_deref_nullptr(&mut self, e: ExprId, x: ExprId) {
-        if self.expr_ty(x).is_some_and(|t| matches!(self.kind(t), TyKind::Ptr(..))) && self.is_null_ptr(x) {
-            // `&raw *NULL` is ok
-            if self.raw_operand != Some(e) {
-                self.emit(&DEREF_NULLPTR, self.ast.expr(e).lo, "dereferencing a null pointer");
-            }
+        // `&raw *NULL` is ok
+        if self.raw_operand != Some(e) && self.expr_ty(x).is_some_and(|t| matches!(self.kind(t), TyKind::Ptr(..))) && self.is_null_ptr(x) {
+            self.emit(&DEREF_NULLPTR, self.ast.expr(e).lo, "dereferencing a null pointer");
         }
     }
 
