@@ -86,12 +86,30 @@ fn quiet_macro(w: &[u8]) -> bool {
 /// too) name nothing; a string literal names what a format string's inline arguments name
 /// (`{name}`, `{:width$}`), nothing else.
 pub(crate) fn scan(src: &[u8], segs: &[(u32, u32)], skip: &[(u32, u32)], names: &mut Vec<Name>, invoked: &mut Vec<Name>) {
-    scan_at(src, segs, skip, names, invoked, &mut Vec::new())
+    scan_with::<true>(src, segs, skip, names, |name, _, _, _| {
+        invoked.push(name);
+        false
+    });
 }
 
 /// `scan`, also giving each invocation's position and the end of its arguments (`at`: two entries
 /// per `invoked` entry).
 fn scan_at(src: &[u8], segs: &[(u32, u32)], skip: &[(u32, u32)], names: &mut Vec<Name>, invoked: &mut Vec<Name>, at: &mut Vec<u32>) {
+    scan_with::<true>(src, segs, skip, names, |name, start, open, limit| {
+        invoked.push(name);
+        at.push(start as u32);
+        at.push(group_end(src, open, limit) as u32);
+        false
+    });
+}
+
+/// Visit each invocation (hash, name position, opening bracket, segment end)
+/// until the visitor returns true. Only position consumers walk argument groups.
+/// The include query also skips collecting identifiers and format arguments.
+fn scan_with<const NAMES: bool>(
+    src: &[u8], segs: &[(u32, u32)], skip: &[(u32, u32)], names: &mut Vec<Name>,
+    mut visit: impl FnMut(Name, usize, usize, usize) -> bool,
+) -> bool {
     for &(a, b) in segs {
         let (a, b) = (a as usize, (b as usize).min(src.len()));
         let mut i = a;
@@ -110,7 +128,7 @@ fn scan_at(src: &[u8], segs: &[(u32, u32)], skip: &[(u32, u32)], names: &mut Vec
                     continue;
                 }
                 b'"' => {
-                    i = string(src, i + 1, b, 0, names);
+                    i = string::<NAMES>(src, i + 1, b, 0, names);
                     continue;
                 }
                 b'\'' => {
@@ -134,19 +152,19 @@ fn scan_at(src: &[u8], segs: &[(u32, u32)], skip: &[(u32, u32)], names: &mut Vec
                 let mut j = i;
                 while j < b && src[j] == b'#' { h += 1; j += 1; }
                 if j < b && src[j] == b'"' {
-                    i = string(src, j + 1, b, h + 1, names);
+                    i = string::<NAMES>(src, j + 1, b, h + 1, names);
                     continue;
                 }
             }
             // a byte or C string (`b"..."`, `c"..."`)
             if matches!(w, b"b" | b"c") && i < b && src[i] == b'"' {
-                i = string(src, i + 1, b, 0, names);
+                i = string::<NAMES>(src, i + 1, b, 0, names);
                 continue;
             }
             if skip.iter().any(|&(x, y)| s as u32 >= x && (s as u32) < y) { continue; }
             if keyword(w) { continue; }
-            let n = name_of(w);
-            names.push(n);
+            let hash = NAMES.then(|| name_of(w));
+            if let Some(n) = hash { names.push(n); }
             // an invocation: `!` (not `!=`), then an opening bracket, whitespace allowed between
             let mut j = i;
             while j < b && src[j].is_ascii_whitespace() { j += 1; }
@@ -154,12 +172,12 @@ fn scan_at(src: &[u8], segs: &[(u32, u32)], skip: &[(u32, u32)], names: &mut Vec
                 let mut k = j + 1;
                 while k < b && src[k].is_ascii_whitespace() { k += 1; }
                 if k < b && matches!(src[k], b'(' | b'[' | b'{') && s >= rules_end {
-                    invoked.push(if quiet_macro(w) { n | QUIET_BIT } else { n & !QUIET_BIT });
-                    at.push(s as u32);
-                    at.push(group_end(src, k, b) as u32);
+                    let n = hash.unwrap_or_else(|| name_of(w));
+                    let name = if quiet_macro(w) { n | QUIET_BIT } else { n & !QUIET_BIT };
+                    if visit(name, s, k, b) { return true; }
                     // the parser lowers std's `write!`/`writeln!` itself (no expansion text): to a
                     // `write_fmt` method call on the destination
-                    if matches!(w, b"write" | b"writeln") { names.push(name_of(b"write_fmt")); }
+                    if NAMES && matches!(w, b"write" | b"writeln") { names.push(name_of(b"write_fmt")); }
                 }
                 // `macro_rules! name { .. }`: its body is rules, not invocations
                 if w == b"macro_rules" && s >= rules_end {
@@ -170,6 +188,7 @@ fn scan_at(src: &[u8], segs: &[(u32, u32)], skip: &[(u32, u32)], names: &mut Vec
             }
         }
     }
+    false
 }
 
 /// Past the bracket group opening at `i` (any bracket kind counted; strings, chars and comments
@@ -180,7 +199,7 @@ fn group_end(src: &[u8], mut i: usize, b: usize) -> usize {
         match src[i] {
             b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' | b'}' => { depth -= 1; if depth == 0 { return i + 1; } }
-            b'"' => { i = string(src, i + 1, b, 0, &mut Vec::new()); continue; }
+            b'"' => { i = string::<false>(src, i + 1, b, 0, &mut Vec::new()); continue; }
             b'\'' => { i = char_or_lifetime(src, i, b); continue; }
             b'/' if src.get(i + 1) == Some(&b'/') => { while i < b && src[i] != b'\n' { i += 1; } continue; }
             b'/' if src.get(i + 1) == Some(&b'*') => { i = skip_block_comment(src, i, b); continue; }
@@ -209,7 +228,7 @@ fn skip_block_comment(src: &[u8], mut i: usize, b: usize) -> usize {
 
 /// Past a string literal whose text starts at `i` (`hashes` 0: an ordinary string with escapes; n:
 /// a raw string closed by `"` and n - 1 `#`), its format inline arguments into `names`.
-fn string(src: &[u8], mut i: usize, b: usize, hashes: usize, names: &mut Vec<Name>) -> usize {
+fn string<const NAMES: bool>(src: &[u8], mut i: usize, b: usize, hashes: usize, names: &mut Vec<Name>) -> usize {
     while i < b {
         let c = src[i];
         if hashes == 0 && c == b'\\' { i += 2; continue; }
@@ -217,6 +236,7 @@ fn string(src: &[u8], mut i: usize, b: usize, hashes: usize, names: &mut Vec<Nam
             let close = hashes.saturating_sub(1);
             if (0..close).all(|k| src.get(i + 1 + k) == Some(&b'#')) { return i + 1 + close; }
         }
+        if !NAMES { i += 1; continue; }
         // `{name` (not `{{`), and `name$` (a width or precision argument)
         if c == b'{' && src.get(i + 1) == Some(&b'{') { i += 2; continue; }
         if c == b'{' || (is_ident_start(c) && i > 0 && !is_ident_char(src[i - 1])) {
@@ -515,7 +535,7 @@ fn piece_hash(src: &[u8], kind: u32, segs: &[(u32, u32)]) -> u128 {
             if space && !buf.is_empty() { buf.push(b' '); }
             space = false;
             let end = match c {
-                b'"' => string(src, i + 1, b, 0, &mut Vec::new()),
+                b'"' => string::<false>(src, i + 1, b, 0, &mut Vec::new()),
                 b'\'' => char_or_lifetime(src, i, b),
                 _ => {
                     // a raw string keeps its text: `r#"..."#` is copied whole
@@ -525,7 +545,7 @@ fn piece_hash(src: &[u8], kind: u32, segs: &[(u32, u32)]) -> u128 {
                         let mut hs = 0;
                         while j < b && src[j] == b'#' { hs += 1; j += 1; }
                         if j < b && src[j] == b'"' && (src[i + 1] == b'r' || c == b'r' || hs == 0) {
-                            string(src, j + 1, b, if c == b'r' || src[i + 1] == b'r' { hs + 1 } else { 0 }, &mut Vec::new())
+                            string::<false>(src, j + 1, b, if c == b'r' || src[i + 1] == b'r' { hs + 1 } else { 0 }, &mut Vec::new())
                         } else { i + 1 }
                     } else { i + 1 }
                 }
@@ -1712,10 +1732,10 @@ pub(crate) fn late_builtin(m: Name) -> bool {
 
 /// Whether `text` invokes `include!` (as `scan` records invocations).
 pub(crate) fn invokes_include(text: &[u8]) -> bool {
+    if !text.contains(&b'!') { return false; }
     let include = name_of(b"include") & !QUIET_BIT;
-    let mut invoked = Vec::new();
-    scan(text, &[(0, text.len() as u32)], &[], &mut Vec::new(), &mut invoked);
-    invoked.iter().any(|&m| m & !QUIET_BIT == include)
+    scan_with::<false>(text, &[(0, text.len() as u32)], &[], &mut Vec::new(),
+        |name, _, _, _| name & !QUIET_BIT == include)
 }
 
 /// The expansion text digest and the names of the expansion text produced by macro invocations
@@ -1772,6 +1792,46 @@ pub(super) fn region_closure(regions: &[(u32, u32, u32)], seeds: &[(u32, u32)]) 
 #[cfg(test)]
 mod late_input_tests {
     use super::*;
+
+    #[test]
+    fn include_query_follows_the_invocation_scanner() {
+        for (src, expected) in [
+            ("include != file", false),
+            ("include_bytes!(\"file\")", false),
+            ("outer!(r#include  ! [\"file\"])", true),
+            ("write!(f, \"{name}\", include! { path })", true),
+            ("// include!()\n/* outer /* include!() */ */", false),
+            ("r##\"include!(x)\"## \"\\\"include!(x)\" '!'", false),
+            ("macro_rules! m { () => { include!(x) } } m!()", false),
+            ("macro_rules! m { () => {} } include!(x)", true),
+            ("macro_rules! m { () => {} } include!", false),
+        ] {
+            let text = src.as_bytes();
+            let mut invocations = Vec::new();
+            scan(text, &[(0, text.len() as u32)], &[], &mut Vec::new(), &mut invocations);
+            let include = name_of(b"include") & !QUIET_BIT;
+            assert_eq!(invocations.iter().any(|&n| n & !QUIET_BIT == include), expected, "{src}");
+            assert_eq!(invokes_include(text), expected, "{src}");
+        }
+    }
+
+    #[test]
+    fn scanning_without_positions_keeps_nested_names_and_calls() {
+        let src = b"outer!(write!(f, \"{width}\"), inner![]) skip!()";
+        let end = src.len() as u32;
+        let segs = [(0, end)];
+        let skip = [(end - 7, end)];
+        let (mut names, mut calls, mut at) = (Vec::new(), Vec::new(), Vec::new());
+        scan_at(src, &segs, &skip, &mut names, &mut calls, &mut at);
+        assert_eq!(calls.len(), 3);
+        assert!(names.contains(&name_of(b"width")));
+        assert!(names.contains(&name_of(b"write_fmt")));
+        let spans: Vec<_> = at.chunks_exact(2).map(|p| &src[p[0] as usize..p[1] as usize]).collect();
+        assert_eq!(spans, [&src[..src.len() - 8], b"write!(f, \"{width}\")", b"inner![]"]);
+        let (mut plain, mut invoked) = (Vec::new(), Vec::new());
+        scan(src, &segs, &skip, &mut plain, &mut invoked);
+        assert_eq!((plain, invoked), (names, calls));
+    }
 
     /// The built-ins that read an outside input are found in a body as `scan` records their calls
     /// (quiet or not), include! among them: their expansions' text goes into the body's key.
