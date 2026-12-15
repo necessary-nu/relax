@@ -780,18 +780,48 @@ pub(crate) fn places_crates(prog: &crate::program::Program, facts: &[CrateFacts]
             }
             // `const_trait_impl`: a trait method call may be const, and may reach a tracked fn
             if tracked[c] && !coarse[c] && facts[c].const_trait_impl_feature { coarse[c] = true; changed = true; }
-            for (orig, to) in &facts[c].renames {
-                if (orig.as_ref() == "caller" || orig.as_ref() == "caller_location" || names[c].contains(orig)) && names[c].insert(to.clone()) { changed = true; }
-            }
-            for f in &facts[c].fns {
-                if !names[c].contains(&f.name) && (coarse[c] || f.body_idents.iter().any(|x| names[c].contains(x))) {
-                    changed |= names[c].insert(f.name.clone());
-                }
+            if !facts[c].fns.is_empty() || !facts[c].renames.is_empty() {
+                changed |= close_names(&facts[c], coarse[c], &mut names[c]);
             }
         }
         if !changed { break; }
     }
     coarse.into_iter().zip(names).map(|(coarse, names)| CratePlaces { coarse, names: names.into_iter().collect() }).collect()
+}
+
+// Propagate local names to a fixed point before visiting the next crate.
+fn close_names(facts: &CrateFacts, coarse: bool, names: &mut std::collections::BTreeSet<Box<str>>) -> bool {
+    let before = names.len();
+    if !coarse && names.is_empty() && !facts.renames.iter().any(|(orig, _)| matches!(orig.as_ref(), "caller" | "caller_location")) {
+        return false;
+    }
+    // A name can be used before its definition. Record its dependents once rather
+    // than scanning every tracked function for each link in the chain.
+    let mut uses: crate::fxhash::HashMap<&str, Vec<&str>> = Default::default();
+    let mut queue: Vec<&str> = Vec::new();
+    for (orig, to) in &facts.renames {
+        if names.contains(to) { continue; }
+        if matches!(orig.as_ref(), "caller" | "caller_location") || names.contains(orig) {
+            queue.push(to.as_ref());
+        } else {
+            uses.entry(orig.as_ref()).or_default().push(to.as_ref());
+        }
+    }
+    for f in &facts.fns {
+        if names.contains(&f.name) { continue; }
+        if coarse || f.body_idents.iter().any(|id| names.contains(id)) {
+            queue.push(f.name.as_ref());
+        } else {
+            for id in &f.body_idents {
+                uses.entry(id.as_ref()).or_default().push(f.name.as_ref());
+            }
+        }
+    }
+    while let Some(x) = queue.pop() {
+        if !names.insert(Box::<str>::from(x)) { continue; }
+        if let Some(waiting) = uses.remove(x) { queue.extend(waiting); }
+    }
+    before != names.len()
 }
 
 fn live_places(prog: &crate::program::Program) -> Vec<CratePlaces> {
@@ -1401,6 +1431,23 @@ pub(crate) fn file_digests(prog: &crate::program::Program) -> Vec<Option<std::sy
 #[cfg(test)]
 mod tests {
     use crate::program::{DefId, DefKind};
+
+    #[test]
+    fn tracked_names_propagate_through_reverse_aliases_and_cycles() {
+        let mut facts = super::CrateFacts::default();
+        for (name, id) in [("outer", "alias"), ("inner", "seed"), ("a", "b"), ("b", "a")] {
+            facts.fns.push(super::TrackedConstFn { name: name.into(), observes: false, body_idents: vec![id.into()] });
+        }
+        for (orig, alias) in [("other", "alias"), ("inner", "other"), ("caller_location", "seed"), ("outer", "inner")] {
+            facts.renames.push((orig.into(), alias.into()));
+        }
+        let mut names = Default::default();
+        assert!(super::close_names(&facts, false, &mut names));
+        assert!(names.iter().map(|s| s.as_ref()).eq(["alias", "inner", "other", "outer", "seed"]));
+        assert!(!super::close_names(&facts, false, &mut names));
+        assert!(super::close_names(&facts, true, &mut names));
+        assert!(names.contains("a") && names.contains("b"));
+    }
 
     /// Identities (stable::def_ident: TypeId, cache definition keys) of a fixture's impls and
     /// their items, by def path.
