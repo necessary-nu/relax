@@ -52,7 +52,7 @@ use image::{ManifestImage, IMAGE_MAGIC_SPLIT_V2, MANIFEST_SPLIT_MAGIC};
 pub(crate) use image::{prelink_unit, PrelinkBatch, PrelinkedSlot};
 mod items;
 pub(crate) mod seen_bodies;
-pub(crate) use items::{check_extra, file_digest, owner_body_hash, places_crates, FileDigest};
+pub(crate) use items::{check_extra, file_digest, owner_body_hash, places_crates, BodyInputs, FileDigest};
 mod deps;
 pub(crate) use deps::{user_names, CheckNode, Name, UserNames};
 mod demand;

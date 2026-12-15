@@ -476,7 +476,8 @@ impl FactDecodec for FactResolver<'_, '_> {
 /// a crate with no places known reads them). A lazily parsed body's macros expand only when it is
 /// parsed, past its file's text, so its text hash misses what `line!()` gives (an eager body's
 /// expansions are in it): its place goes in when its text can call `line!` or `column!`.
-fn body_key(blob: u128, owner_key: u128, pf: &crate::parser::ParsedFile, text_hash: u128, span: (u32, u32), anon: Option<Option<&crate::check_reuse::CratePlaces>>, lazy: bool) -> u128 {
+fn body_key(blob: u128, owner_key: u128, idx: &crate::cache::BodyInputs<'_>, text_hash: u128, span: (u32, u32), anon: Option<Option<&crate::check_reuse::CratePlaces>>, lazy: bool) -> u128 {
+    let pf = idx.pf;
     let mut h = crate::sip::Sip128::new();
     h.str("relax-check-body");
     h.u128(blob);
@@ -484,7 +485,7 @@ fn body_key(blob: u128, owner_key: u128, pf: &crate::parser::ParsedFile, text_ha
     h.u128(text_hash);
     if let Some(places) = anon {
         let (lo, hi) = span;
-        if places.is_none_or(|p| p.body_reads(pf, lo, hi)) || (lazy && mentions_position_macro(pf, lo, hi)) {
+        if places.is_none_or(|p| idx.body_reads_places(lo, hi, p)) || (lazy && mentions_position_macro(pf, lo, hi)) {
             let (l, c) = pf.location(lo);
             h.u8(1);
             h.u64(l as u64);
@@ -966,6 +967,7 @@ impl Bodies {
                 at = held.parent;
             }
         }
+        let inputs: Vec<_> = prog.files.iter().map(|pf| crate::cache::BodyInputs::new(pf)).collect();
         // (owner, blob, its file and that file's digest, with an anonymous constant: its crate's places)
         let mut owned = Vec::new();
         for (owner, _) in fns {
@@ -973,20 +975,20 @@ impl Bodies {
             let d = owner.owner;
             let def = prog.def(d);
             let Some(bi) = slot.get(def.krate as usize).copied().flatten() else { continue };
-            let (Some(pf), Some(dg)) = (prog.files.get(def.file as usize), reuse.digest(def.file as usize)) else { continue };
+            let (Some(idx), Some(dg)) = (inputs.get(def.file as usize), reuse.digest(def.file as usize)) else { continue };
             // (a lazily parsed body's constants are body-local, out of the scan above: any such
             // body may hold one -- the same answer whether it was opened or not)
-            owned.push((d, bi, pf, dg.clone(), (has_anon_const.contains(&d) || prog.fn_is_lazy(d)).then(|| reuse.crate_places(def.krate))));
+            owned.push((d, bi, idx, dg.clone(), (has_anon_const.contains(&d) || prog.fn_is_lazy(d)).then(|| reuse.crate_places(def.krate))));
         }
         let blobs = &b.blobs;
         let tasks: Vec<_> = slices(&owned).collect();
         // (owner, blob, owner key, body key, its parse can expand, interface text)
         let keyed: Vec<(DefId, usize, u128, u128, bool, bool)> = par_each(&tasks, |task| {
             let mut memo = Memo::default();
-            task.iter().filter_map(|(d, bi, pf, dg, anon)| {
-                let text = crate::cache::owner_body_hash(pf, dg, prog.def(*d).item)?;
+            task.iter().filter_map(|(d, bi, idx, dg, anon)| {
+                let text = idx.verdict_hash(dg, prog.def(*d).item)?;
                 let owner_key = index.key(*d, &mut memo);
-                let key = body_key(blobs[*bi].key, owner_key, pf, text.hash, text.span, *anon, prog.fn_is_lazy(*d));
+                let key = body_key(blobs[*bi].key, owner_key, idx, text.hash, text.span, *anon, prog.fn_is_lazy(*d));
                 Some((*d, *bi, owner_key, key, text.expand, text.iface))
             }).collect::<Vec<_>>()
         }).into_iter().flatten().collect();
@@ -1554,9 +1556,10 @@ mod tests {
                 let pf = &prog.files[def.file as usize];
                 assert!(pf.part.get().is_none(), "computing `{name}`'s key opens no lazily parsed body");
                 let digest = crate::cache::file_digest(pf);
-                let text = crate::cache::owner_body_hash(pf, &digest, def.item).unwrap();
+                let inputs = crate::cache::BodyInputs::new(pf);
+                let text = inputs.verdict_hash(&digest, def.item).unwrap();
                 let anon = (*name == "at" || lazy).then_some(Some(&places));
-                super::body_key(1, 2, pf, text.hash, text.span, anon, prog.fn_is_lazy(d))
+                super::body_key(1, 2, &inputs, text.hash, text.span, anon, prog.fn_is_lazy(d))
             }).collect()
         };
         let (lazy_before, lazy_after) = (keys(src, true), keys(&shifted, true));

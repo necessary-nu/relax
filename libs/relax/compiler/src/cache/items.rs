@@ -424,9 +424,8 @@ pub(crate) fn check_extra(pf: &ParsedFile, crate_places: &CratePlaces) -> u128 {
     let mut h = Sip128::new();
     h.str("check-extra");
     // the file's expansions by call site (deps.rs region_closure), once for all its statics
-    let mut regions: Vec<(u32, u32, u32)> = pf.exp_map.iter().map(|(a, b, c)| (c, a, b)).collect();
-    regions.sort_unstable();
-    let mut hashed: Vec<u128> = statics.iter().map(|&(a, b)| span_hash(pf, &regions, a, b)).collect();
+    let inputs = BodyInputs::new(pf);
+    let mut hashed: Vec<u128> = statics.iter().map(|&(a, b)| span_hash(pf, inputs.regions(), a, b)).collect();
     hashed.sort_unstable();
     h.u32(hashed.len() as u32);
     for x in hashed { h.u128(x); }
@@ -601,44 +600,76 @@ fn is_fmtmac_panic_caller(pf: &ParsedFile, tok_idx: usize, pos: u32) -> bool {
     false
 }
 
-/// `lo..hi` and the macro expansions called from it (and from those), sorted.
-fn spans_with_expansions(pf: &ParsedFile, lo: u32, hi: u32) -> Vec<(u32, u32)> {
-    let mut spans = vec![(lo, hi)];
-    if !pf.exp_map.is_empty() {
-        let mut regions: Vec<(u32, u32, u32)> = pf.exp_map.iter().map(|(a, b, c)| (c, a, b)).collect();
-        regions.sort_unstable();
-        spans.extend(super::deps::region_closure(&regions, &[(lo, hi)]));
-        spans.sort_unstable();
+/// The indexes for a single file while computing body keys or reading crate facts.
+/// Keep these local to the pass. A later parse may append tokens, items and expansions.
+pub(crate) struct BodyInputs<'a> {
+    pub(crate) pf: &'a ParsedFile,
+    regions: std::sync::OnceLock<Vec<(u32, u32, u32)>>,
+    sorted: std::sync::OnceLock<bool>,
+}
+
+impl<'a> BodyInputs<'a> {
+    pub(crate) fn new(pf: &'a ParsedFile) -> Self {
+        Self { pf, regions: Default::default(), sorted: Default::default() }
     }
-    spans
-}
 
-/// Whether the hole body `lo..hi`, or a macro expansion called from it, holds an identifier that
-/// can read a position (`CratePlaces::matches_ident`, all of them in a `coarse` crate) other than
-/// a built-in panic's `caller`. check_bodies.rs asks for the bodies that hold an anonymous
-/// constant: such a constant's value can be its line, with no byte of the body changed.
-fn body_reads_places(pf: &ParsedFile, lo: u32, hi: u32, crate_places: &CratePlaces) -> bool {
-    if crate_places.coarse || lo >= hi || hi as usize > pf.src.len() { return true; }
-    let spans = spans_with_expansions(pf, lo, hi);
-    // most bodies name none: words of the text
-    let named = spans.iter().any(|&(a, b)| pf.src.get(a as usize..b as usize).is_none_or(|text| std::str::from_utf8(text)
-        .map_or(true, |t| t.contains("caller") || crate_places.names.iter().any(|n| t.contains(n.as_ref())))));
-    if !named { return false; }
-    (0..pf.toks.len()).any(|i| {
-        let t = pf.toks.at(i);
-        let p = t.lo;
-        spans.iter().any(|&(a, b)| p >= a && p < b)
-            // a skeleton lex's skipped body (one token, its identifiers unlexed) holds one of the
-            // names: it may read a place (the same answer whether the body was opened or not)
-            && (t.kind == crate::lexer::T::LazyBody || ident_name(pf, t).is_some_and(|name| crate_places.matches_ident(name) && can_reference_place_fn(pf, i)
-                && !(name == "caller" && is_fmtmac_panic_caller(pf, i, p))))
-    })
-}
+    fn regions(&self) -> &[(u32, u32, u32)] {
+        self.regions.get_or_init(|| {
+            let mut v: Vec<_> = self.pf.exp_map.iter().map(|(a, b, c)| (c, a, b)).collect();
+            v.sort_unstable();
+            v
+        })
+    }
 
-impl CratePlaces {
-    /// `body_reads_places` of a body in a file of this crate.
-    pub(crate) fn body_reads(&self, pf: &ParsedFile, lo: u32, hi: u32) -> bool {
-        body_reads_places(pf, lo, hi, self)
+    /// The body and its transitive expansions, ordered by start position.
+    fn spans(&self, lo: u32, hi: u32) -> Vec<(u32, u32)> {
+        let mut spans = vec![(lo, hi)];
+        if !self.pf.exp_map.is_empty() {
+            spans.extend(super::deps::region_closure(self.regions(), &[(lo, hi)]));
+            spans.sort_unstable();
+        }
+        spans
+    }
+
+    /// Visit each matching token once, in token order, retaining the original index
+    /// for the checks on neighbouring tokens. Expansion spans may overlap.
+    fn any_token(&self, spans: &[(u32, u32)], mut visit: impl FnMut(usize, crate::lexer::Tok) -> bool) -> bool {
+        let toks = &self.pf.toks;
+        if toks.len() <= 64 || !self.sorted.get_or_init(|| toks.iter().map(|t| t.lo).is_sorted()) {
+            return toks.iter().enumerate().any(|(i, t)| {
+                spans.iter().any(|&(a, b)| t.lo >= a && t.lo < b) && visit(i, t)
+            });
+        }
+        let mut next = 0;
+        for &(lo, hi) in spans {
+            next = next.max(toks.partition_point(|t| t.lo < lo));
+            for t in toks.iter_from(next) {
+                if t.lo >= hi { break; }
+                if visit(next, t) { return true; }
+                next += 1;
+            }
+        }
+        false
+    }
+
+    /// The value of an anonymous constant can depend on its line without any change
+    /// to the text. Include expansions, but exclude the caller of a built-in panic.
+    pub(crate) fn body_reads_places(&self, lo: u32, hi: u32, places: &CratePlaces) -> bool {
+        let pf = self.pf;
+        if places.coarse || lo >= hi || hi as usize > pf.src.len() { return true; }
+        let spans = self.spans(lo, hi);
+        let named = spans.iter().any(|&(a, b)| pf.src.get(a as usize..b as usize).is_none_or(|text| std::str::from_utf8(text)
+            .map_or(true, |t| t.contains("caller") || places.names.iter().any(|n| t.contains(n.as_ref())))));
+        if !named { return false; }
+        self.any_token(&spans, |i, t| {
+            // A skeleton's skipped body is one token. Its identifiers are still unknown.
+            t.kind == T::LazyBody || ident_name(pf, t).is_some_and(|name| places.matches_ident(name) && can_reference_place_fn(pf, i)
+                && !(name == "caller" && is_fmtmac_panic_caller(pf, i, t.lo)))
+        })
+    }
+
+    pub(crate) fn verdict_hash(&self, d: &FileDigest, item: ItemId) -> Option<OwnerBody> {
+        owner_hash(self, d, item)
     }
 }
 
@@ -696,6 +727,7 @@ impl CrateFacts {
             if attributes { facts.attrs |= attribute_mask(pf); }
             if sysroot { continue; }
             let ast = &pf.ast;
+            let idx = BodyInputs::new(pf);
             // by item, once the file has a tracked const fn: in a trait or a trait impl
             let mut in_trait: Option<Vec<bool>> = None;
             for (i, it) in ast.items.iter().enumerate() {
@@ -728,16 +760,14 @@ impl CrateFacts {
                             None => tf.observes = true,
                             Some(b) => {
                                 let b = ast.block(b);
-                                let spans = spans_with_expansions(pf, b.lo, b.hi);
-                                for k in 0..pf.toks.len() {
-                                    let t = pf.toks.at(k);
-                                    let p = t.lo;
-                                    if !spans.iter().any(|&(a, b)| p >= a && p < b) { continue; }
-                                    let Some(name) = ident_name(pf, t) else { continue };
-                                    if name == "caller" && is_fmtmac_panic_caller(pf, k, p) { continue; }
-                                    if name == "caller" || name == "caller_location" { tf.observes = true; break; }
+                                let spans = idx.spans(b.lo, b.hi);
+                                tf.observes = idx.any_token(&spans, |k, t| {
+                                    let Some(name) = ident_name(pf, t) else { return false };
+                                    if name == "caller" && is_fmtmac_panic_caller(pf, k, t.lo) { return false; }
+                                    if name == "caller" || name == "caller_location" { return true; }
                                     if !tf.body_idents.iter().any(|x| x.as_ref() == name) { tf.body_idents.push(name.into()); }
-                                }
+                                    false
+                                });
                             }
                         }
                         facts.fns.push(tf);
@@ -909,19 +939,19 @@ fn file_check_extras(parsed: &[std::sync::Arc<ParsedFile>], files: &[(usize, usi
 /// The hash of fn item `item`'s body (a static's initializer) when it is a hole (not in the
 /// interface).
 pub(crate) fn body_hash(pf: &ParsedFile, d: &FileDigest, item: ItemId) -> Option<u128> {
-    hash_body(pf, d, item, false)
+    hash_body(&BodyInputs::new(pf), d, item, false)
 }
 
 /// `body_hash`; with `no_include`, None for a body that includes a file (an `include!` in its
 /// text or in an expansion it calls).
-fn hash_body(pf: &ParsedFile, d: &FileDigest, item: ItemId, no_include: bool) -> Option<u128> {
+fn hash_body(idx: &BodyInputs<'_>, d: &FileDigest, item: ItemId, no_include: bool) -> Option<u128> {
     // an item a body defines: that body's text
     let item = match d.nested_in.binary_search_by_key(&item.0, |x| x.0) {
         Ok(k) => ItemId(d.nested_in[k].1),
         Err(_) => item,
     };
     let (lo, hi) = d.hole(item.0)?;
-    let mut h = hash_text(pf, "body", lo, hi, no_include)?;
+    let mut h = hash_text(idx, "body", lo, hi, no_include)?;
     // items the body defines are identified by their file offset (stable::def_ident: TypeId,
     // folded into this code): the body's place is part of its code then
     if d.nested_in.iter().any(|x| x.1 == item.0) {
@@ -932,16 +962,15 @@ fn hash_body(pf: &ParsedFile, d: &FileDigest, item: ItemId, no_include: bool) ->
 
 /// The hash of the text `lo..hi` (`what` its kind) with what the macros it calls expanded to;
 /// with `no_include`, None for text that includes a file.
-fn hash_text(pf: &ParsedFile, what: &str, lo: u32, hi: u32, no_include: bool) -> Option<Sip128> {
+fn hash_text(idx: &BodyInputs<'_>, what: &str, lo: u32, hi: u32, no_include: bool) -> Option<Sip128> {
+    let pf = idx.pf;
     let includes = |text: &[u8]| no_include && super::deps::invokes_include(text);
     if includes(&pf.src[lo as usize..hi as usize]) { return None; }
     let mut h = Sip128::new();
     h.str(what);
     h.write(&pf.src[lo as usize..hi as usize]);
     if !pf.exp_map.is_empty() {
-        let mut regions: Vec<(u32, u32, u32)> = pf.exp_map.iter().map(|(a, b, c)| (c, a, b)).collect();
-        regions.sort_unstable();
-        let mut exp = super::deps::region_closure(&regions, &[(lo, hi)]);
+        let mut exp = super::deps::region_closure(idx.regions(), &[(lo, hi)]);
         if !exp.is_empty() {
             exp.sort_unstable();
             h.u8(0xfd);
@@ -963,7 +992,8 @@ fn hash_text(pf: &ParsedFile, what: &str, lo: u32, hi: u32, no_include: bool) ->
 /// not const, not async and returns no `impl Trait` (its body is the hole's text). None for a body
 /// that includes a file: the front counts that read as the crate's interface, not the body's
 /// (Parser::late_flags), so the body is checked in every check of its crate.
-fn hole_body_hash(pf: &ParsedFile, d: &FileDigest, item: ItemId) -> Option<u128> {
+fn hole_body_hash(idx: &BodyInputs<'_>, d: &FileDigest, item: ItemId) -> Option<u128> {
+    let pf = idx.pf;
     let ast = &pf.ast;
     let it = ast.items.get(item.0 as usize)?;
     let ItemKind::Fn(sig, body, _) = &it.kind else { return None };
@@ -979,7 +1009,7 @@ fn hole_body_hash(pf: &ParsedFile, d: &FileDigest, item: ItemId) -> Option<u128>
     } else {
         d.hole(item.0)?;
     }
-    hash_body(pf, d, item, true)
+    hash_body(idx, d, item, true)
 }
 
 /// A stored body verdict's part of fn item `item`'s key (check_bodies.rs): its body's hash, the
@@ -998,7 +1028,12 @@ pub(crate) struct OwnerBody {
 /// text hash keys it as a hole's does. Not one nested in a body, nor one that defines an impl or
 /// a macro (interface by its effect), nor one that includes a file.
 pub(crate) fn owner_body_hash(pf: &ParsedFile, d: &FileDigest, item: ItemId) -> Option<OwnerBody> {
-    if let Some(hash) = hole_body_hash(pf, d, item) {
+    owner_hash(&BodyInputs::new(pf), d, item)
+}
+
+fn owner_hash(idx: &BodyInputs<'_>, d: &FileDigest, item: ItemId) -> Option<OwnerBody> {
+    let pf = idx.pf;
+    if let Some(hash) = hole_body_hash(idx, d, item) {
         let span = d.body_span(item)?;
         return Some(OwnerBody { hash, span, expand: may_expand(pf, span), iface: false });
     }
@@ -1015,7 +1050,7 @@ pub(crate) fn owner_body_hash(pf: &ParsedFile, d: &FileDigest, item: ItemId) -> 
     if blo < it.lo || blo >= bhi || bhi > it.hi || bhi as usize > pf.src.len() { return None; }
     if !(s.konst || s.asyncness || pf.returns_impl(it.lo, blo)) { return None; }
     let expand = may_expand(pf, (blo, bhi));
-    let mut h = hash_text(pf, "iface-body", blo, bhi, true)?;
+    let mut h = hash_text(idx, "iface-body", blo, bhi, true)?;
     // (an item it may define is identified by its file offset, as a hole's: the body's place)
     if expand { h.u32(blo); }
     Some(OwnerBody { hash: h.finish128(), span: (blo, bhi), expand, iface: true })
@@ -1459,6 +1494,42 @@ pub(crate) fn file_digests(prog: &crate::program::Program) -> Vec<Option<std::sy
 #[cfg(test)]
 mod tests {
     use crate::program::{DefId, DefKind};
+
+    #[test]
+    fn body_tokens_preserve_indices_across_overlaps_and_unordered_input() {
+        let session = std::sync::Arc::new(crate::Session::default());
+        let src = format!("pub fn f() {{ {} }}", "let x = 1; ".repeat(48));
+        let mut pf = crate::parser::parse_owned(&session, src.into_bytes(), 2021).unwrap();
+        let spans = [(4, 17), (8, 24), (9, 12), (31, 31), (99, 130), (130, 170), (480, 600)];
+        let compare = |pf: &crate::parser::ParsedFile, ordered: bool| {
+            let inputs = super::BodyInputs::new(pf);
+            let want: Vec<_> = (0..pf.toks.len()).filter(|&i| {
+                let p = pf.toks.at(i).lo;
+                spans.iter().any(|&(a, b)| a <= p && p < b)
+            }).collect();
+            let mut got = Vec::new();
+            assert!(!inputs.any_token(&spans, |i, t| {
+                assert!(t.lo == pf.toks.at(i).lo);
+                got.push(i);
+                false
+            }));
+            assert_eq!(got, want);
+            assert_eq!(inputs.sorted.get(), Some(&ordered));
+            let mut visits = 0;
+            assert!(inputs.any_token(&spans, |i, _| { visits += 1; i == want[2] }));
+            assert_eq!(visits, 3);
+        };
+        compare(&pf, true);
+        let mut shuffled = pf.toks.to_vec();
+        let words = relax_front::compact_toks::encode_compact(&pf.toks, &pf.ast, 0,
+            Some((&pf.src[..pf.src_len as usize], pf.edition)), None, Some(&pf.src[..]));
+        pf.toks = relax_front::compact_toks::mapped_compact(Box::leak(words.into_boxed_slice()), Some(pf.src.clone()), Some(pf.src_len), false).unwrap();
+        assert!(pf.toks.is_sparse());
+        compare(&pf, true);
+        shuffled.swap(2, 80);
+        pf.toks = shuffled.into();
+        compare(&pf, false);
+    }
 
     #[test]
     fn batched_caller_sites_match_direct_scan_at_item_boundaries() {
