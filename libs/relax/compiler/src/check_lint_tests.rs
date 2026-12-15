@@ -1037,6 +1037,20 @@ fn private_modules_expose_types_through_successive_interfaces() {
     assert!(!warnings.iter().any(|w| w.contains("`First`") || w.contains("[dead_code]")), "{warnings:?}");
 }
 
+#[test]
+fn large_trait_matches_reversed_items_and_defaults() {
+    let Some(warnings) = warnings_in_child("check_lint_tests::large_trait_matches_reversed_items_and_defaults") else {
+        let mut src = String::from("pub trait Wide { type Item; const N: u32; fn defaulted() {}\n");
+        for i in 0..256 { src.push_str(&format!("fn f{i}();\n")); }
+        src.push_str("}\npub struct S; impl Wide for S { const N: u32 = 1; type Item = u32;\n");
+        for i in (0..256).rev() { src.push_str(&format!("fn f{i}() {{}}\n")); }
+        src.push_str("}\nfn unused() {}");
+        check_package(&src, &[]);
+        return;
+    };
+    assert_eq!(warnings, ["function `unused` is never used [dead_code]"]);
+}
+
 /// The cases of `a_constants_steps_reach_long_running_const_eval_where_rustcs_do`, one per line
 /// (each its own functions, so each line's diagnostics are its own): a shape at N - 1 steps short
 /// of the tiny limit and at N, then an allowed constant, an endless one and a warn-level one.

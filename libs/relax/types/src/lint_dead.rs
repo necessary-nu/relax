@@ -1263,6 +1263,8 @@ fn should_explore(k: DefKind) -> bool {
     !matches!(k, DefKind::Field | DefKind::Closure | DefKind::Prim(_))
 }
 
+type TraitItems = FxMap<(crate::program::Sym, DefKind), DefId>;
+
 struct Dead<'a> {
     prog: &'a Program,
     tcx: &'a Tcx,
@@ -1278,6 +1280,8 @@ struct Dead<'a> {
     /// ADTs with an ignored derived impl (Clone, Debug): the note
     ignored_derived: FxMap<DefId, Vec<String>>,
     children: &'a FxMap<DefId, Vec<DefId>>,
+    /// Large traits only. A second lookup pays for the index.
+    trait_items: std::cell::RefCell<FxMap<DefId, Option<TraitItems>>>,
     /// what exploring a definition reads of the interface, kept by a `DeadBase` (empty: none kept)
     base_edges: &'a FxMap<DefId, Edges>,
     /// the ones this run read (a `DeadBase` built from it keeps them)
@@ -1476,9 +1480,26 @@ impl<'a> Dead<'a> {
         let def = self.prog.def(d);
         let t = self.tcx.impl_trait(self.prog, def.parent)?;
         let tn = self.prog.def(t);
-        self.children.get(&t)?.iter().copied().find(|&c| {
+        let items = self.children.get(&t)?;
+        if items.len() >= 256 {
+            let mut memo = self.trait_items.borrow_mut();
+            if let Some(slot) = memo.get_mut(&t) {
+                let index = slot.get_or_insert_with(|| {
+                    let mut index = TraitItems::default();
+                    for &c in items {
+                        let cd = self.prog.def(c);
+                        // Preserve the first match in definition order.
+                        if tn.krate == cd.krate { index.entry((cd.name, cd.kind)).or_insert(c); }
+                    }
+                    index
+                });
+                return index.get(&(def.name, def.kind)).copied();
+            }
+            memo.insert(t, None);
+        }
+        items.iter().copied().find(|&c| {
             let cd = self.prog.def(c);
-            cd.name == def.name && std::mem::discriminant(&cd.kind) == std::mem::discriminant(&def.kind) && tn.krate == cd.krate
+            cd.name == def.name && cd.kind == def.kind && tn.krate == cd.krate
         })
     }
 
@@ -2038,7 +2059,7 @@ fn late_lints(cx: &CrateCx<'_>, reach: &Reach, base: Option<&DeadBase>, keep: bo
     let own = &c.own[..];
     let (no_edges, no_allow, no_levels) = (FxMap::default(), FxMap::default(), Levels::default());
     let mut s = Dead { prog, tcx, own, refs, live: FxSet::default(), live_log: Vec::new(), live_fields: FxSet::default(), worklist: Vec::new(), scanned: FxSet::default(), propagated: false, ignored_derived: FxMap::default(), children,
-        base_edges: base.map_or(&no_edges, |b| &b.edges), fresh_edges: keep.then(FxMap::default),
+        trait_items: Default::default(), base_edges: base.map_or(&no_edges, |b| &b.edges), fresh_edges: keep.then(FxMap::default),
         levels: base.map_or(&no_levels, |b| &b.levels), new_levels: Default::default(), allow_memo: base.map_or(&no_allow, |b| &b.allow) };
     let (seeds, allow) = match base {
         Some(b) => (b.seeds.clone(), FxMap::default()),
