@@ -606,11 +606,12 @@ pub(crate) struct BodyInputs<'a> {
     pub(crate) pf: &'a ParsedFile,
     regions: std::sync::OnceLock<Vec<(u32, u32, u32)>>,
     sorted: std::sync::OnceLock<bool>,
+    reached: std::sync::OnceLock<Vec<bool>>,
 }
 
 impl<'a> BodyInputs<'a> {
     pub(crate) fn new(pf: &'a ParsedFile) -> Self {
-        Self { pf, regions: Default::default(), sorted: Default::default() }
+        Self { pf, regions: Default::default(), sorted: Default::default(), reached: Default::default() }
     }
 
     fn regions(&self) -> &[(u32, u32, u32)] {
@@ -668,8 +669,9 @@ impl<'a> BodyInputs<'a> {
         })
     }
 
+    /// A disk verdict includes the crate's interface in its key.
     pub(crate) fn verdict_hash(&self, d: &FileDigest, item: ItemId) -> Option<OwnerBody> {
-        owner_hash(self, d, item)
+        owner_hash(self, d, item, true)
     }
 }
 
@@ -1022,16 +1024,16 @@ pub(crate) struct OwnerBody {
     pub(crate) iface: bool,
 }
 
-/// `hole_body_hash`'s bodies, and those of the fns whose body is interface text for their
-/// signature alone (`fn_hole`: a const or async fn, one that returns `impl Trait`): callers see
-/// that text, so the crate's body base already holds it (check_reuse.rs `body_base`), and its own
-/// text hash keys it as a hole's does. Not one nested in a body, nor one that defines an impl or
-/// a macro (interface by its effect), nor one that includes a file.
+/// Standalone owner key used by the resident checker and audit. The resident
+/// checker handles a local impl or macro through its separate interface key.
 pub(crate) fn owner_body_hash(pf: &ParsedFile, d: &FileDigest, item: ItemId) -> Option<OwnerBody> {
-    owner_hash(&BodyInputs::new(pf), d, item)
+    owner_hash(&BodyInputs::new(pf), d, item, false)
 }
 
-fn owner_hash(idx: &BodyInputs<'_>, d: &FileDigest, item: ItemId) -> Option<OwnerBody> {
+/// In addition to holes, a const or async fn and one returning `impl Trait` have
+/// interface text. A stored verdict can also key a body that defines an impl or
+/// a macro because its body base already covers the entire interface.
+fn owner_hash(idx: &BodyInputs<'_>, d: &FileDigest, item: ItemId, stored: bool) -> Option<OwnerBody> {
     let pf = idx.pf;
     if let Some(hash) = hole_body_hash(idx, d, item) {
         let span = d.body_span(item)?;
@@ -1048,8 +1050,16 @@ fn owner_hash(idx: &BodyInputs<'_>, d: &FileDigest, item: ItemId) -> Option<Owne
         _ => return None,
     };
     if blo < it.lo || blo >= bhi || bhi > it.hi || bhi as usize > pf.src.len() { return None; }
-    if !(s.konst || s.asyncness || pf.returns_impl(it.lo, blo)) { return None; }
-    let expand = may_expand(pf, (blo, bhi));
+    let plain = !(s.konst || s.asyncness || pf.returns_impl(it.lo, blo));
+    if plain {
+        // Only eagerly parsed functions reached through the file's item tree.
+        // A body-local function may depend on its enclosing block. Keep it out.
+        if !stored || body.get().is_none() { return None; }
+        let (lo, hi) = text_range(pf);
+        if it.lo < lo || it.hi > hi { return None; }
+        if !idx.reached.get_or_init(|| reached_items(ast))[item.0 as usize] { return None; }
+    }
+    let expand = plain || may_expand(pf, (blo, bhi));
     let mut h = hash_text(idx, "iface-body", blo, bhi, true)?;
     // (an item it may define is identified by its file offset, as a hole's: the body's place)
     if expand { h.u32(blo); }

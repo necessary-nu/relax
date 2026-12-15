@@ -5,9 +5,8 @@
 //! A body verdict's key is the crate's body base (check_reuse.rs `body_base`: the crate key's
 //! parts without the crate's text, the crate's interface and its checked dependencies'
 //! interfaces), the owner's stable identity (cache.rs `def_key_in`) and its body's text
-//! (cache/items.rs `owner_body_hash`: a fn body no other item's check sees, or a const or async
-//! fn's or one returning `impl Trait`, whose text is interface text the body base already holds,
-//! with what its macros expanded to). Only such a fn's body is stored, and only one whose check
+//! including expansions (cache/items.rs `verdict_hash`). A body with a local impl or macro
+//! remains interface text even when its own verdict is replayed. Only a body whose check
 //! was clean and whose positions are its own item's (body_facts.rs `stored`: its lints,
 //! expectations met and dead-code notes kept relative to the item, placed where the item is now
 //! when replayed; nothing accepted only in relaxed Rust): any other is checked every time. A
@@ -1383,7 +1382,7 @@ mod tests {
         let (stdout, err) = (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned());
         assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}\n{err}");
         let lines: Vec<&str> = err.lines().chain(stdout.lines()).collect();
-        let diags = lines.iter().filter(|l| l.contains(": warning: ") || l.contains(": error: ") || l.contains("internal: ")).map(|l| l.to_string()).collect();
+        let diags = lines.iter().filter(|l| l.contains(": warning: ") || l.contains(": error: ") || l.contains(": E0") || l.contains("internal: ")).map(|l| l.to_string()).collect();
         let after = |what: &str| lines.iter().find_map(|l| l.strip_prefix("relax check: ")?.split_once(what).map(|(a, b)| (a.to_string(), b.to_string())));
         let replayed = after(" bodies replayed from stored verdicts").map_or(0, |(n, _)| n.split(' ').next().unwrap().parse().unwrap());
         let differ = after(" stored body verdicts verified, ").map(|(_, n)| n.split(' ').next().unwrap().parse().unwrap());
@@ -1477,6 +1476,86 @@ mod tests {
         assert_eq!(r.replayed, 3, "`b`, `d` and `c` are replayed\n{}", r.err);
         assert!(r.diags.is_empty(), "no expectation is unfulfilled: {:?}", r.diags);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn body_verdict_replays_local_macros_and_impls_but_observes_interface_edits() {
+        let lib = r#"
+            pub fn marker() -> u32 { 100 }
+            pub struct S;
+            pub fn install() {
+                impl S { pub fn number() -> u32 { 9 } }
+                fn local() {}
+                local();
+            }
+            pub fn outside() -> u32 { S::number() }
+            impl S {
+                pub fn method() -> u32 {
+                    macro_rules! inc { ($v:expr) => { $v + 1 } }
+                    let mut n = inc!(inc!(2));
+                    n
+                }
+            }
+            pub trait T {
+                fn defaulted() -> u32 { macro_rules! val { () => { 3 } } val!() }
+            }
+            pub mod m {
+                pub fn word() -> u32 { macro_rules! val { () => { 4 } } val!() }
+            }
+            macro_rules! make { () => { pub fn made() -> u32 { struct N; impl N {} 5 } } }
+            make!();
+        "#;
+        let dir = package("local-items", &[("lib.rs", lib), ("bin.rs", "fn main() { pkg::outside(); }")]);
+        let first = check(&dir, true, &[]);
+        assert!(first.err.contains("reuse child exit 0"), "{}", first.err);
+        let edited = lib.replace("100", "101");
+        std::fs::write(dir.join("lib.rs"), &edited).unwrap();
+        let r = alike(&dir, &[], "unrelated edit with nested macros and impls");
+        assert_eq!(r.replayed, 6, "install, outside, method, defaulted, word and made, excluding the nested functions\n{}", r.err);
+        assert!(r.diags.iter().any(|l| l.contains("unused_mut")), "{}", r.err);
+        std::fs::write(dir.join("lib.rs"), edited.replace("101", "\n101")).unwrap();
+        alike(&dir, &[], "warning moved by an earlier line");
+        // A method introduced by a local impl can affect a different function.
+        for broken in [edited.replace("number() -> u32 { 9 }", "number() -> bool { true }"),
+                       edited.replace("$v + 1", "false"), edited.replace("impl N {} 5", "impl N {} false")] {
+            std::fs::write(dir.join("lib.rs"), broken).unwrap();
+            let cached = check(&dir, true, &[]);
+            let full = check(&dir, false, &[]);
+            assert!(cached.err.contains("reuse child exit 1"), "{}", cached.err);
+            assert!(!cached.diags.is_empty(), "{}", cached.err);
+            assert_eq!(cached.diags, full.diags);
+            assert_eq!(cached.replayed, 0, "an interface edit invalidates every body\n{}", cached.err);
+        }
+        std::fs::write(dir.join("lib.rs"), lib.replace("100", "102")).unwrap();
+        alike(&dir, &[], "recover after interface errors");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn body_verdict_observes_includes_inside_nested_macros() {
+        let lib = r#"
+            pub fn marker() -> u32 { 100 }
+            pub fn value() -> u32 {
+                macro_rules! read { () => { include!("value.in") } }
+                read!()
+            }
+            pub fn size() -> [u8; 3] {
+                macro_rules! bytes { () => { include_bytes!("data.txt") } }
+                macro_rules! read { () => { *bytes!() } }
+                read!()
+            }
+        "#;
+        let dir = package("included", &[("lib.rs", lib), ("data.txt", "abc"), ("value.in", "3"), ("bin.rs", "fn main() { pkg::size(); }")]);
+        let first = check(&dir, true, &[]);
+        assert!(first.err.contains("reuse child exit 0"), "{}", first.err);
+        std::fs::write(dir.join("lib.rs"), lib.replace("100", "101")).unwrap();
+        let r = alike(&dir, &[], "unchanged include");
+        assert_eq!(r.replayed, 1, "include_bytes! can replay with unchanged input, include! cannot\n{}", r.err);
+        std::fs::write(dir.join("data.txt"), "abcd").unwrap();
+        let cached = check(&dir, true, &[]);
+        assert!(cached.err.contains("reuse child exit 1"), "{}", cached.err);
+        assert_eq!(cached.diags, check(&dir, false, &[]).diags);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
