@@ -704,7 +704,7 @@ impl Pool {
         for (e, n) in &c.deps {
             cmods.externs.insert(e.clone(), n.clone());
         }
-        let mut lexed: Vec<(String, u128, ScanBytes, usize, ScanToks)> = Vec::new();
+        let mut lexed: Vec<LexedFile> = Vec::new();
         let replay = crate::load_profile::span(self.cfg(ci).session.runtime.profile, "publish-replay", &c.name);
         while let Some((path, dir, mpath)) = stack.pop() {
             if !walked.insert((path.clone(), mpath.clone())) {
@@ -801,10 +801,7 @@ impl Pool {
         let mut done = Vec::new();
         if let Some(previous) = &self.previous[ci] {
             let _reuse = crate::load_profile::span(self.cfg(ci).session.runtime.profile, "publish-previous-images", &c.name);
-            lexed.retain(|(path, hash, _, _, _)| match previous(path, *hash, &seen[path]) {
-                Some(x) => { done.push((path.clone(), x)); false }
-                None => true,
-            });
+            restore_previous(previous, &seen, &mut lexed, &mut done);
             PREVIOUS_FILES.fetch_add(done.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         if self.parse {
@@ -896,6 +893,47 @@ impl Pool {
             }
         }
     }
+}
+
+type LexedFile = (String, u128, ScanBytes, usize, ScanToks);
+
+/// One job per path (its first module). Only the image lookups are independent.
+/// Publish the hits and queue the misses in the original traversal order.
+fn restore_previous(
+    previous: &crate::crate_image::PreviousFiles, seen: &HashMap<String, String>,
+    lexed: &mut Vec<LexedFile>, done: &mut Vec<(String, Preparsed)>,
+) {
+    let workers = if lexed.len() <= 12 { 1 } else { jobs().min(8).min(lexed.len().div_ceil(12)) };
+    let mut parallel = if workers > 1 {
+        // Share only the inputs needed for the lookup. Start the largest files first.
+        let mut todo: Vec<_> = lexed.iter().enumerate().map(|(i, (path, hash, _, len, _))| {
+            (i, path.as_str(), *hash, seen[path].as_str(), *len)
+        }).collect();
+        todo.sort_unstable_by_key(|item| std::cmp::Reverse(item.4));
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let run = || {
+            let mut hits = Vec::new();
+            while let Some(&(i, path, hash, module, _)) = todo.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                if let Some(file) = previous(path, hash, module) { hits.push((i, file)); }
+            }
+            hits
+        };
+        let mut results: Vec<_> = (0..todo.len()).map(|_| None).collect();
+        crate::pool::scope(|scope| {
+            let tasks: Vec<_> = (1..workers).map(|_| scope.spawn(&run)).collect();
+            for (i, file) in run().into_iter().chain(tasks.into_iter().flat_map(|task| task.join().unwrap())) {
+                results[i] = Some(file);
+            }
+        });
+        Some(results.into_iter())
+    } else { None };
+    lexed.retain(|(path, hash, _, _, _)| {
+        let hit = match &mut parallel {
+            Some(results) => results.next().unwrap(),
+            None => previous(path, *hash, &seen[path]),
+        };
+        if let Some(file) = hit { done.push((path.clone(), file)); false } else { true }
+    });
 }
 
 /// Work a worker of the pool owns (a scan, a parse): a panic that ends it fails the pool.
@@ -2387,6 +2425,29 @@ pub fn check_macros(prog: &mut crate::program::Program, krate: u32, files: &[(u3
 #[cfg(test)]
 mod cold_tests {
     use super::*;
+
+    #[test]
+    fn previous_files_keep_hit_and_miss_order() {
+        let previous: crate::crate_image::PreviousFiles = Arc::new(|path, hash, module| {
+            assert_eq!(path, format!("{hash}.rs"));
+            assert_eq!(module, format!("m{hash}"));
+            if hash % 3 == 1 { return None; }
+            Some(Preparsed {
+                derive_failures: Vec::new(), error: None, verify: None, parsed: None,
+                prep: None, mod_path: module.to_owned(), src_len: hash as usize, image_bytes: 0,
+            })
+        });
+        for n in [0, 7, 48] {
+            let seen = (0..n).map(|i| (format!("{i}.rs"), format!("m{i}"))).collect();
+            let mut lexed = (0..n).map(|i| (
+                format!("{i}.rs"), i as u128, ScanBytes::Owned(Vec::new()), i, ScanToks::Aos(Vec::new()),
+            )).collect();
+            let mut done = Vec::new();
+            restore_previous(&previous, &seen, &mut lexed, &mut done);
+            assert!(done.iter().map(|(_, f)| f.src_len).eq((0..n).filter(|i| i % 3 != 1)));
+            assert!(lexed.iter().map(|file| file.3).eq((0..n).filter(|i| i % 3 == 1)));
+        }
+    }
 
     #[test]
     fn preload_script_failure_wakes_loader_and_lazy_selection() {
