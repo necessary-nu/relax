@@ -1860,7 +1860,9 @@ fn crate_items<'p>(prog: &'p Program, own: &[bool], erroneous: &[usize], mut chi
             if !gather(def.krate) || !prog.is_live_def(DefId(i as u32)) { continue; }
             let at = slot[def.krate as usize];
             if let Some(ch) = children.as_deref_mut() {
-                if def.parent != NO_DEF { ch[at].entry(def.parent).or_default().push(DefId(i as u32)); }
+                if def.parent != NO_DEF && matches!(def.kind, DefKind::AssocTy | DefKind::AssocConst | DefKind::AssocFn) {
+                    ch[at].entry(def.parent).or_default().push(DefId(i as u32));
+                }
             }
             crates[at].defs.push(DefId(i as u32));
         }
