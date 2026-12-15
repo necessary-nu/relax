@@ -2273,7 +2273,7 @@ fn improper_ctypes_defs(prog: &Program, tcx: &Tcx, own: &[bool], all_defs: &[Def
     }
     // (each definition on its own: their lints are their own, and the check's sort orders them)
     let defs: Vec<DefId> = all_defs.iter().copied().filter(|&d| lint::in_files(files, prog.def(d).file) && !lint::generated(prog, d)).collect();
-    lint::par_each(&defs, |&d| improper_ctypes_def(&ip, &foreign_abi, d));
+    lint::for_each_item(&defs, |&d| improper_ctypes_def(&ip, &foreign_abi, d));
 }
 
 /// The improper_ctypes passes over one definition (`foreign_abi`: the ABI of each foreign block's items).

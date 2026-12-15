@@ -50,7 +50,7 @@ pub(crate) fn check_items_in(prog: &Program, tcx: &Tcx, own: &[bool], defs: &[De
     if !lint::enabled() { return; }
     // the definitions on the pool (each one's lints are its own), the crates' module and token
     // passes beside them
-    let items = || { lint::par_each(defs, |&d| check_item(prog, tcx, d)); };
+    let items = || { lint::for_each_item(defs, |&d| check_item(prog, tcx, d)); };
     let modules = || {
         for (k, o) in own.iter().enumerate() {
             let root_file = prog.mods[prog.crates[k].root_mod as usize].file;

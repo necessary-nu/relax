@@ -75,7 +75,7 @@ pub fn check_items_files(prog: &Program, tcx: &Tcx, own: &[bool], files: Option<
     let early = || crate::lint_early::check_items_in(prog, tcx, own, if items { defs } else { &[] }, files, tokens);
     let style = || {
         let named: Vec<DefId> = defs.iter().copied().filter(|&d| !lint::generated(prog, d)).collect();
-        lint::par_each(&named, |&d| nonstandard_style_item(prog, d));
+        lint::for_each_item(&named, |&d| nonstandard_style_item(prog, d));
     };
     let mut passes: Vec<(&'static str, &(dyn Fn() + Sync))> = vec![("lint_early", &early), ("nonstandard_style", &style)];
     let late = crate::lint_late::item_passes_in(prog, tcx, own, defs, files);

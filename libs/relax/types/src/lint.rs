@@ -678,6 +678,22 @@ pub fn par_each<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Ve
     in_index_order(items.len(), parts).collect()
 }
 
+/// Item checks that report to the current bucket and have no per-item result.
+/// Claim several definitions at a time on large inputs. Keep enough slices for
+/// workers to take more work when their neighbours have an expensive item.
+pub(crate) fn for_each_item<T: Sync>(items: &[T], f: impl Fn(&T) + Sync) {
+    let jobs = crate::preload::jobs();
+    if jobs == 1 {
+        items.iter().for_each(f);
+    } else if items.len() < 128 {
+        par_each(items, f);
+    } else {
+        let width = items.len().div_ceil(4 * jobs).min(32);
+        let chunks: Vec<_> = items.chunks(width).collect();
+        par_each(&chunks, |chunk| chunk.iter().for_each(&f));
+    }
+}
+
 /// A parallel map's `(index, result)` pairs in index order. Every index below `n` is there once
 /// (a pool's workers claim each once), so each result goes to its slot: no sort.
 pub fn in_index_order<R>(n: usize, parts: Vec<(usize, R)>) -> impl Iterator<Item = R> {
@@ -1143,6 +1159,20 @@ pub fn import_resolution_diags(prog: &mut Program, own: &[bool]) -> Vec<String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn item_batches_keep_the_callers_bucket_and_visit_each_item_once() {
+        for n in [0, 1, 127, 128, 4099] {
+            let items: Vec<u32> = (0..n).collect();
+            let ((), reports, mut hits) = capture_scoped(|| for_each_item(&items, |&i| {
+                let bucket = current_bucket().unwrap();
+                bucket.fulfilled.lock().unwrap().push(((i, 0, 0), i));
+            }));
+            assert!(reports.is_empty());
+            hits.sort_unstable();
+            assert_eq!(hits, items.iter().map(|&i| ((i, 0, 0), i)).collect::<Vec<_>>());
+        }
+    }
 
     #[test]
     fn renamed_lints_resolve_to_their_new_name() {
