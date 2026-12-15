@@ -25,7 +25,7 @@ fn crate_ident(prog: &Program, krate: u32, h: &mut Sip128) {
     h.str(relax_front::crates::base_crate_name(prog.syms.str(c.name)));
     let root_file = prog.mods.get(c.root_mod as usize).map(|m| m.file);
     match root_file.and_then(|f| prog.file_paths.get(f as usize)) {
-        Some(p) => h.str(&crate::dirs::anchored(p)),
+        Some(p) => crate::dirs::hash_anchored(h, p),
         None => h.str(""),
     }
 }
@@ -274,7 +274,7 @@ fn type_into(prog: &Program, tcx: &Tcx, t: TyId, h: &mut Sip128, depth: u32) {
         TyKind::Closure(file, expr, crate::types::ClosureArgs { parent_args: owner, closure_kind_ty, closure_sig_as_fn_ptr_ty: sig, tupled_upvars_ty: state }) => {
             h.u8(17);
             match prog.file_paths.get(*file as usize) {
-                Some(p) => h.str(&crate::dirs::anchored(p)),
+                Some(p) => crate::dirs::hash_anchored(h, p),
                 None => h.str(""),
             }
             h.u32(*expr);
@@ -537,6 +537,28 @@ pub fn loaded_crate_fingerprint(prog: &Program, ci: usize, previous: &[Option<u1
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closure_identity_preserves_anchored_and_missing_path_bytes() {
+        let mut prog = Program::new(&std::sync::Arc::new(crate::Session::default()));
+        prog.file_paths.push(format!("{}/src/é.rs", crate::dirs::workspace_dir()));
+        let tcx = Tcx::new();
+        let tys = &tcx.tys;
+        let kind = tys.prim(crate::program::Prim::I8);
+        let sig = tys.intern(TyKind::FnPtr(tys.mk_list(&[]), tys.unit, crate::types::FnHeader::RUST, 0));
+        for file in [0, 1] {
+            let t = tys.intern(TyKind::Closure(file, 42, crate::types::ClosureArgs {
+                parent_args: tys.unit, closure_kind_ty: kind, closure_sig_as_fn_ptr_ty: sig, tupled_upvars_ty: tys.unit,
+            }));
+            let mut reference = Sip128::new();
+            reference.str("type");
+            reference.u8(17);
+            reference.str(&crate::dirs::anchored(prog.file_paths.get(file as usize).map_or("", String::as_str)));
+            reference.u32(42);
+            for arg in [kind, sig, tys.unit, tys.unit] { type_into(&prog, &tcx, arg, &mut reference, 1); }
+            assert_eq!(type_hash(&prog, &tcx, t), reference.finish128());
+        }
+    }
 
     /// SipHash-2-4-128 reference vectors (key 00..0f, messages 00, 00 01, ...), first entries.
     #[test]
